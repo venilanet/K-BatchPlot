@@ -530,12 +530,6 @@ namespace MPlot
         public ScaleMode ScaleMode { get; set; }
         public double CustomScaleNumerator { get; set; }
         public double CustomScaleDenominator { get; set; }
-        /// <summary>
-        /// 记住上次「批打方式」的选择（null=每次询问；true=手动框选；false=自动扫描）。
-        /// 用户主动选过一次后记住，下次 MP_FRAME / MP_GENERAL 直接进，不再弹「选择批打方式」窗。
-        /// 想随时切换，在打印设置里改回「每次询问」即可。
-        /// </summary>
-        public bool? LastManualMode { get; set; }
         /// <summary>1 个图形单位 = 多少 mm。null/0 = 从 DWG 的 INSUNITS 自动推断；建筑图一般 mm=1。</summary>
         public double MmPerDrawingUnit { get; set; }
         public bool RotateToBestFit { get; set; }         // 图框旋转 90° 时自动把纸张转过来
@@ -634,7 +628,6 @@ namespace MPlot
             WindowMarginMm = 2.0;
             ScaleMode = ScaleMode.AutoFromFrame;
             CustomScaleNumerator = 1; CustomScaleDenominator = 100;
-            LastManualMode = null;   // 默认每次询问；用户选过一次后记住
             MmPerDrawingUnit = 0;   // 0 = 读 INSUNITS 自动推断
             RotateToBestFit = true;
             HideSystemPrinters = true;

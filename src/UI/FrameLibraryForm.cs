@@ -35,6 +35,7 @@ namespace MPlot
 
         public bool StartBatchRequested { get; private set; }
         public bool CatalogOnlyRequested { get; private set; }
+        public bool ManualPickRequested { get; private set; }
         public FrameLibrary Library { get { return _lib; } }
 
         public FrameLibraryForm(FrameLibrary lib)
@@ -292,13 +293,14 @@ namespace MPlot
             left.Controls.Add(Ui.B("取消", delegate { Close(); }, 85));
 
             FlowLayoutPanel right = new FlowLayoutPanel
-            { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Right, Width = 380, AutoSize = false };
+            { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Right, Width = 520, AutoSize = false };
             Button go = Ui.B("开始批打 PDF", delegate { StartBatch(); }, 150);
             go.BackColor = Color.FromArgb(28, 92, 156);
             go.ForeColor = Color.White;
             go.FlatStyle = FlatStyle.Flat;
             right.Controls.Add(go);
             right.Controls.Add(Ui.B("生成图纸目录", delegate { CatalogOnly(); }, 140));
+            right.Controls.Add(Ui.B("手动框选打印", delegate { ManualPick(); }, 130));
             bar.Controls.Add(left); bar.Controls.Add(right);
             Controls.Add(bar);
         }
@@ -423,6 +425,14 @@ namespace MPlot
         private void Ok() { SaveAll(); DialogResult = DialogResult.OK; Close(); }
         private void StartBatch() { SaveAll(); StartBatchRequested = true; Close(); }
         private void CatalogOnly() { SaveAll(); CatalogOnlyRequested = true; Close(); }
+
+        /// <summary>手动框选批量打印：保存图框库并关窗，由 Frame() 在窗体关闭后转去图上连续框选。</summary>
+        private void ManualPick()
+        {
+            SaveAll();
+            ManualPickRequested = true;
+            Close();
+        }
     }
 
     // ==================================================================== 录入新图框

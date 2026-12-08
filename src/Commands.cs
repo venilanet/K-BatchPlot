@@ -170,68 +170,8 @@ namespace MPlot
             return AcadUtil.PickPoint("指定图纸目录表格插入点（回车用原点）: ");
         }
 
-        /// <summary>
-        /// 询问用自动扫描还是手动框选。返回 true=手动框选，false=自动扫描，null=用户取消。
-        /// 通用型 / 图框型两个入口都先过这里，满足「两种都要能手动框选」。
-        /// 记忆化：用户选过一次（且勾了「记住」）后就存进 config，下次直接进，不再打断；
-        /// 想换方式，在「打印设置」里把「批打方式」改回「每次询问」即可。
-        /// </summary>
-        private static bool? AskManualMode()
-        {
-            // 已记住上次选择：直接进，不弹窗（省一次点击）
-            if (GlobalConfig.Current.LastManualMode.HasValue)
-                return GlobalConfig.Current.LastManualMode.Value;
-
-            Form f = new Form
-            {
-                Text = "选择批打方式", Font = new System.Drawing.Font("Microsoft YaHei", 9F),
-                StartPosition = FormStartPosition.CenterScreen,
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MinimizeBox = false, MaximizeBox = false,
-                ClientSize = new System.Drawing.Size(430, 230)
-            };
-            bool? result = null;
-            CheckBox remember = new CheckBox
-            {
-                Text = "记住我的选择（下次不再问；可在「打印设置」里改回）",
-                Checked = true, AutoSize = true,
-                Font = new System.Drawing.Font("Microsoft YaHei", 9F)
-            };
-            FlowLayoutPanel p = new FlowLayoutPanel
-            { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(14) };
-            p.Controls.Add(new Label
-            {
-                Text = "请选择打印范围来源：", AutoSize = true,
-                Font = new System.Drawing.Font("Microsoft YaHei", 9F)
-            });
-            p.Controls.Add(new Label
-            {
-                Text = "自动扫描：按布局 / 已录入图框批量打印", AutoSize = true,
-                Font = new System.Drawing.Font("Microsoft YaHei", 9F), ForeColor = System.Drawing.Color.Gray
-            });
-            p.Controls.Add(new Label
-            {
-                Text = "手动框选：在图上连续框选范围，每张一个 PDF", AutoSize = true,
-                Font = new System.Drawing.Font("Microsoft YaHei", 9F), ForeColor = System.Drawing.Color.Gray
-            });
-            p.Controls.Add(remember);
-            FlowLayoutPanel b = new FlowLayoutPanel
-            { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
-            b.Controls.Add(Ui.B("取消", delegate { f.Close(); }, 80));
-            b.Controls.Add(Ui.B("手动框选", delegate { result = true; f.Close(); }, 100));
-            b.Controls.Add(Ui.B("自动扫描", delegate { result = false; f.Close(); }, 100));
-            f.Controls.Add(p); f.Controls.Add(b);
-            using (f) ShowForm(f);
-            if (result.HasValue && remember.Checked)
-            {
-                GlobalConfig.Current.LastManualMode = result.Value;
-                GlobalConfig.Current.Save();
-            }
-            return result;
-        }
-
-        /// <summary>手动框选批量打印的公共流程（通用型 / 图框型共用）。</summary>
-        private static void RunManualPick(string title)
+        /// <summary>手动框选批量打印的公共流程（图框库窗口「手动框选」按钮调用）。</summary>
+        internal static void RunManualPick(string title)
         {
             using (ManualPickForm f = new ManualPickForm())
             {
@@ -252,9 +192,7 @@ namespace MPlot
         {
             try
             {
-                bool? manual = AskManualMode();
-                if (manual == null) return;
-                if (manual.Value) { RunManualPick("批打到文件 (通用型) · 手动框选"); return; }
+                // 通用型直接自动扫描遍历布局，不再弹「选择批打方式」窗（手动框选已移到图框库窗口里）。
                 Point3d? pt = AskTablePoint();
                 RunWithProgress("批打到文件 (通用型)", delegate(Action<int, int, string> p, Func<bool> c)
                 {
@@ -292,63 +230,36 @@ namespace MPlot
         {
             try
             {
-                bool? manual = AskManualMode();
-                if (manual == null) return;
-                if (manual.Value) { RunManualPick("批打到文件 (图框型) · 手动框选"); return; }
-
                 FrameLibrary lib = FrameLibrary.Load();
 
-                // ★ 一键直达（2026-12）：图框库已经有有效条目时，不再先开三标签页管理窗口，
-                // 直接扫描出清单，省一次穿过大窗口。用户仍可在清单里点「管理图框库」回去调整。
-                // 库为空（首次使用 / 全删光）才引导先录入。
-                if (lib == null || lib.Active.Count() == 0)
+                // 直接开图框库管理窗口（不再弹「选择批打方式」窗）：让用户看清已录入的图框、
+                // 核对块名/纸张/命名，再点「开始批打」进入框选扫描；手动框选也在本窗口里。
+                bool startBatch = false, catalogOnly = false, manualPick = false;
+                using (FrameLibraryForm f = new FrameLibraryForm(lib))
                 {
-                    // 零配置兜底：新手不用先搞懂块名/Tag，直接「快速出图」——
-                    // 用一个通配「*」图框 + 矩形兜底 + 纸张自动识别，把全图所有图框块扫出来，
-                    // 图号图名读不到就用「图01/图02」兜底。想精细控制再进图框库录入。
-                    DialogResult quick = MessageBox.Show(
-                        "还没录入任何图框。\n\n"
-                        + "【是】快速出图：自动把图上所有图框按张打成 PDF（图号图名读不到会自动编「图01、图02…」）。\n"
-                        + "【否】先录入图框：以后能精确控制纸张、命名、图号图名位置。\n\n"
-                        + "提示：两种方式随时都能在图框库里补录、切换。",
-                        "K-批量打印", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-                    if (quick == DialogResult.Cancel) return;
+                    ShowForm(f);
+                    startBatch = f.StartBatchRequested;
+                    catalogOnly = f.CatalogOnlyRequested;
+                    manualPick = f.ManualPickRequested;
+                    lib = f.Library;
+                }
+                // 手动框选：不按图框库扫描，直接转去图上连续框选范围（每个范围一张 PDF）
+                if (manualPick)
+                {
+                    RunManualPick("批打到文件 · 手动框选");
+                    return;
+                }
+                if (!startBatch && !catalogOnly) return;   // 取消 / 只保存配置
 
-                    if (quick == DialogResult.Yes)
-                    {
-                        // 注入一个通配「*」的通用图框配置（仅本次，不落盘），直接扫描
-                        FrameEntry any = new FrameEntry
-                        {
-                            BlockName = "*",
-                            Paper = PaperPresets.Get("A1"),
-                            Priority = 1,
-                            NameTemplate = Naming.DefaultTemplate,
-                            Note = "零配置通用图框（自动识别，图号图名读不到时用「图01…」兜底）"
-                        };
-                        lib.Frames.Add(any);
-                        RunFrameScanAndConfirm(lib);
-                        return;
-                    }
+                lib.Renumber();
+                lib.Save();
 
-                    // 用户选择先录入：走原来的图框库管理窗口
-                    bool startBatch = false, catalogOnly = false;
-                    using (FrameLibraryForm f = new FrameLibraryForm(lib ?? new FrameLibrary()))
-                    {
-                        ShowForm(f);
-                        startBatch = f.StartBatchRequested;
-                        catalogOnly = f.CatalogOnlyRequested;
-                        lib = f.Library;
-                    }
-                    if (!startBatch && !catalogOnly) return;
-                    lib.Renumber();
-                    lib.Save();
-                    if (catalogOnly) { GenerateCatalogOnly(lib); return; }
-                    RunFrameScanAndConfirm(lib);
+                if (catalogOnly)
+                {
+                    GenerateCatalogOnly(lib);
                     return;
                 }
 
-                // 库已配置：直接扫描，让用户先看清单；如需调整图框库再点清单里的「管理图框库」
-                lib.Save();
                 RunFrameScanAndConfirm(lib);
             }
             catch (Exception ex) { Logger.Error("图框型批打失败", ex); MessageBox.Show("图框型批打失败：" + ex.Message); }
