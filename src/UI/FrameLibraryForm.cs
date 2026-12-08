@@ -26,13 +26,6 @@ namespace MPlot
         private readonly DataGridView _grid = new DataGridView();
         private readonly TextBox _project = Ui.T("", 220);
 
-        // 目录生成配置
-        private ComboBox _sort, _mergeMode;
-        private CheckBox _desc, _csvOn, _table, _askPt, _merge, _overwrite, _keep;
-        private TextBox _csvName, _mergedName, _outDir;
-        private NumericUpDown _textH;
-        private Label _preview;
-
         // 其它
         private TextBox _prefix, _date;
         private DataGridView _tokenGrid;
@@ -177,78 +170,35 @@ namespace MPlot
         }
 
         // ================================================================ 标签页 2
+        /// <summary>
+        /// 目录/输出/合并/命名等「全局设置」此前在这里和「其余设置」各有一份编辑入口，用户分不清改哪个生效。
+        /// 现在收敛为一处：本页只做只读说明 + 一个按钮跳到统一的「其余设置」窗（MiscSettingsForm），
+        /// 两份 UI 都写同一份 config.json，改任何一处都生效，不再有第二套编辑控件。
+        /// </summary>
         private void BuildTab2()
         {
-            TabPage tp = new TabPage("目录生成配置") { Padding = new Padding(10) };
-            GlobalConfig c = GlobalConfig.Current;
-
-            _sort = Ui.D(new[] { "按排序优先级", "按图号（数字感知）", "按布局顺序", "按图框位置（从上到下）" },
-                         220, (int)c.SortMode);
-            _desc = Ui.C("降序", c.SortDescending);
-            _outDir = Ui.T(c.OutputDir, 330);
-            _csvOn = Ui.C("生成图纸目录 CSV（Excel 直接打开）", c.CatalogCsv);
-            _csvName = Ui.T(c.CatalogCsvName, 190);
-            _table = Ui.C("在当前 DWG 内生成 CAD 原生 TABLE 目录", c.CatalogTable);
-            _askPt = Ui.C("生成 TABLE 时询问插入点", c.TableAskForInsertPoint);
-            _textH = Ui.N(c.TableTextHeightMm, 1, 50, 1);
-            _merge = Ui.C("自动合并为一份图纸合集 PDF", c.MergePdf);
-            _mergedName = Ui.T(c.MergedFileName, 190);
-            _mergeMode = Ui.D(new[] { "GS 优先（失败切内置合并）", "内置合并优先（零依赖，推荐）", "只用 Ghostscript" },
-                              260, (int)c.MergeMode);
-            _overwrite = Ui.C("同名直接覆盖", c.OverwriteExisting);
-            _keep = Ui.C("合并后保留单页 PDF（推荐）", c.KeepSinglePdfsAfterMerge);
-            _preview = Ui.L("", 800);
-            _preview.Height = 34; _preview.AutoSize = false;
+            TabPage tp = new TabPage("目录 / 输出 / 合并设置") { Padding = new Padding(10) };
 
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true };
-            p.Controls.Add(Ui.L("── 排序 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("目录 / 批打排序", 120), _sort, _desc));
-            p.Controls.Add(Ui.L("目录序号与 PDF 生成顺序完全一致；按图号时用数字感知排序（A-2 在 A-10 前）。"));
-            p.Controls.Add(Ui.L("── 输出 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("全局输出目录", 120), _outDir,
-                                  Ui.B("浏览", delegate { Browse(_outDir); }, 70)));
-            p.Controls.Add(Ui.L("留空 = 当前 DWG 同目录下的「PDF输出」文件夹"));
-            p.Controls.Add(Ui.Row(_overwrite));
-            p.Controls.Add(Ui.L("── 图纸目录 ──"));
-            p.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csvName));
-            p.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
-            p.Controls.Add(Ui.L("CSV 字段固定：序号 / 图号 / 图名 / 版次 / PDF 文件名；UTF-8 BOM，Excel 双击不乱码。"));
-            p.Controls.Add(Ui.L("── PDF 合并 ──"));
-            p.Controls.Add(Ui.Row(_merge, Ui.L("合集文件名"), _mergedName));
-            p.Controls.Add(Ui.Row(Ui.L("合并通道", 120), _mergeMode));
-            p.Controls.Add(Ui.Row(_keep));
-            p.Controls.Add(Ui.L("── 命名模板预览 ──"));
-            p.Controls.Add(_preview);
-            p.Controls.Add(Ui.Row(Ui.T(Naming.DefaultTemplate, 260), Ui.B("试算这个模板", delegate { TryPreview(); }, 130),
-                                  Ui.B("预演本图全部文件名", delegate { PreviewAll(); }, 170)));
-            p.Controls.Add(Ui.L("默认「图号_图名_图框大小」；也可用 A=图号 C=图名 B=版次，T=版次别名，N=序号 D=日期 P=项目前缀，「其它」页可改符号映射。"));
+            p.Controls.Add(Ui.L("排序、输出目录、图纸目录（CSV / DWG 表格）、PDF 合并、命名前缀这些全局设置，"));
+            p.Controls.Add(Ui.L("统一放在「打印设置」和「其余设置」里管理，不在这里重复维护。"));
+            p.Controls.Add(Ui.L("点下面的按钮直接打开设置窗口（改完立即生效，图框库本身不受影响）。"));
+            p.Controls.Add(Ui.Row(
+                Ui.B("打开「其余设置」", delegate
+                {
+                    using (MiscSettingsForm m = new MiscSettingsForm())
+                        m.ShowDialog(this);
+                }, 160),
+                Ui.B("打开「打印设置」", delegate
+                {
+                    using (SettingsForm s = new SettingsForm())
+                        s.ShowDialog(this);
+                }, 150)));
+            p.Controls.Add(Ui.L(""));
+            p.Controls.Add(Ui.L("说明：图框信息录入页只管「哪一种图框、什么纸张、怎么命名」；"));
+            p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在上面的设置窗口里。"));
             tp.Controls.Add(p);
             _tabs.TabPages.Add(tp);
-            TryPreview();
-        }
-
-        private void Browse(TextBox t)
-        {
-            using (FolderBrowserDialog d = new FolderBrowserDialog())
-                if (d.ShowDialog() == DialogResult.OK) t.Text = d.SelectedPath;
-        }
-
-        private void TryPreview()
-        {
-            FlowLayoutPanel p = _preview.Parent as FlowLayoutPanel;
-            TextBox tpl = null;
-            if (p != null)
-            {
-                foreach (Control ctl in p.Controls)
-                {
-                    FlowLayoutPanel row = ctl as FlowLayoutPanel;
-                    if (row == null || row.Controls.Count < 1) continue;
-                    if (row.Controls[0] is TextBox && ((TextBox)row.Controls[0]).Text.Contains("_")) tpl = (TextBox)row.Controls[0];
-                }
-            }
-            GlobalConfig c = GlobalConfig.Current;
-            string s = tpl == null ? Naming.DefaultTemplate : tpl.Text.Trim();
-            _preview.Text = "示例：" + Naming.Preview(s, c) + "    " + Naming.ValidateTemplate(s, c);
         }
 
         private void PreviewAll()
@@ -311,6 +261,7 @@ namespace MPlot
             p.Controls.Add(Ui.Row(_bgPlot));
             p.Controls.Add(Ui.L("── 配置 ──"));
             p.Controls.Add(Ui.Row(
+                Ui.B("预演本图全部文件名", delegate { PreviewAll(); }, 170),
                 Ui.B("打开配置目录", delegate { try { System.Diagnostics.Process.Start(FrameLibrary.EnsureDir()); } catch { } }, 130),
                 Ui.B("查看日志", delegate { try { if (File.Exists(Logger.SessionFile)) System.Diagnostics.Process.Start(Logger.SessionFile); } catch { } }, 100),
                 Ui.B("重置为默认库", delegate { ResetLibrary(); }, 130)));
@@ -388,15 +339,8 @@ namespace MPlot
             SyncFromGrid();
             RemoveDeletedFrames();   // 勾选删除的行真正移除库（含确认）
             GlobalConfig c = GlobalConfig.Current;
-            c.SortMode = (SortMode)_sort.SelectedIndex;
-            c.SortDescending = _desc.Checked;
-            c.OutputDir = _outDir.Text.Trim();
-            c.CatalogCsv = _csvOn.Checked; c.CatalogCsvName = _csvName.Text.Trim();
-            c.CatalogTable = _table.Checked; c.TableAskForInsertPoint = _askPt.Checked;
-            c.TableTextHeightMm = (double)_textH.Value;
-            c.MergePdf = _merge.Checked; c.MergedFileName = _mergedName.Text.Trim();
-            c.MergeMode = (MergeMode)Math.Min(2, _mergeMode.SelectedIndex);
-            c.OverwriteExisting = _overwrite.Checked; c.KeepSinglePdfsAfterMerge = _keep.Checked;
+            // 排序/输出目录/图纸目录/合并这些全局设置已收敛到「其余设置」「打印设置」窗，
+            // 本窗口只负责图框库本身 + 「其它」页的命名/扫描/识别项，不再重复写全局设置。
             c.ProjectPrefix = _prefix.Text; c.DateFormat = _date.Text.Trim();
             c.ScanPaperSpace = _scanPs.Checked; c.ScanXrefFrames = _scanXref.Checked;
             c.RectFrameFallback = _rectFallback.Checked; c.TitleBarTextFallback = _textFallback.Checked;

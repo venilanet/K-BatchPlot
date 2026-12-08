@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Windows.Forms;
 using Autodesk.AutoCAD.Runtime;
@@ -172,18 +173,30 @@ namespace MPlot
         /// <summary>
         /// 询问用自动扫描还是手动框选。返回 true=手动框选，false=自动扫描，null=用户取消。
         /// 通用型 / 图框型两个入口都先过这里，满足「两种都要能手动框选」。
+        /// 记忆化：用户选过一次（且勾了「记住」）后就存进 config，下次直接进，不再打断；
+        /// 想换方式，在「打印设置」里把「批打方式」改回「每次询问」即可。
         /// </summary>
         private static bool? AskManualMode()
         {
+            // 已记住上次选择：直接进，不弹窗（省一次点击）
+            if (GlobalConfig.Current.LastManualMode.HasValue)
+                return GlobalConfig.Current.LastManualMode.Value;
+
             Form f = new Form
             {
                 Text = "选择批打方式", Font = new System.Drawing.Font("Microsoft YaHei", 9F),
                 StartPosition = FormStartPosition.CenterScreen,
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 MinimizeBox = false, MaximizeBox = false,
-                ClientSize = new System.Drawing.Size(430, 190)
+                ClientSize = new System.Drawing.Size(430, 230)
             };
             bool? result = null;
+            CheckBox remember = new CheckBox
+            {
+                Text = "记住我的选择（下次不再问；可在「打印设置」里改回）",
+                Checked = true, AutoSize = true,
+                Font = new System.Drawing.Font("Microsoft YaHei", 9F)
+            };
             FlowLayoutPanel p = new FlowLayoutPanel
             { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(14) };
             p.Controls.Add(new Label
@@ -201,6 +214,7 @@ namespace MPlot
                 Text = "手动框选：在图上连续框选范围，每张一个 PDF", AutoSize = true,
                 Font = new System.Drawing.Font("Microsoft YaHei", 9F), ForeColor = System.Drawing.Color.Gray
             });
+            p.Controls.Add(remember);
             FlowLayoutPanel b = new FlowLayoutPanel
             { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
             b.Controls.Add(Ui.B("取消", delegate { f.Close(); }, 80));
@@ -208,6 +222,11 @@ namespace MPlot
             b.Controls.Add(Ui.B("自动扫描", delegate { result = false; f.Close(); }, 100));
             f.Controls.Add(p); f.Controls.Add(b);
             using (f) ShowForm(f);
+            if (result.HasValue && remember.Checked)
+            {
+                GlobalConfig.Current.LastManualMode = result.Value;
+                GlobalConfig.Current.Save();
+            }
             return result;
         }
 
@@ -254,7 +273,10 @@ namespace MPlot
             List<Extents2d> regions = new List<Extents2d>();
             try
             {
-                AcadUtil.Say("图框型：请框选要打印的图框范围（可连续框多个，全部框完按回车；直接回车=扫描全图）");
+                AcadUtil.Say("图框型：框选要打印的图框范围\n"
+                    + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
+                    + "  · 框完一个可继续框下一个，扫描后命中的图框会在图上高亮\n"
+                    + "  · 全部框完按回车；直接回车 = 不框选、扫描全图");
                 List<Extents2d> got = AcadUtil.PickRegionsWcs(
                     "框选图框范围 · 第一角点（回车=扫描全图）: ",
                     "框选下一范围 · 第一角点（回车结束）: ", true);
@@ -274,62 +296,108 @@ namespace MPlot
                 if (manual == null) return;
                 if (manual.Value) { RunManualPick("批打到文件 (图框型) · 手动框选"); return; }
 
-                bool startBatch = false, catalogOnly = false;
                 FrameLibrary lib = FrameLibrary.Load();
-                using (FrameLibraryForm f = new FrameLibraryForm(lib))
-                {
-                    ShowForm(f);
-                    startBatch = f.StartBatchRequested;
-                    catalogOnly = f.CatalogOnlyRequested;
-                    lib = f.Library;
-                }
-                if (!startBatch && !catalogOnly) return;   // 取消 / 只保存配置
 
-                lib.Renumber();
-                lib.Save();
-
-                if (catalogOnly)
+                // ★ 一键直达（2026-12）：图框库已经有有效条目时，不再先开三标签页管理窗口，
+                // 直接扫描出清单，省一次穿过大窗口。用户仍可在清单里点「管理图框库」回去调整。
+                // 库为空（首次使用 / 全删光）才引导先录入。
+                if (lib == null || lib.Active.Count() == 0)
                 {
-                    GenerateCatalogOnly(lib);
+                    // 零配置兜底：新手不用先搞懂块名/Tag，直接「快速出图」——
+                    // 用一个通配「*」图框 + 矩形兜底 + 纸张自动识别，把全图所有图框块扫出来，
+                    // 图号图名读不到就用「图01/图02」兜底。想精细控制再进图框库录入。
+                    DialogResult quick = MessageBox.Show(
+                        "还没录入任何图框。\n\n"
+                        + "【是】快速出图：自动把图上所有图框按张打成 PDF（图号图名读不到会自动编「图01、图02…」）。\n"
+                        + "【否】先录入图框：以后能精确控制纸张、命名、图号图名位置。\n\n"
+                        + "提示：两种方式随时都能在图框库里补录、切换。",
+                        "K-批量打印", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                    if (quick == DialogResult.Cancel) return;
+
+                    if (quick == DialogResult.Yes)
+                    {
+                        // 注入一个通配「*」的通用图框配置（仅本次，不落盘），直接扫描
+                        FrameEntry any = new FrameEntry
+                        {
+                            BlockName = "*",
+                            Paper = PaperPresets.Get("A1"),
+                            Priority = 1,
+                            NameTemplate = Naming.DefaultTemplate,
+                            Note = "零配置通用图框（自动识别，图号图名读不到时用「图01…」兜底）"
+                        };
+                        lib.Frames.Add(any);
+                        RunFrameScanAndConfirm(lib);
+                        return;
+                    }
+
+                    // 用户选择先录入：走原来的图框库管理窗口
+                    bool startBatch = false, catalogOnly = false;
+                    using (FrameLibraryForm f = new FrameLibraryForm(lib ?? new FrameLibrary()))
+                    {
+                        ShowForm(f);
+                        startBatch = f.StartBatchRequested;
+                        catalogOnly = f.CatalogOnlyRequested;
+                        lib = f.Library;
+                    }
+                    if (!startBatch && !catalogOnly) return;
+                    lib.Renumber();
+                    lib.Save();
+                    if (catalogOnly) { GenerateCatalogOnly(lib); return; }
+                    RunFrameScanAndConfirm(lib);
                     return;
                 }
 
-                // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
-                List<Extents2d> regions = PickFrameRegions();
-                var acDoc = AcCore.DocumentManager.MdiActiveDocument;
-                if (acDoc == null) return;
-                // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
-                // 免得用户以为卡死了反复点。
-                AcadUtil.Say("正在扫描图框…");
-                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
-                AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
-                if (scan.Warnings.Count > 0)
-                    Logger.Warn("图框扫描提示：" + string.Join("；", scan.Warnings.ToArray()));
-                if (scan.Sheets.Count == 0)
-                {
-                    // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
-                    DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n要打开空白清单、手动点选图框吗？",
-                                    "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    if (r != DialogResult.Yes) return;
-                    // 落空清单继续走：用户可在清单里点「点选图框」逐个加入
-                }
-
-                List<SheetItem> confirmed;
-                using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
-                {
-                    ShowForm(ff);
-                    if (!ff.Confirmed) return;
-                    confirmed = ff.Items;
-                }
-
-                Point3d? pt = AskTablePoint();
-                RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
-                {
-                    return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
-                });
+                // 库已配置：直接扫描，让用户先看清单；如需调整图框库再点清单里的「管理图框库」
+                lib.Save();
+                RunFrameScanAndConfirm(lib);
             }
             catch (Exception ex) { Logger.Error("图框型批打失败", ex); MessageBox.Show("图框型批打失败：" + ex.Message); }
+        }
+
+        /// <summary>图框型核心后半段：框选范围 → 扫描 → 可编辑清单确认 → 打印。库已就绪时直接调用。</summary>
+        private static void RunFrameScanAndConfirm(FrameLibrary lib)
+        {
+            // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
+            List<Extents2d> regions = PickFrameRegions();
+            var acDoc = AcCore.DocumentManager.MdiActiveDocument;
+            if (acDoc == null) return;
+            // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
+            // 免得用户以为卡死了反复点。
+            AcadUtil.Say("正在扫描图框…");
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
+            AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
+            // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
+            try
+            {
+                var hitIds = scan.Sheets.Where(x => !x.BlockId.IsNull).Select(x => x.BlockId).ToList();
+                if (hitIds.Count > 0) AcadUtil.HighlightObjects(hitIds);
+            }
+            catch { }
+            if (scan.Warnings.Count > 0)
+                Logger.Warn("图框扫描提示：" + string.Join("；", scan.Warnings.ToArray()));
+            if (scan.Sheets.Count == 0)
+            {
+                // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
+                DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n要打开空白清单、手动点选图框吗？",
+                                "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) return;
+                // 落空清单继续走：用户可在清单里点「点选图框」逐个加入
+            }
+
+            List<SheetItem> confirmed;
+            using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
+            {
+                ShowForm(ff);
+                if (!ff.Confirmed) return;
+                confirmed = ff.Items;
+            }
+
+            Point3d? pt = AskTablePoint();
+            RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
+            {
+                return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
+            });
         }
 
         /// <summary>「生成图纸目录」按钮：只扫描/排序/出目录，不打印 PDF。</summary>

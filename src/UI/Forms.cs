@@ -364,7 +364,7 @@ namespace MPlot
     // ================================================================ 打印设置
     public sealed class SettingsForm : Form
     {
-        private readonly ComboBox _dev, _ctb, _colorMode, _scale, _printer;
+        private readonly ComboBox _dev, _ctb, _colorMode, _scale, _printer, _batchMode;
         private readonly CheckBox _styles, _lw, _center, _rot;
         private readonly NumericUpDown _ox, _oy, _margin, _num, _den, _copies;
 
@@ -405,6 +405,11 @@ namespace MPlot
             _scale = Ui.D(new[] { "自动按图框反算比例（推荐）", "强制 1:1", "布满纸张 ScaleToFit", "自定义比例" },
                           260, (int)c.ScaleMode);
 
+            // 批打方式记忆：每次询问 / 记住自动扫描 / 记住手动框选（对应 LastManualMode 的 null/false/true）
+            int bmIdx = 0;
+            if (c.LastManualMode.HasValue) bmIdx = c.LastManualMode.Value ? 2 : 1;
+            _batchMode = Ui.D(new[] { "每次询问", "记住：自动扫描", "记住：手动框选" }, 260, bmIdx);
+
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(12), AutoScroll = true };
             p.Controls.Add(Ui.Row(Ui.L("PDF 打印机(PC3)", 120), _dev));
             p.Controls.Add(Ui.Row(Ui.L("打印样式 CTB", 120), _ctb));
@@ -415,6 +420,8 @@ namespace MPlot
             p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", 120), _margin,
                                   Ui.L("纸张不变、内容缩小留白，默认 2mm；设 0 则贴边")));
             p.Controls.Add(Ui.Row(Ui.L("出图比例", 120), _scale));
+            p.Controls.Add(Ui.Row(Ui.L("批打方式", 120), _batchMode,
+                                  Ui.L("记住后，点菜单直接进，不再弹「选择批打方式」")));
             p.Controls.Add(Ui.Row(Ui.L("自定义比例", 120), Ui.L("分子"), _num, Ui.L("分母"), _den));
             p.Controls.Add(Ui.Row(_rot));
             p.Controls.Add(Ui.L("── 批打到纸张 ──"));
@@ -449,6 +456,9 @@ namespace MPlot
             c.WindowMarginMm = (double)_margin.Value;
             c.ScaleMode = (ScaleMode)_scale.SelectedIndex;
             c.CustomScaleNumerator = (double)_num.Value; c.CustomScaleDenominator = (double)_den.Value;
+            c.LastManualMode = _batchMode.SelectedIndex == 0
+                ? (bool?)null
+                : (bool?)(_batchMode.SelectedIndex == 2);
             c.DefaultPrinter = _printer.Text; c.PaperCopies = (int)_copies.Value;
             c.Save(); PaperMatcher.InvalidateCache();
             Ui.Info("打印设置已保存"); Close();
@@ -1228,12 +1238,17 @@ namespace MPlot
             List<Extents2d> got;
             using (Ui.StartInteraction(this))
             {
-                AcadUtil.Say("开始框选打印范围：框一个范围后，可继续框下一个；全部框完按回车结束");
+                AcadUtil.Say("开始框选打印范围：\n"
+                    + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
+                    + "  · 框完一个可继续框下一个，每个范围都会在图上高亮\n"
+                    + "  · 全部框完，在第一角点处直接按回车结束");
                 got = AcadUtil.PickRegionsWcs(
-                    "框选第 " + (_rects.Count + 1) + " 个范围 · 第一角点（回车结束）: ",
-                    "框选下一范围 · 第一角点（回车结束）: ", true);
+                    "框选第 " + (_rects.Count + 1) + " 个范围 · 第一角点（回车=结束）: ",
+                    "框选下一范围 · 第一角点（回车=结束）: ", true);
             }
             if (got == null || got.Count == 0) { _hint.Text = "本次没有框选到范围（已取消）。"; return; }
+            // 高亮框选到的范围，让用户一眼看到「框住了哪些内容」（复刻 MSteel）。
+            try { AcadUtil.HighlightRegions(got); } catch { }
             double mmPer = AcadUtil.MmPerUnit(doc.Database);
             foreach (Extents2d r in got)
             {

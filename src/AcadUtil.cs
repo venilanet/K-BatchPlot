@@ -34,6 +34,34 @@ namespace MPlot
             if (ed != null) ed.WriteMessage("\n" + msg);
         }
 
+        /// <summary>
+        /// 在图上高亮一批对象（设为 AutoCAD 的选中态：虚线 + 高亮），让用户框选后能直观看到
+        /// 「圈住了哪些图框」，而不是只能靠命令行文字去猜。对应 MSteel 的框选实时反馈。
+        /// 不提交事务、不改数据库，纯粹是视觉标记；下次绘图/选择会自动冲掉。
+        /// </summary>
+        public static void HighlightObjects(IEnumerable<ObjectId> ids)
+        {
+            if (ids == null) return;
+            Editor ed = Ed;
+            if (ed == null) return;
+            try
+            {
+                ObjectId[] arr = new List<ObjectId>(ids).ToArray();
+                if (arr.Length == 0) { ClearHighlight(); return; }
+                ed.SetImpliedSelection(arr);
+            }
+            catch (Exception ex) { Logger.Verbose("高亮选中对象跳过：" + ex.Message); }
+        }
+
+        /// <summary>清掉高亮（SetImpliedSelection 传空数组）。</summary>
+        public static void ClearHighlight()
+        {
+            Editor ed = Ed;
+            if (ed == null) return;
+            try { ed.SetImpliedSelection(new ObjectId[0]); }
+            catch (Exception ex) { Logger.Verbose("清除高亮跳过：" + ex.Message); }
+        }
+
         /// <summary>把经典菜单栏显示出来。AutoCAD 2015+ 默认 MENUBAR=0，不设这一下菜单根本看不见。</summary>
         public static void EnsureMenuBarVisible()
         {
@@ -454,6 +482,7 @@ namespace MPlot
         /// <summary>
         /// 在模型空间连续框选矩形范围，返回 WCS 的 Extents2d 列表。回车 / ESC 结束。
         /// 手动框选批量打印、录入图框时点取区域都走这里。allowMany=false 时只取一个。
+        /// 第二角点回车/右键 = 放弃「当前这一个」继续框下一个（不再把前面已框的全部作废）。
         /// </summary>
         public static List<Extents2d> PickRegionsWcs(string firstPrompt, string nextPrompt, bool allowMany)
         {
@@ -465,10 +494,10 @@ namespace MPlot
                 PromptPointOptions ppo = new PromptPointOptions("\n" + (res.Count == 0 ? firstPrompt : nextPrompt));
                 ppo.AllowNone = true;
                 PromptPointResult p1 = ed.GetPoint(ppo);
-                if (p1.Status != PromptStatus.OK) break;     // 回车 / ESC 结束
-                PromptCornerOptions pco = new PromptCornerOptions("\n指定另一角点（回车取消本次）: ", p1.Value);
+                if (p1.Status != PromptStatus.OK) break;     // 第一角点回车 / ESC = 结束整个框选
+                PromptCornerOptions pco = new PromptCornerOptions("\n指定另一角点（回车放弃本个范围）: ", p1.Value);
                 PromptPointResult p2 = ed.GetCorner(pco);
-                if (p2.Status != PromptStatus.OK) break;
+                if (p2.Status != PromptStatus.OK) continue;  // 第二角点回车 = 放弃本个，继续框下一个
                 Point3d a = UcsToWcs(p1.Value), b = UcsToWcs(p2.Value);
                 double x0 = Math.Min(a.X, b.X), x1 = Math.Max(a.X, b.X);
                 double y0 = Math.Min(a.Y, b.Y), y1 = Math.Max(a.Y, b.Y);
@@ -476,6 +505,38 @@ namespace MPlot
                 if (!allowMany) break;
             }
             return res;
+        }
+
+        /// <summary>
+        /// 高亮一批 WCS 矩形窗口内的对象（手动框选批量打印后调用）：让用户框完立刻看到
+        /// 「每个范围圈住了哪些图形」。用 SelectCrossingWindow 选中范围内对象再 SetImpliedSelection。
+        /// 纯视觉标记，不改数据库；失败安静跳过，不影响出图。
+        /// </summary>
+        public static void HighlightRegions(IEnumerable<Extents2d> regions)
+        {
+            if (regions == null) return;
+            Editor ed = Ed;
+            if (ed == null) return;
+            try
+            {
+                List<ObjectId> all = new List<ObjectId>();
+                foreach (Extents2d r in regions)
+                {
+                    if (r.MaxPoint.X <= r.MinPoint.X || r.MaxPoint.Y <= r.MinPoint.Y) continue;
+                    try
+                    {
+                        PromptSelectionResult psr = ed.SelectCrossingWindow(
+                            new Point3d(r.MinPoint.X, r.MinPoint.Y, 0),
+                            new Point3d(r.MaxPoint.X, r.MaxPoint.Y, 0));
+                        if (psr.Status != PromptStatus.OK || psr.Value == null) continue;
+                        foreach (SelectedObject so in psr.Value)
+                            if (so != null && !so.ObjectId.IsNull) all.Add(so.ObjectId);
+                    }
+                    catch { }
+                }
+                HighlightObjects(all);
+            }
+            catch (Exception ex) { Logger.Verbose("高亮框选范围跳过：" + ex.Message); }
         }
 
         /// <summary>手动框选一个矩形窗口（单张打印），返回 DCS 的 Extents2d。</summary>

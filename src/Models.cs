@@ -530,12 +530,20 @@ namespace MPlot
         public ScaleMode ScaleMode { get; set; }
         public double CustomScaleNumerator { get; set; }
         public double CustomScaleDenominator { get; set; }
+        /// <summary>
+        /// 记住上次「批打方式」的选择（null=每次询问；true=手动框选；false=自动扫描）。
+        /// 用户主动选过一次后记住，下次 MP_FRAME / MP_GENERAL 直接进，不再弹「选择批打方式」窗。
+        /// 想随时切换，在打印设置里改回「每次询问」即可。
+        /// </summary>
+        public bool? LastManualMode { get; set; }
         /// <summary>1 个图形单位 = 多少 mm。null/0 = 从 DWG 的 INSUNITS 自动推断；建筑图一般 mm=1。</summary>
         public double MmPerDrawingUnit { get; set; }
         public bool RotateToBestFit { get; set; }         // 图框旋转 90° 时自动把纸张转过来
         public bool HideSystemPrinters { get; set; }
-        /// <summary>打印前先弹出预览窗口（默认开，可在打印设置里关掉以一键直出）。</summary>
+        /// <summary>打印前先弹出预览窗口（默认关，可在打印设置里手动打开）。</summary>
         public bool PreviewBeforePrint { get; set; }
+        /// <summary>配置版本号：用于一次性迁移（例如把旧默认残留的 PreviewBeforePrint 重置为关）。</summary>
+        public int ConfigVersion { get; set; }
 
         // ---- 其余设置 ----
         public string OutputDir { get; set; }             // 空 = 当前 DWG 同目录 \PDF输出
@@ -589,7 +597,23 @@ namespace MPlot
                 if (File.Exists(ConfigPath)) MiniJson.Populate(File.ReadAllText(ConfigPath, Encoding.UTF8), c);
             }
             catch (Exception ex) { Logger.Warn("配置读取失败，使用默认值：" + ex.Message); }
+            MigrateConfig(c);
             return c;
+        }
+
+        /// <summary>一次性配置迁移。旧版本默认「打印前预览」开，导致批量导出每张先渲染一遍预览、整批工作量翻倍；
+        /// 这里把旧配置残留的 PreviewBeforePrint=true 重置为关（用户若确实需要，在设置里重新勾选即可）。</summary>
+        private static void MigrateConfig(GlobalConfig c)
+        {
+            try
+            {
+                if (c.ConfigVersion >= 2) return;   // 已是新版本，无需迁移
+                // 版本 < 2：旧默认预览开，重置为关，让老用户立刻提速
+                c.PreviewBeforePrint = false;
+                c.ConfigVersion = 2;
+                try { c.Save(); } catch { }
+            }
+            catch { }
         }
 
         public void Save()
@@ -610,10 +634,12 @@ namespace MPlot
             WindowMarginMm = 2.0;
             ScaleMode = ScaleMode.AutoFromFrame;
             CustomScaleNumerator = 1; CustomScaleDenominator = 100;
+            LastManualMode = null;   // 默认每次询问；用户选过一次后记住
             MmPerDrawingUnit = 0;   // 0 = 读 INSUNITS 自动推断
             RotateToBestFit = true;
             HideSystemPrinters = true;
-            PreviewBeforePrint = true;
+            PreviewBeforePrint = false;   // 默认关：批量导出直接出图，避免每张先渲染一遍预览、整批工作量翻倍
+            ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 2 并做一次性迁移
 
             OutputDir = "";
             GhostscriptPath = "";

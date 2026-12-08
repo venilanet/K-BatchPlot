@@ -75,7 +75,13 @@ namespace MPlot
             {
                 if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
                 {
-                    Thread.Sleep(400);
+                    // 前一个打印任务还没释放引擎：短间隔快速探测，通常几十 ms 内就能释放，
+                    // 不再固定 sleep 400ms 拖慢串行批打。
+                    for (int w = 0; w < 20; w++)
+                    {
+                        Thread.Sleep(30);
+                        if (PlotFactory.ProcessPlotState == ProcessPlotState.NotPlotting) break;
+                    }
                     if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
                     { error = "AutoCAD 正在执行另一个打印任务，请稍后重试"; return false; }
                 }
@@ -266,12 +272,13 @@ namespace MPlot
             catch (Exception ex) { error = "PDF 路径无效：" + ex.Message; return false; }
             if (!fi.Exists) { error = "PDF 文件不存在"; return false; }
             if (fi.Length <= 0) { error = "PDF 是空文件（0 字节）"; return false; }
-            // 还在被写入的文件独占打开会失败：等一会儿再试，最多约 2 秒
+            // 还在被写入的文件独占打开会失败：先快速探测（20ms 粒度），命中即继续，
+            // 不再每张固定空等 100ms×20 次。
             bool locked = false;
-            for (int i = 0; i < 20; i++)
+            for (int i = 0; i < 40; i++)
             {
                 try { using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) { } locked = false; break; }
-                catch { locked = true; Thread.Sleep(100); }
+                catch { locked = true; Thread.Sleep(i < 20 ? 20 : 100); }
             }
             if (locked) { error = "PDF 仍被占用、尚未完全写入"; return false; }
             try
@@ -305,13 +312,15 @@ namespace MPlot
         /// </summary>
         private static string ResolveProducedFile(string stem, string expected, DateTime started)
         {
-            for (int i = 0; i < 25; i++)
+            // 轮询等文件落盘：先快速探测（20ms 粒度），前 1 秒内文件通常已写出，命中即返回；
+            // 1 秒后仍没找到才转慢速兜底，避免每张图固定空等 100ms×25 次拖慢整批。
+            for (int i = 0; i < 50; i++)
             {
                 if (File.Exists(expected)) { try { if (new FileInfo(expected).Length > 0) return expected; } catch { } }
                 string upper = stem + ".PDF";
                 if (File.Exists(upper)) return upper;
                 if (File.Exists(stem)) return stem;   // 极少数驱动直接用主干名
-                Thread.Sleep(100);
+                Thread.Sleep(i < 30 ? 20 : 100);      // 前 600ms 快速轮询，之后放慢
             }
             try
             {

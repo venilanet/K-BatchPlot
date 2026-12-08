@@ -80,6 +80,19 @@ namespace MPlot
                     try { _grid.CommitEdit(DataGridViewDataErrorContexts.Commit); } catch { }
             };
             _grid.CellValueChanged += delegate(object s, DataGridViewCellEventArgs e) { OnCellValueChanged(e);};
+            // 点列头统一改（复刻 MSteel）：点「纸张」列头 → 弹统一纸张；点「比例」列头 → 弹统一比例。
+            // 直接作用于全部可见行，不用先选行，也不用去找顶部批量设置。
+            _grid.ColumnHeaderMouseClick += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.ColumnIndex == C_PAPER) { ApplyPaperToSelected(); }
+                else if (e.ColumnIndex == C_DEN) { ApplyDenToSelected(); }
+            };
+            // 双击列头快速排序（复刻 MSteel）：双击图号/图名/纸张/文件名列头，直接按该列排，
+            // 并同步顶部「排序」下拉。图号图名文件名用数字感知排序（A-2 在 A-10 前）。
+            _grid.ColumnHeaderMouseDoubleClick += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                SortByColumn(e.ColumnIndex);
+            };
             // 纸张下拉框：格值不在下拉列表里时不弹报错框（没有纸张的行格值是空的）
             _grid.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
             _grid.RowPostPaint += delegate(object s, DataGridViewRowPostPaintEventArgs e) { PaintRowNo(e);};
@@ -110,6 +123,7 @@ namespace MPlot
             Ui.B("下移", delegate { MoveRow(1);}, 70),
             Ui.B("纸张统计", delegate { ShowStat();}, 96),
             Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
+            Ui.B("管理图框库", delegate { ManageLibrary();}, 110),
             Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改；选中多行点上移/下移可整批移动。", 300)));
 
             _confirmBtn = Ui.B("确认导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
@@ -150,13 +164,15 @@ namespace MPlot
             // 纸张列改下拉框：每行点一下就能改纸张（A0/A1/A2/A3/A4/加长/自定义），不用再双击打字
             DataGridViewComboBoxColumn paperCol = new DataGridViewComboBoxColumn
             {
-                Name = "cPaper", HeaderText = "纸张", Width = 110,
-                FlatStyle = FlatStyle.Flat, DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton
+                Name = "cPaper", HeaderText = "纸张 ▲", Width = 110,
+                FlatStyle = FlatStyle.Flat, DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
+                ToolTipText = "点此列头可统一修改全部图纸的纸张"
             };
             foreach (string n in PaperPresets.Names) paperCol.Items.Add(n);
             _grid.Columns.Add(paperCol);
-            _grid.Columns.Add("cDen", "比例");
-            _grid.Columns["cDen"].Width = 80;
+            _grid.Columns.Add("cDen", "比例 ▲");
+            _grid.Columns["cDen"].Width = 84;
+            _grid.Columns["cDen"].ToolTipText = "点此列头可统一修改全部图纸的打印比例";
             _grid.Columns.Add("cFile", "文件名");
             _grid.Columns["cFile"].Width = 300;
             _grid.Columns.Add("cStatus", "导出状态");
@@ -768,6 +784,28 @@ namespace MPlot
             }
         }
 
+        /// <summary>双击列头快速排序：图号/图名列头 → 同步顶部「排序」下拉并重排；
+        /// 文件名列头 → 直接按文件主干数字感知排序（下拉里没有这项，故单独处理）。
+        /// 纸张/比例列头不参与双击排序：它们的「单击」已用于统一修改，双击会先触发单击导致动作叠加。</summary>
+        private void SortByColumn(int columnIndex)
+        {
+            if (_items.Count <= 1) return;
+            if (columnIndex == C_DN) { _sort.SelectedIndex = 1; return; }      // 触发 SelectedIndexChanged → SortList
+            if (columnIndex == C_TITLE) { _sort.SelectedIndex = 2; return; }
+            if (columnIndex == C_FILE)
+            {
+                List<SheetItem> sel = SelectedItems();
+                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.FileStem ?? "");
+                _items.Clear(); _items.AddRange(sorted);
+                RefreshGrid();
+                foreach (SheetItem s in sel)
+                {
+                    int idx = _items.IndexOf(s);
+                    if (idx >= 0 && idx < _grid.Rows.Count) _grid.Rows[idx].Selected = true;
+                }
+            }
+        }
+
         /// <summary>图号重排：按当前顺序给目标行（选中行，没选就全部可见行）重新编号为 图号前缀+序号。</summary>
         private void Renumber()
         {
@@ -958,6 +996,35 @@ namespace MPlot
             if (v.IndexOf(',') >= 0 || v.IndexOf('"') >= 0 || v.IndexOf('\n') >= 0)
                 v = "\"" + v + "\"";
             return v;
+        }
+
+        /// <summary>从清单直接打开图框库管理窗口（库已配置时 MP_FRAME 会跳过它，需要时在这里回去）。
+        /// 改完图框库后重新扫描，替换当前清单（用户手工改过的图号/纸张会丢，故先确认）。</summary>
+        private void ManageLibrary()
+        {
+            try { _grid.EndEdit();} catch {}
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            FrameLibrary lib = _lib;
+            using (FrameLibraryForm f = new FrameLibraryForm(lib))
+            {
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.ShowDialog(this);
+                lib = f.Library;
+            }
+            // 用户改了图框库后，重新扫描替换清单；已做的行级修改不保留（先提醒）
+            if (_items.Count > 0 && MessageBox.Show(
+                "图框库已更新。是否立即按新库重新扫描？\r\n（当前清单里手工改过的图号/纸张/比例会被覆盖）",
+                "重新扫描", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                var doc = AcCore.DocumentManager.MdiActiveDocument;
+                if (doc != null)
+                {
+                    ScanResult scan = FrameScanner.Scan(doc.Database, lib, _cfg);
+                    _items.Clear();
+                    _items.AddRange(scan.Sheets);
+                    RefreshGrid();
+                }
+            }
         }
 
         private void UpdateStat()
