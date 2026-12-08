@@ -13,6 +13,7 @@ using Extents2d = Autodesk.AutoCAD.DatabaseServices.Extents2d;
 // 会和 WinForms 的 FlowDirection 冲突（CS0104；2026-11-19 真机编译已踩过一次）。
 // 需要的类型用别名逐个引（Extents2d / ObjectId）。
 using ObjectId = Autodesk.AutoCAD.DatabaseServices.ObjectId;
+using AcCore = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace MPlot
 {
