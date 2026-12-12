@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title K-BatchPlot overlay merge and preview installer
+title K-BatchPlot installer - PDF preview + layout + overlay fix
 
 :: ---- auto elevate to administrator ----
 net session >nul 2>&1
@@ -17,7 +17,7 @@ set "DLL=%DST%\MPlot.dll"
 
 echo.
 echo ============================================================
-echo  K-BatchPlot - install overlay merge and preview fix (Program Files copy)
+echo  K-BatchPlot - install PDF preview + layout + overlay fix (Program Files copy)
 echo ============================================================
 echo.
 echo Source : %SRC%
@@ -63,10 +63,9 @@ echo [OK] Fixed DLL installed into Program Files folder.
 echo      Original DLL was backed up as MPlot.dll.bak (not deleted).
 echo.
 echo Next: fully CLOSE and REOPEN Tianzheng / AutoCAD.
-echo       Frame batch: after picking areas, red boxes and order numbers appear.
-echo       Frame list: use "Order Marks" / "Clear Marks" to check on drawing.
-echo       Export page: merge checkbox and merged PDF name are on the list.
-echo       Row preview still works with any installed image printer.
+echo       1) Row preview now prints a real PDF and opens it in your PDF reader.
+echo       2) List window: no overlapping text, Confirm/Cancel buttons visible.
+echo       3) After picking areas, red boxes and order numbers show on the drawing.
 echo.
 
 :end

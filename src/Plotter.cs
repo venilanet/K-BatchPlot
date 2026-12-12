@@ -460,6 +460,82 @@ namespace MPlot
         public static void ResetPreviewDevice() { _previewDevice = null; }
 
         /// <summary>
+        /// 预览（主路径）：直接用「真实导出同一条链路」把这一张打成一份临时 PDF，返回 PDF 路径。
+        /// 预览的就是最终要交付的 PDF——所见即所得，且不依赖本机有没有图片打印机
+        /// （精简安装的 AutoCAD / 天正常常一个 PNG/JPG 设备都没有，2026-12-12 真机即如此）。
+        /// 输出到系统临时目录 MPlotPrintPreview，绝不碰用户的输出目录、绝不覆盖真实 PDF。
+        /// </summary>
+        public static string RenderPreviewPdf(PlotRequest realReq, out string error)
+        {
+            error = "";
+            if (realReq == null) { error = "预览请求为空"; return ""; }
+            try
+            {
+                var doc = AcCore.DocumentManager.MdiActiveDocument;
+                if (doc == null) { error = "没有打开的图纸"; return ""; }
+
+                string dir = Path.Combine(Path.GetTempPath(), "MPlotPrintPreview");
+                try { Directory.CreateDirectory(dir); }
+                catch { error = "预览临时目录创建失败"; return ""; }
+
+                // 每次预览单独一个文件名，绝不与真实导出重名、绝不互相覆盖
+                string stem = Path.Combine(dir, "preview_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")
+                                                + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+
+                PlotRequest req = new PlotRequest
+                {
+                    Device = string.IsNullOrWhiteSpace(realReq.Device) ? "DWG To PDF.pc3" : realReq.Device,
+                    MediaName = realReq.MediaName,
+                    OutputStem = stem,
+                    LayoutId = realReq.LayoutId,
+                    WindowDcs = realReq.WindowDcs,
+                    ScaleMode = realReq.ScaleMode,
+                    ScaleNumerator = realReq.ScaleNumerator,
+                    ScaleDenominator = realReq.ScaleDenominator,
+                    Centered = realReq.Centered,
+                    StyleSheet = realReq.StyleSheet,
+                    PlotWithPlotStyles = realReq.PlotWithPlotStyles,
+                    PlotWithLineweights = realReq.PlotWithLineweights,
+                    ScaleLineweights = realReq.ScaleLineweights,
+                    Rotated90 = realReq.Rotated90,
+                    OriginX = realReq.OriginX,
+                    OriginY = realReq.OriginY,
+                    PlotToFile = true,
+                    ShowProgress = false,
+                    PreserveLayoutSetup = realReq.PreserveLayoutSetup
+                };
+
+                string produced = "", plotErr = "";
+                if (!Plot(req, out produced, out plotErr))
+                { error = string.IsNullOrEmpty(plotErr) ? "预览 PDF 生成失败" : plotErr; return ""; }
+                if (string.IsNullOrEmpty(produced) || !File.Exists(produced))
+                { error = "预览 PDF 未落盘"; return ""; }
+                return produced;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Logger.Verbose("预览 PDF 渲染失败：" + ex.Message);
+                return "";
+            }
+        }
+
+        /// <summary>用系统默认程序打开一份文件（预览 PDF 用）。失败返回 false + 原因。</summary>
+        public static bool OpenWithDefaultApp(string path, out string error)
+        {
+            error = "";
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) { error = "文件不存在"; return false; }
+            try
+            {
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(path);
+                psi.UseShellExecute = true;   // .NET 4 必须显式开，才会走系统关联程序
+                System.Diagnostics.Process.Start(psi);
+                return true;
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        /// <summary>
         /// 打印前预览：用与真实打印「完全相同」的窗口 / 比例 / 居中 / 旋转 / CTB，
         /// 只把输出设备换成本机可用的图片打印机，渲染成一张所见即所得的预览图。
         /// 输出到系统临时目录，绝不覆盖真实 PDF；失败返回空串 + 具体原因（调用方据此逐张记录，

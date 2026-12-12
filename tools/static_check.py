@@ -1451,7 +1451,8 @@ def check_round13():
 
     for label, src in (("图框型确认清单", fbform), ("手动框选清单", forms)):
         if all(k in src for k in ('Ui.C("合并导出为一个 PDF"', "Ui.T(_cfg.MergedFileName",
-                                  "public bool MergePdf", "public string MergedFileName", "_mergePdf,")):
+                                  "public bool MergePdf", "public string MergedFileName")) and (
+                "_mergePdf," in src or "_mergePdf;" in src):
             checks.append(label + "：底部有合并勾选+合集文件名输入，并暴露给打印入口")
         else:
             issues.append("第十三轮回退：" + label + "缺合并勾选/文件名输入/取值属性")
@@ -1466,6 +1467,66 @@ def check_round13():
         checks.append("合并开关/文件名仍由 BatchEngine 真正执行（写回配置即生效）")
     else:
         issues.append("第十三轮回退：BatchEngine 不再读 MergePdf/MergedFileName，界面选项将失效")
+    return checks, issues
+
+
+def check_round14():
+    """2026-12-12 真机三连反馈：
+    ① 预览报「本机没有图片打印机」——预览必须直接出 PDF（导出同一条链路），不能再只靠图片设备；
+    ② 确认清单顶部提示压字、底部「确认导出 PDF / 取消」按钮整个消失——底部必须固定高度 Panel + 明确 Dock；
+    ③ 框选后图上没红框——必须画进模型空间 + 画完 Regen/UpdateScreen + 复用图层时强制打开。
+    grep 级别防回退。"""
+    checks, issues = [], []
+    plotter = read("src/Plotter.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    overlay = read("src/SheetOrderOverlay.cs")
+
+    # ① 预览走 PDF
+    if "public static string RenderPreviewPdf" in plotter and "PlotToFile = true" in plotter:
+        checks.append("预览直接出 PDF（复用真实导出链路 Plot），不依赖图片打印机")
+    else:
+        issues.append("第十四轮回退：缺 Plotter.RenderPreviewPdf（预览会退回到图片打印机）")
+
+    if "public static bool OpenWithDefaultApp" in plotter and "UseShellExecute = true" in plotter:
+        checks.append("预览 PDF 用系统默认阅读器打开（UseShellExecute 显式开启）")
+    else:
+        issues.append("第十四轮回退：缺 OpenWithDefaultApp 或没开 UseShellExecute（PDF 打不开）")
+
+    if "Plotter.RenderPreviewPdf(req, out err)" in fbform and "RenderPreview(req, out err)" not in fbform:
+        checks.append("清单行「预览」按钮已改走 PDF 预览")
+    else:
+        issues.append("第十四轮回退：清单行预览仍走图片渲染 RenderPreview（本机无图片打印机必失败）")
+
+    # ② 窗口压字 + 按钮消失
+    if "_hint.MaximumSize" in fbform and "Ui.L(\"纸张列点下拉可单张改" in fbform:
+        checks.append("确认清单顶部提示改为自动换行自动撑高（不再压字）")
+    else:
+        issues.append("第十四轮回退：确认清单提示又变回固定宽度单行（会压字）")
+
+    for label, src, btn in (("图框型确认清单", fbform, "确认导出 PDF"),
+                            ("手动框选清单", forms, "开始打印")):
+        if ("Panel bottom" in src or "Panel b = new Panel" in src) and \
+                "Dock = DockStyle.Right" in src and "AutoSize = false" in src and btn in src:
+            checks.append(label + "：底部改固定高度 Panel + 右侧固定宽按钮条，按钮不会被裁掉")
+        else:
+            issues.append("第十四轮回退：" + label + "底部又用 AutoSize+RightToLeft 嵌套（按钮会消失）")
+
+    # ③ 图面红框
+    if "GetModelSpace" in overlay and "BlockTableRecord.ModelSpace" in overlay:
+        checks.append("图面编号画进模型空间（停在布局标签也能看到）")
+    else:
+        issues.append("第十四轮回退：图面编号又画到 CurrentSpaceId（布局下看不到红框）")
+
+    if "doc.Editor.Regen()" in overlay and "AcCore.UpdateScreen()" in overlay:
+        checks.append("编号画完强制 Regen + UpdateScreen（当场可见，不用等下一次视图操作）")
+    else:
+        issues.append("第十四轮回退：编号画完不刷新屏幕（事务提交了但图上不显示）")
+
+    if "old.IsOff = false" in overlay and "old.IsFrozen = false" in overlay:
+        checks.append("复用已存在的编号图层时强制打开/解冻/解锁（不会画了看不见）")
+    else:
+        issues.append("第十四轮回退：复用编号图层时不重开（图层被关/冻结后编号不可见）")
     return checks, issues
 
 
@@ -1697,7 +1758,14 @@ def main():
     for i in r13_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or st_issues)
+    print("\n--- 第十四轮防回退自检（预览改 PDF / 窗口压字与按钮消失 / 图面红框不显示）---")
+    r14_checks, r14_issues = check_round14()
+    for c in r14_checks:
+        print("  " + c)
+    for i in r14_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助）")

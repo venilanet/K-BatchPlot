@@ -64,7 +64,13 @@ namespace MPlot
             ClientSize = new Size(1120, 700);
             MinimumSize = new Size(900, 560);
 
-            _hint = Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」可看这张的打印效果（滚轮放大、拖动平移、双击切适合窗口/实际大小）；重复图号、重复文件名、空文件名会标红。\r\n「定位选中图纸」直接回图上看选中图框（可平移/缩放，按回车返回清单）；「图面编号」把当前清单的红框+打印顺序数字画到图上，没编号的图框就是漏选/漏打；「点选图框」可在图上连续点选图框块追加进清单（回车结束，Esc 取消）；点「确认导出 PDF」前会自动检查文件名、图框、纸张与输出目录。", 900);
+            _hint = Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」会按这行的纸张/比例打一份临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红。\r\n「定位选中图纸」直接回图上看选中图框（可平移/缩放，按回车返回清单）；「图面编号」把当前清单的红框+打印顺序数字画到图上，没编号的图框就是漏选/漏打；「点选图框」可在图上连续点选图框块追加进清单（回车结束，Esc 取消）；点「确认导出 PDF」前会自动检查文件名、图框、纸张与输出目录。", 0);
+            // ★ 提示文字很长：必须让它按宽度自动换行并自动撑高。
+            //   旧代码用固定宽度 900 + AutoSize=false，Label 高度只有一行，第二行文字直接压在下面
+            //   那一排按钮上（2026-12-12 真机截图反馈的「压字」）。
+            _hint.AutoSize = true;
+            _hint.MaximumSize = new Size(1090, 0);
+            _hint.Padding = new Padding(0, 2, 4, 6);
 
             _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 130, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter();};
@@ -109,7 +115,8 @@ namespace MPlot
             FlowLayoutPanel top = new FlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Top,
-                AutoSize = true, Padding = new Padding(10, 8, 10, 4)
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10, 8, 10, 4)
             };
             top.Controls.Add(_hint);
             top.Controls.Add(Ui.Row(
@@ -138,27 +145,38 @@ namespace MPlot
             Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改；选中多行点上移/下移可整批移动。", 300)));
 
             _confirmBtn = Ui.B("确认导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
-            // 底部两行：上排合并开关+合集名，下排统计与确认按钮（右对齐）。
-            // 用 TopDown 的 FlowLayoutPanel，AutoSize 会把两行都撑开，不会挡住清单。
-            FlowLayoutPanel bottom = new FlowLayoutPanel
-            {
-                FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Bottom,
-                AutoSize = true, Padding = new Padding(10, 2, 10, 6)
-            };
-            bottom.Controls.Add(Ui.Row(
-                _mergePdf,
-                Ui.L("合集文件名", 80), _mergedName,
-                Ui.L("不用写 .pdf；留空 = 图纸合集.pdf；确认后写回打印设置", 400)));
+            // ★ 底部两行必须用「固定高度 Panel + 明确 Dock」，不能用 AutoSize 的 RightToLeft 嵌套：
+            //   AutoSize 的 FlowLayoutPanel 在 RightToLeft 下算宽度会塌成 0，按钮直接被裁掉看不见
+            //   （2026-12-12 真机截图：底部只剩统计文字，「确认导出 PDF」和「取消」整个消失）。
+            Panel bottom = new Panel { Dock = DockStyle.Bottom, Height = 84, Padding = new Padding(10, 4, 10, 6) };
+
+            // 统计文字：Fill。★ 必须最先 Add —— WinForms 按「最后加入的子控件先停靠」排布，
+            //   Fill 先加才会排在最后、拿到剩余空间；先加 Top/Right 的话 Fill 会把整块吃掉。
+            _stat.Dock = DockStyle.Fill;
+            _stat.TextAlign = ContentAlignment.MiddleLeft;
+            _stat.Padding = new Padding(0, 4, 8, 0);
+            bottom.Controls.Add(_stat);
+
+            // 按钮行：右对齐固定宽度条，按钮从右往左排，宽度写死不会塌。
             FlowLayoutPanel btnRow = new FlowLayoutPanel
             {
-                FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = true, AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink
+                Dock = DockStyle.Right, Width = 300, FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false, AutoSize = false, Padding = new Padding(0, 4, 0, 0)
             };
             btnRow.Controls.Add(_confirmBtn);
             btnRow.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
-            btnRow.Controls.Add(_stat);
             bottom.Controls.Add(btnRow);
+
+            FlowLayoutPanel mergeRow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top, Height = 32, FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false, AutoSize = false
+            };
+            mergeRow.Controls.Add(_mergePdf);
+            mergeRow.Controls.Add(Ui.L("合集文件名", 80));
+            mergeRow.Controls.Add(_mergedName);
+            mergeRow.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf；确认后写回打印设置", 400));
+            bottom.Controls.Add(mergeRow);
 
             Controls.Add(_grid);
             Controls.Add(top);
@@ -849,8 +867,9 @@ namespace MPlot
         }
 
         /// <summary>预览单张：点某行的「预览」，按当前这行的纸张/比例设置，用与导出完全相同的
-        /// 请求渲染一张打印预览图，大图里看（可缩放），方便逐张核对打印效果——字会不会太小、
-        /// 内容有没有被裁、边框有没有缺。渲染失败直接报原因，不静默。</summary>
+        /// 请求打一份临时 PDF 并用系统默认阅读器打开——预览的就是最终要交付的 PDF。
+        /// 不依赖本机有没有图片打印机（精简版 AutoCAD/天正常常一个都没有）。
+        /// 预览 PDF 只写系统临时目录，绝不碰输出目录、绝不覆盖真实文件。</summary>
         private void PreviewRow(int row)
         {
             if (row < 0 || row >= _items.Count) return;
@@ -859,21 +878,27 @@ namespace MPlot
             for (int i = 0; i < _items.Count; i++) SyncRow(i);
             SheetItem s = _items[row];
             string err = "";
-            string png = "";
+            string pdf = "";
             try
             {
                 Cursor = Cursors.WaitCursor;
                 PlotRequest req = BatchEngine.BuildSinglePreviewRequest(s, _cfg);
                 if (req == null) err = "打印请求为空";
-                else png = Plotter.RenderPreview(req, out err);
+                else pdf = Plotter.RenderPreviewPdf(req, out err);
             }
             catch (Exception ex) { err = ex.Message; Logger.Verbose("单张预览失败：" + ex.Message); }
             finally { Cursor = Cursors.Default; }
-            if (string.IsNullOrEmpty(png)) { Ui.Warn("预览生成失败：" + err); return; }
+            if (string.IsNullOrEmpty(pdf)) { Ui.Warn("预览生成失败：" + err); return; }
+
             string caption = (s.DrawNo ?? "") + " " + (s.Title ?? "") + " · " + PaperDisplay(s) + " · " + ScaleText(s);
-            using (SingleSheetPreviewForm f = new SingleSheetPreviewForm(png, caption))
+            string openErr = "";
+            if (!Plotter.OpenWithDefaultApp(pdf, out openErr))
             {
-                f.ShowDialog(this);
+                Ui.Warn("预览 PDF 已生成，但没能自动打开：\n" + openErr + "\n\n预览文件位置：\n" + pdf);
+            }
+            else
+            {
+                AcadUtil.Say("预览 PDF 已打开：" + caption + "（临时文件，不影响正式导出）");
             }
             RefreshGrid();
         }

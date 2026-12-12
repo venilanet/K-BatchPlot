@@ -1213,20 +1213,28 @@ namespace MPlot
             p.Controls.Add(_hint);
             p.Controls.Add(_grid);
 
-            FlowLayoutPanel b = new FlowLayoutPanel
-            { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Bottom,
-              AutoSize = true, Padding = new Padding(8, 2, 8, 6) };
-            b.Controls.Add(Ui.Row(_mergePdf, Ui.L("合集文件名", 76), _mergedName,
-                                  Ui.L("留空 = 图纸合集.pdf；确认后写回打印设置", 260)));
+            // ★ 底部两行用固定高度 Panel + 明确 Dock：AutoSize 的 RightToLeft 嵌套会把按钮裁掉
+            //   （2026-12-12 真机反馈「确认打印按键都没有见到」的同一类根因）。
+            Panel b = new Panel { Dock = DockStyle.Bottom, Height = 78, Padding = new Padding(8, 4, 8, 6) };
             FlowLayoutPanel btnRow = new FlowLayoutPanel
             {
-                FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = true, AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink
+                Dock = DockStyle.Right, Width = 220, FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false, AutoSize = false, Padding = new Padding(0, 4, 0, 0)
             };
             btnRow.Controls.Add(Ui.B("开始打印", delegate { Print(); }, 110));
             btnRow.Controls.Add(Ui.B("取消", delegate { Close(); }, 90));
             b.Controls.Add(btnRow);
+
+            FlowLayoutPanel mergeRow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top, Height = 32, FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false, AutoSize = false
+            };
+            mergeRow.Controls.Add(_mergePdf);
+            mergeRow.Controls.Add(Ui.L("合集文件名", 76));
+            mergeRow.Controls.Add(_mergedName);
+            mergeRow.Controls.Add(Ui.L("留空 = 图纸合集.pdf；确认后写回打印设置", 260));
+            b.Controls.Add(mergeRow);
             Controls.Add(p); Controls.Add(_thumbs); Controls.Add(b);
             Paper = PaperPresets.Get("A3");
         }

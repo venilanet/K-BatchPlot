@@ -101,6 +101,7 @@ namespace MPlot
             Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
             if (doc == null || doc.Database == null) return;
             Database db = doc.Database;
+            int drawn = 0;
 
             try
             {
@@ -108,7 +109,11 @@ namespace MPlot
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
                     ObjectId layerId = EnsureLayer(tr, db);
-                    BlockTableRecord space = tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite) as BlockTableRecord;
+                    // ★ 必须画到「模型空间」而不是 CurrentSpaceId：
+                    //   图框扫描结果 WindowWcs 是模型坐标，用户当前若停在布局标签，
+                    //   画进图纸空间就永远看不到（2026-12-12 真机反馈「框选后没有红框」）。
+                    BlockTableRecord space = GetModelSpace(tr, db);
+                    if (space == null) space = tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite) as BlockTableRecord;
                     if (space == null) return;
 
                     for (int i = 0; i < rects.Count; i++)
@@ -145,10 +150,19 @@ namespace MPlot
                         space.AppendEntity(num);
                         tr.AddNewlyCreatedDBObject(num, true);
                         _ids.Add(num.ObjectId);
+                        drawn++;
                     }
                     tr.Commit();
                     _visible = _ids.Count > 0;
                 }
+                // ★ 画完必须强制重生成 + 刷新屏幕：只提交事务不刷新，AutoCAD 常常要等下一次
+                //   视图操作才把新实体画出来，用户当场看不到红框（2026-12-12 真机反馈）。
+                try { doc.Editor.Regen(); } catch { }
+                try { AcCore.UpdateScreen(); } catch { }
+                if (drawn > 0)
+                    AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号；没有编号的图框就是本次没选中。");
+                else
+                    AcadUtil.Say("图面编号：一个可画的范围都没有（范围尺寸为 0）。");
             }
             catch (Exception ex)
             {
@@ -157,12 +171,42 @@ namespace MPlot
             }
         }
 
+        /// <summary>取模型空间记录（写模式）；取不到返回 null，由调用方回退到当前空间。</summary>
+        private static BlockTableRecord GetModelSpace(Transaction tr, Database db)
+        {
+            try
+            {
+                BlockTable bt = tr.GetObject(db.BlockTableId, OpenMode.ForRead) as BlockTable;
+                if (bt == null || !bt.Has(BlockTableRecord.ModelSpace)) return null;
+                return tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite) as BlockTableRecord;
+            }
+            catch (Exception ex) { Logger.Verbose("取模型空间失败：" + ex.Message); return null; }
+        }
+
         /// <summary>专用图层设为不打印；就算用户忘记清标记，导出也不会带上红框和数字。</summary>
         private static ObjectId EnsureLayer(Transaction tr, Database db)
         {
             LayerTable lt = tr.GetObject(db.LayerTableId, OpenMode.ForRead) as LayerTable;
             if (lt == null) return ObjectId.Null;
-            if (lt.Has(LayerName)) return lt[LayerName];
+            if (lt.Has(LayerName))
+            {
+                // ★ 图层已存在时也要强制打开/解冻/解锁：
+                //   之前版本建过这个图层，用户一旦手动关掉或冻结，后面所有编号都会「画了但看不见」。
+                ObjectId oldId = lt[LayerName];
+                try
+                {
+                    LayerTableRecord old = tr.GetObject(oldId, OpenMode.ForWrite) as LayerTableRecord;
+                    if (old != null)
+                    {
+                        old.IsOff = false;
+                        old.IsFrozen = false;
+                        old.IsLocked = false;
+                        old.IsPlottable = false;
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("重开编号图层跳过：" + ex.Message); }
+                return oldId;
+            }
 
             lt.UpgradeOpen();
             LayerTableRecord ltr = new LayerTableRecord();
