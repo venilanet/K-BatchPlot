@@ -868,8 +868,17 @@ namespace MPlot
             string pt = (_paper.Text ?? "").Trim();
             PaperSpec ps = PaperPresets.Get(pt);
             if (ps == null) return;
+            int keptManual = 0;
             foreach (int i in idx)
             {
+                // ★ 2026-12-12 第三轮：改纸张只重算「按命名规则算出来的」文件名，
+                //   用户手改过的文件名绝不覆盖（审计 P1：旧实现无条件 BuildFileName，
+                //   用户改了 12 张的文件名，批量把 A0 改成 A3 之后全部被打回默认名）。
+                //   判定方法：现名 ≠ 用改之前的配置按规则算出的名字 = 手改过。
+                string oldStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
+                bool handEdited = !string.Equals((_items[i].FileStem ?? "").Trim(),
+                                                 (oldStem ?? "").Trim(), StringComparison.Ordinal);
+
                 if (_items[i].Config == null) _items[i].Config = new FrameEntry();
                 // ★ P0-8：选「自定义」时用还原后的真实纸张尺寸，绝不能用模型实测尺寸
                 if (pt == "自定义")
@@ -884,11 +893,16 @@ namespace MPlot
                 _items[i].Config.ScaleDenominator = 0;
                 // 文件名里的「图框大小」取自纸张：改纸张必须同步重算文件名，
                 // 否则纸张列变了、文件名还留着旧的 _自定义（2026-11-19 真机反馈）。
-                _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
+                // 手改过的名字跳过重算，只计数，事后明确告知。
+                if (handEdited) keptManual++;
+                else _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
                 InvalidateDecisionIfTargetChanged(_items[i]);   // ★ P0-13
             }
             RenumberIndex();
             RefreshGrid();
+            if (keptManual > 0)
+                Ui.Info("已改纸张。其中 " + keptManual + " 行的文件名是你手动改过的，已保留不动；"
+                    + "要按新纸张重新生成文件名，选中这些行点右键「应用命名规则」。");
         }
 
         private void ApplyDenToSelected()

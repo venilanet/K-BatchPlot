@@ -2314,6 +2314,106 @@ def check_round21():
 
     return checks, issues
 
+
+def check_round22():
+    """第二十二轮防回退：真机隐患六项（GS 死锁 / 预检 / 临时文件 / 加密 PDF / 手改名保护 / AUDIT 提示）。
+
+    依据 MSteel 帮助文档写明的真机故障 + 审计文档里标「会真出事」的项。
+    每条判据都设计成「新版有、旧版没有」，反向验证必须能在上一版抓出来。
+    """
+    checks, issues = [], []
+    pd = read("src/PdfMerger.cs")
+    pre = read("src/Preflight.cs")
+    tc = read("src/TempClean.cs")
+    bi = read("src/BuiltInPdfMerge.cs")
+    cmds = read("src/Commands.cs")
+    fbf = read("src/UI/FrameBatchForm.cs")
+    st = read("tools/selftest/Selftest.cs")
+
+    # ---- ① Ghostscript 读管道死锁 ----
+    if "BeginOutputReadLine" in pd and "BeginErrorReadLine" in pd:
+        checks.append("GS 的 stdout/stderr 都改异步读，不再同步 ReadToEnd 互等（防死锁）")
+    else:
+        issues.append("第二十二轮回退：GS 又退回同步 ReadToEnd，图纸多/有警告时会死锁")
+    if "StandardOutput.ReadToEnd()" in pd:
+        issues.append("第二十二轮回退：GS 又出现同步 ReadToEnd（stderr 写满就互等卡死）")
+    if "已中断" in pd and "p.Kill()" in pd:
+        checks.append("GS 超时会 Kill 并明确报「已中断」，不留下假死的后台进程")
+    else:
+        issues.append("第二十二轮回退：GS 超时只报错不 Kill，后台进程会一直占着输出文件")
+
+    # ---- ② 导出前预检（视角 / 不打印图层 / 真彩色）----
+    if "class Preflight" in pre and "CheckView" in pre and "CheckFrames" in pre:
+        checks.append("新增导出前预检模块（视角 + 图层 + 颜色，只读不改图）")
+    else:
+        issues.append("第二十二轮回退：预检模块缺失，环境问题又只能打完再猜")
+    if "!ltr.IsPlottable" in pre:
+        checks.append("预检能查出「图层不打印」（这类图框 CAD 自己就不画，导出必空白）")
+    else:
+        issues.append("第二十二轮回退：不再检查图层是否可打印，导出空白页无从解释")
+    if "IsByAci" in pre:
+        checks.append("预检能查出真彩色（黑白 CTB 对真彩不生效，导出仍是彩色）")
+    else:
+        issues.append("第二十二轮回退：不再检查真彩色，黑白样式失效时没人提示")
+    if "Preflight.CheckView()" in cmds and "Preflight.CheckFrames(" in cmds:
+        checks.append("批打流程在开打前调用预检（不是只在设置里摆着）")
+    else:
+        issues.append("第二十二轮回退：预检没接进批打流程，等于没做")
+    if "MessageBoxDefaultButton.Button2" in cmds:
+        checks.append("预检弹窗默认按钮是「否（继续）」，不会把用户吓到误点取消")
+    else:
+        issues.append("第二十二轮回退：预检弹窗默认停在「取消」，容易误停一整批")
+    if "AUDIT" in cmds:
+        checks.append("扫描不到图框时提示先 AUDIT 修复图纸（dwg 自带错误会致命错误/出坏 PDF）")
+    else:
+        issues.append("第二十二轮回退：扫不到图框只列三个原因，不提 AUDIT")
+
+    # ---- ③ 临时文件清理 ----
+    if "class TempClean" in tc and "MPlotPrintPreview" in tc and "MPlotTask_" in tc:
+        checks.append("临时文件清理只动本插件自己的目录/前缀（预览 / 缩略图 / 任务页 / GS 响应）")
+    else:
+        issues.append("第二十二轮回退：临时文件无人清理，打印会越来越慢、盘满后出 0 字节 PDF")
+    if "TempClean.RunAll()" in cmds:
+        checks.append("每次批打开头先清临时文件（不是靠用户手动清）")
+    else:
+        issues.append("第二十二轮回退：清理函数写了但没被调用")
+    if "preview_*.pdf" in tc and "KeepDays" in tc:
+        checks.append("预览 PDF 按「7 天 + 只留最新 40 个」双重上限清理，不会误删正在看的文件")
+    else:
+        issues.append("第二十二轮回退：预览清理没有时间/数量上限，容易删掉用户正在看的预览")
+
+    # ---- ④ 加密软件 / 坏 PDF ----
+    if "LooksLikePdf" in bi and "LooksLikePdf(f, out headWhy)" in bi:
+        checks.append("合并前逐个校验文件头，加密容器/未写完的文件当场点名（不再报「格式异常」）")
+    else:
+        issues.append("第二十二轮回退：合并前不校验文件头，加密软件环境下只报看不懂的错")
+    if "PDF 已加密（含 /Encrypt 字典）" in bi and "Ghostscript" in bi:
+        checks.append("加密 PDF 报错带上可执行出路（关加密导出 / 换 GS 通道 / 加白名单），不只说「已加密」")
+    else:
+        issues.append("第二十二轮回退：加密 PDF 只报「已加密」，用户不知道该干什么")
+    if "白名单" in bi:
+        checks.append("加密相关报错给出可执行建议（加白名单 / 关加密监控），不是只报错")
+    else:
+        issues.append("第二十二轮回退：加密报错没有可执行建议")
+
+    # ---- ⑤ 改纸张不覆盖手改文件名 ----
+    if "handEdited" in fbf and "keptManual" in fbf:
+        checks.append("改纸张只重算「按规则生成」的文件名，手改过的名字保留并计数告知")
+    else:
+        issues.append("第二十二轮回退：改纸张又无条件重算文件名，会覆盖用户手改的名字")
+    if "if (handEdited) keptManual++;" in fbf and "else _items[i].FileStem = Naming.BuildFileName" in fbf:
+        checks.append("手改名保护是分支判断，不是注释（真的不会覆盖）")
+    else:
+        issues.append("第二十二轮回退：手改名保护没形成分支，等于没保护")
+
+    # ---- ⑥ 自测覆盖 ----
+    if "第 7 组" in st and "LooksLikePdf" in st:
+        checks.append("纯逻辑自测新增 PDF 头校验组（正常 / 加密 / 截断 / 缺失 / 中间出现 %PDF-）")
+    else:
+        issues.append("第二十二轮回退：PDF 头校验没有自测覆盖")
+
+    return checks, issues
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -2598,7 +2698,14 @@ def main():
     for i in r21_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or st_issues)
+    print("\n--- 第二十二轮防回退自检（GS 死锁 / 预检 / 临时文件 / 加密 PDF / 手改名 / AUDIT）---")
+    r22_checks, r22_issues = check_round22()
+    for c in r22_checks:
+        print("  " + c)
+    for i in r22_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

@@ -337,6 +337,67 @@ namespace MPlot
             }
             catch (Exception ex) { Check("ConfigStore 组", false, ex.GetType().Name + ": " + ex.Message); }
 
+            // ============================================================ 第 7 组：PDF 头校验（加密软件）
+            // 依据：MSteel 帮助文档写明装了加密客户端（IP-Guard/亿赛通/天锐绿盾）的机器上，
+            //       刚生成的 PDF 会被换成加密容器，合并时读到的是密文 → 合并失败或产出坏 PDF。
+            // 要求：能认出「像 PDF」「被加密」「没写完」「不存在」四种，且原因里有可执行提示。
+            Console.WriteLine();
+            Console.WriteLine("--- 第 7 组：PDF 头校验（加密软件 / 截断 / 缺失）---");
+            try
+            {
+                string dir7 = Path.Combine(Path.GetTempPath(), "mplot_selftest_pdfhead_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir7);
+
+                // ① 正常 PDF 头
+                string good = Path.Combine(dir7, "good.pdf");
+                byte[] goodBytes = new byte[200];
+                byte[] sig = Encoding.ASCII.GetBytes("%PDF-1.4\n");
+                Array.Copy(sig, goodBytes, sig.Length);
+                File.WriteAllBytes(good, goodBytes);
+                string why1;
+                Check("正常 %PDF- 头判为可读", BuiltInPdfMerge.LooksLikePdf(good, out why1), why1);
+
+                // ② 加密容器：长度够但头是随机二进制
+                string enc = Path.Combine(dir7, "enc.pdf");
+                byte[] encBytes = new byte[512];
+                Random rnd = new Random(20261212);
+                rnd.NextBytes(encBytes);
+                File.WriteAllBytes(enc, encBytes);
+                string why2;
+                bool ok2 = BuiltInPdfMerge.LooksLikePdf(enc, out why2);
+                Check("加密容器判为不可读", !ok2, why2);
+                Check("加密原因里给出「加密软件/白名单」可执行提示",
+                      !string.IsNullOrEmpty(why2) && (why2.Contains("加密") || why2.Contains("白名单")), why2);
+
+                // ③ 没写完：文件过小
+                string cut = Path.Combine(dir7, "cut.pdf");
+                File.WriteAllBytes(cut, Encoding.ASCII.GetBytes("%PDF-1.4"));
+                string why3;
+                bool ok3 = BuiltInPdfMerge.LooksLikePdf(cut, out why3);
+                Check("截断文件判为不可读", !ok3, why3);
+                Check("截断原因里说明「没写完 / 截断」",
+                      !string.IsNullOrEmpty(why3) && (why3.Contains("没写完") || why3.Contains("截断")), why3);
+
+                // ④ 文件不存在
+                string why4;
+                Check("文件不存在判为不可读且不抛异常",
+                      !BuiltInPdfMerge.LooksLikePdf(Path.Combine(dir7, "不存在.pdf"), out why4)
+                      && !string.IsNullOrEmpty(why4), why4);
+
+                // ⑤ 拒绝误伤：正文里出现 %PDF- 但不在开头的文件必须仍判不可读
+                string fake = Path.Combine(dir7, "fake.pdf");
+                byte[] fakeBytes = new byte[300];
+                fakeBytes[0] = (byte)'X';
+                byte[] inner = Encoding.ASCII.GetBytes("%PDF-1.7\n");
+                Array.Copy(inner, 0, fakeBytes, 100, inner.Length);
+                File.WriteAllBytes(fake, fakeBytes);
+                string why5;
+                Check("%PDF- 出现在中间不算合法头", !BuiltInPdfMerge.LooksLikePdf(fake, out why5), why5);
+
+                try { Directory.Delete(dir7, true); } catch { }
+            }
+            catch (Exception ex) { Check("PDF 头校验组", false, ex.GetType().Name + ": " + ex.Message); }
+
             Console.WriteLine("RESULT PASS=" + _pass + " FAIL=" + _fail);
             return _fail == 0 ? 0 : 1;
         }

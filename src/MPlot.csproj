@@ -96,6 +96,8 @@
     <Compile Include="Plotter.cs" />
     <Compile Include="BuiltInPdfMerge.cs" />
     <Compile Include="PdfMerger.cs" />
+    <Compile Include="Preflight.cs" />
+    <Compile Include="TempClean.cs" />
     <Compile Include="Catalog.cs" />
     <Compile Include="BatchEngine.cs" />
     <Compile Include="MenuBuilder.cs" />

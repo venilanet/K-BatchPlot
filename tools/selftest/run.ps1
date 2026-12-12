@@ -44,7 +44,7 @@ if ($cscCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
 }
 Write-Host ('  OK  selftest.exe  ' + (Get-Item -LiteralPath $exe).Length + ' bytes') -ForegroundColor Green
 
-Write-Host '=== [C] 运行 5 组纯逻辑断言 ===' -ForegroundColor Cyan
+Write-Host '=== [C] 运行 7 组纯逻辑断言 ===' -ForegroundColor Cyan
 & $exe $work 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
 $logicCode = $LASTEXITCODE
 

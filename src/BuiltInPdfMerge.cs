@@ -32,6 +32,54 @@ namespace MPlot
         private static readonly Regex PagesRefRx = new Regex(@"/Pages\s+\d+\s+\d+\s+R");
 
         // ================================================================ 对外入口
+        /// <summary>
+        /// 检查文件「看起来像不像一个正常的 PDF」，并给出人能看懂的原因。
+        /// 加密软件（IP-Guard / 亿赛通 / 天锐绿盾）会把刚生成的 PDF 换成加密容器，
+        /// 文件头不再是 %PDF-；没写完的文件长度会明显偏小。这两种都算「读不了」。
+        /// </summary>
+        public static bool LooksLikePdf(string path, out string reason)
+        {
+            reason = "";
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) { reason = "文件不存在"; return false; }
+                FileInfo fi = new FileInfo(path);
+                if (fi.Length < 128) { reason = "文件只有 " + fi.Length + " 字节，没写完或被截断"; return false; }
+
+                byte[] head = new byte[8];
+                int n;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    n = fs.Read(head, 0, head.Length);
+                if (n < 5) { reason = "文件头读不到 5 个字节"; return false; }
+                string sig = Encoding.ASCII.GetString(head, 0, n);
+                if (sig.StartsWith("%PDF-", StringComparison.Ordinal)) return true;
+
+                // 加密容器通常是随机二进制；极少数是加了自定义头的明文。两种情况都给可执行建议。
+                reason = "文件头不是 %PDF-（实际是 " + Printable(sig) + "）。"
+                       + "最可能是被加密软件（IP-Guard / 亿赛通 / 天锐绿盾等）实时加密了，"
+                       + "请把本插件和输出目录加入加密软件的白名单，或先把输出目录临时关闭加密监控再批打";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                reason = "读取文件头失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>把不可打印字节转成 . 以便报错信息里能安全显示。</summary>
+        private static string Printable(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "(空)";
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                if (c >= 32 && c < 127) sb.Append(c);
+                else sb.Append('.');
+            }
+            return sb.ToString();
+        }
+
         public static bool Merge(List<string> files, string outputPath, out string error)
         {
             error = "";
@@ -41,10 +89,24 @@ namespace MPlot
             int pageTotal = 0;
             foreach (string f in files)
             {
+                // ★ 2026-12-12 第三轮：加密软件检测。
+                //   MSteel 帮助文档写明：装了加密客户端（IP-Guard / 亿赛通 / 天锐绿盾等）的机器上，
+                //   刚生成的单页 PDF 会被实时加密，合并时读到的不是 PDF 而是加密容器，
+                //   结果是「合并失败」甚至产出打不开的 PDF。要先把它说清楚，而不是报「格式异常」。
+                string headWhy;
+                if (!LooksLikePdf(f, out headWhy))
+                {
+                    error = "内置合并读不了 " + Path.GetFileName(f) + "：" + headWhy;
+                    return false;
+                }
+
                 SrcDoc d;
                 string e;
                 if (!SrcDoc.Load(f, out d, out e))
-                { error = "内置合并无法读取 " + Path.GetFileName(f) + "：" + e; return false; }
+                {
+                    error = "内置合并无法读取 " + Path.GetFileName(f) + "：" + e;
+                    return false;
+                }
                 if (d.PageNums.Count == 0)
                 { error = "内置合并未找到页面：" + Path.GetFileName(f); return false; }
                 docs.Add(d);
@@ -303,7 +365,17 @@ namespace MPlot
                     int tEnd = text.IndexOf("startxref", p, StringComparison.Ordinal);
                     if (tEnd < 0) tEnd = Math.Min(text.Length, p + 4096);
                     string trailer = text.Substring(p, tEnd - p);
-                    if (Regex.IsMatch(trailer, @"/Encrypt\b")) { error = "PDF 已加密"; return false; }
+                    // ★ 2026-12-12 第三轮：报错补上可执行出路。
+                    //   旧版只回「PDF 已加密」四个字，用户不知道该干什么，只会以为插件坏了。
+                    if (Regex.IsMatch(trailer, @"/Encrypt\b"))
+                    {
+                        error = "PDF 已加密（含 /Encrypt 字典），内置合并不解密。"
+                              + "两条出路：① CAD 打印设置里关掉「加密 PDF」重新导出；"
+                              + "② 改用 Ghostscript 合并通道（它能解密后合并）；"
+                              + "③ 若文件是被加密软件（IP-Guard / 亿赛通 / 天锐绿盾）实时加密的，"
+                              + "请把输出目录加入加密软件白名单";
+                        return false;
+                    }
                     if (Regex.IsMatch(trailer, @"/Prev\b")) { error = "PDF 含增量更新，请用 Ghostscript 通道"; return false; }
                     if (Regex.IsMatch(trailer, @"/XRefStm\b")) { error = "PDF 含混合 xref 流"; return false; }
                     Match rm = RootRx.Match(trailer);

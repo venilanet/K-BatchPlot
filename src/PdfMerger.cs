@@ -287,10 +287,38 @@ namespace MPlot
                 psi.StandardErrorEncoding = Encoding.UTF8;
                 using (Process p = Process.Start(psi))
                 {
-                    string so = p.StandardOutput.ReadToEnd();
-                    string se = p.StandardError.ReadToEnd();
-                    if (!p.WaitForExit(180000)) { try { p.Kill(); } catch { } error = "Ghostscript 超时"; return false; }
-                    if (p.ExitCode != 0) { error = "GS 退出码 " + p.ExitCode + "：" + Truncate(se + so); return false; }
+                    // ★ 2026-12-12 第三轮修死锁：旧代码先 ReadToEnd(stdout) 再 ReadToEnd(stderr)。
+                    //   GS 在图纸多/有警告时会把 stderr 写满管道缓冲区（约 4KB）后阻塞，
+                    //   而这边还在等 stdout 读到 EOF —— 双方互等，进程永久卡住（界面假死）。
+                    //   改成两个管道都用异步事件收集，主线程只负责 WaitForExit。
+                    StringBuilder so = new StringBuilder();
+                    StringBuilder se = new StringBuilder();
+                    p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e != null && e.Data != null) { lock (so) { so.AppendLine(e.Data); } }
+                    };
+                    p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e != null && e.Data != null) { lock (se) { se.AppendLine(e.Data); } }
+                    };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    if (!p.WaitForExit(180000))
+                    {
+                        try { p.Kill(); } catch { }
+                        // 杀进程后也要等一下，避免僵尸进程继续占着输出文件
+                        try { p.WaitForExit(5000); } catch { }
+                        error = "Ghostscript 超时（180 秒未完成，已中断）";
+                        return false;
+                    }
+                    // WaitForExit(超时) 返回 true 之后还要无参再调一次，才能保证异步输出全部读完
+                    try { p.WaitForExit(); } catch { }
+
+                    string soText, seText;
+                    lock (so) { soText = so.ToString(); }
+                    lock (se) { seText = se.ToString(); }
+                    if (p.ExitCode != 0) { error = "GS 退出码 " + p.ExitCode + "：" + Truncate(seText + soText); return false; }
                 }
                 return File.Exists(outputPath) && new FileInfo(outputPath).Length > 0;
             }

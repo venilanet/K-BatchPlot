@@ -444,6 +444,11 @@ namespace MPlot
         /// </summary>
         private static void RunFrameScanAndConfirm(FrameLibrary lib, bool askRegions)
         {
+            // ★ 2026-12-12 第三轮：开打前先清自己的临时文件。
+            //   MSteel 帮助文档明确写「临时文件堆积会导致打印越来越慢」；
+            //   系统盘被占满时 DWG To PDF 还会直接写出 0 字节 PDF。
+            //   只清本插件自己的目录/前缀，不碰 %TEMP% 里别人的文件。
+            TempClean.RunAll();
             while (true)
             {
                 bool reselect;
@@ -502,11 +507,46 @@ namespace MPlot
                 if (scan.Sheets.Count == 0)
                 {
                     // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
-                    DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n要打开空白清单、手动点选图框吗？",
+                    DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n"
+                                    + "如果这张图以前能扫到、现在突然扫不到，多半是图纸本身有错误：\n"
+                                    + "先在命令行执行 AUDIT 回车，选「是(Y)」修复，存盘后再批打。\n\n"
+                                    + "要打开空白清单、手动点选图框吗？",
                                     "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (r != DialogResult.Yes) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
                     // 落空清单继续走：用户可在清单里点「点选图框」逐个加入
                 }
+
+                // ★ 2026-12-12 第三轮：导出前预检（视角 / 不打印图层 / 真彩色）。
+                //   依据 MSteel 帮助文档写明的真机故障：非俯视 → 输出偏移或空白；
+                //   图框图层不打印 → 整页空白；真彩色 → 黑白 CTB 失效。
+                //   只提示、不阻断、不改图；用户选「否」就照原样继续（默认按钮也是「否」）。
+                try
+                {
+                    if (scan.Sheets.Count > 0)
+                    {
+                        string viewWarn = Preflight.CheckView();
+                        List<string> frameWarns = Preflight.CheckFrames(acDoc.Database, scan.Sheets);
+                        string found = Preflight.Describe(viewWarn, frameWarns);
+                        if (found.Trim().Length > 0)
+                        {
+                            Logger.Warn("导出前预检：" + found.Replace("\r\n", " ").Replace("\n", " "));
+                            DialogResult stop = MessageBox.Show(
+                                "导出前检查发现下面这些情况，可能让导出的 PDF 空白、位置偏移或不是黑白：\n\n"
+                                + found
+                                + "\n要现在停下、把图调整好再批打吗？\n（点「否」= 我知道，按现在这样继续导出）",
+                                "K-批量打印 · 导出前检查",
+                                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                            if (stop == DialogResult.Yes)
+                            {
+                                AcadUtil.Say("已停下：请先按提示调整视角 / 图层 / 颜色，再重新批打。");
+                                SheetOrderOverlay.Clear();
+                                AcadUtil.ClearHighlight();
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("导出前预检失败（不影响批打）：" + ex.Message); }
 
                 List<SheetItem> confirmed;
                 using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
