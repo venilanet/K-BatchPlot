@@ -33,6 +33,10 @@ namespace MPlot
         public bool Plotted { get; set; }
         public bool IsGeneralLayout { get; set; }
         public string Error { get; set; }
+        /// <summary>★ 第三批：块名不在图框库、靠「像图框」判据自动收进来的行（清单标红）。</summary>
+        public bool UnknownFrame { get; set; }
+        /// <summary>★ 第三批：通用型布局标签顺序（Layout.TabOrder）。</summary>
+        public int LayoutTabOrder { get; set; }
     }
 
     internal static class AcadUtil

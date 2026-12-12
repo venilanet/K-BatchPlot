@@ -150,7 +150,10 @@ namespace MPlot
                     {
                         PaperSpec g = PaperPresets.GuessScaled(cw, ch, 1, 1,
                             fc.Paper == null ? "" : fc.Paper.Preset);
-                        if (g != null && !g.IsCustom) { fc.Paper = g; paperAuto = true; }
+                        // ★ 第三批（审计 P1-9）：未知块的纸张不能留空——留空则比例算不出、
+                        //   预检直接报错，「没录入也能先用」就不成立。猜不到标准幅面时
+                        //   用「自定义（还原后宽×高）」落地，并在来源里标未录入。
+                        if (g != null && (!g.IsCustom || fc.Paper == null)) { fc.Paper = g; paperAuto = true; }
                     }
                     bool rotated = FrameScanner.NeedsRotation(wMm, hMm, fc.Paper, cfg.RotateToBestFit);
 
@@ -184,9 +187,11 @@ namespace MPlot
                         DrawNo = meta.DrawNo ?? "",
                         Title = meta.Title ?? "",
                         Rev = meta.Rev ?? "",
-                        MetaSource = BuildMetaSource(meta, paperAuto, cw, ch, sc, boundaryAbnormal),
+                        MetaSource = BuildMetaSource(meta, paperAuto, cw, ch, sc, boundaryAbnormal)
+                                     + (f == null ? "；未录入·自动识别（块名不在图框库，纸张按实测自动识别，请核对）" : ""),
                         PaperAutoDetected = paperAuto,
                         PosAutoDetected = meta.DrawNoPos.HasValue || meta.TitlePos.HasValue,
+                        UnknownFrame = (f == null),
                         Center = new Point3d(
                             (wcs.MinPoint.X + wcs.MaxPoint.X) / 2,
                             (wcs.MinPoint.Y + wcs.MaxPoint.Y) / 2, 0)

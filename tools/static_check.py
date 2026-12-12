@@ -399,9 +399,11 @@ def check_win7():
     return checks, issues
 
 
-# 菜单 4 项：通用型 / 图框型 / 打印设置 / 一键卸载…，名称与顺序逐字一致
+# ★ 第三批：菜单只留三项「批打 PDF / 打印设置 / 一键卸载…」，名称与顺序逐字一致。
+#   旧的「批打到文件 (通用型) / (图框型)」两个入口会让第一次用的人先做选择题，
+#   与「最简单、最直观」的最高原则冲突；这两个命令仍保留，只是不占菜单位。
 MENU_EXPECT = [
-    "批打到文件 (通用型)", "批打到文件 (图框型)", "打印设置", "一键卸载…",
+    "批打 PDF", "打印设置", "一键卸载…",
 ]
 # 用户明确不要的入口：既不能出现在菜单，也不能注册成 CAD 命令
 MENU_REMOVED = [
@@ -427,14 +429,23 @@ def check_behavior(raw_map):
     issues, checks = [], []
     all_raw = "\n".join(raw_map.values())
     mb = raw_map.get("MenuBuilder.cs", "")
-    pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Z0-9_]+)"\s*\)', mb)
+    # ★ 第三批：只取菜单上真正显示的那一组（Items）；HiddenCommands 是「不在菜单上、命令行仍可用」
+    #   的命令（MP_FRAME / MP_GENERAL / MP_MENU），不能算进菜单项。
+    items_block = ""
+    m_items = re.search(r'MenuItemDef\[\]\s+Items\s*=\s*\{(.*?)\};', mb, re.S)
+    if m_items:
+        items_block = m_items.group(1)
+    pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Z0-9_]+)"\s*\)', items_block)
     labels, cmds = [p[0] for p in pairs], [p[1] for p in pairs]
     if labels != MENU_EXPECT:
         issues.append("菜单 %d 项名称/顺序与需求清单不一致：%s" % (len(MENU_EXPECT), labels))
     else:
         checks.append("菜单 %d 项名称与顺序：逐字一致" % len(MENU_EXPECT))
     registered = set(re.findall(r'\[CommandMethod\(\s*"([A-Z0-9_]+)"', all_raw))
-    notreg = [c for c in cmds if c not in registered]
+    # 菜单项 + 不在菜单上的命令都必须已注册
+    hidden_pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Z0-9_]+)"\s*\)', mb)
+    all_cmds = [p[1] for p in hidden_pairs]
+    notreg = [c for c in all_cmds if c not in registered]
     if notreg:
         issues.append("菜单项调用了未注册命令：%s" % notreg)
     else:
@@ -444,12 +455,14 @@ def check_behavior(raw_map):
         issues.append("仍注册了用户要求移除的命令：%s" % badreg)
     else:
         checks.append("已移除 8 个不需要的命令注册")
-    expected = set(cmds) | set(["MP_MENU"])
+    # ★ 第三批：注册的命令 = 菜单 3 项 + 不在菜单上但仍可用的 MP_FRAME / MP_GENERAL / MP_MENU
+    expected = set(all_cmds)
     if registered != expected:
-        issues.append("命令注册与精简后的菜单不一致：多=%s 少=%s"
+        issues.append("命令注册与菜单/隐藏命令清单不一致：多=%s 少=%s"
                       % (sorted(registered - expected), sorted(expected - registered)))
     else:
-        checks.append("命令注册恰好为 5 个（4 项菜单 + MP_MENU）")
+        checks.append("命令注册恰好为 %d 个（菜单 %d 项 + 不在菜单上的 %d 个）"
+                      % (len(expected), len(cmds), len(expected) - len(cmds)))
     if "MP_MENU" not in registered:
         issues.append("缺少 MP_MENU（菜单挂不上时的手工重建入口）")
     if "ForEachComItem" not in mb:
@@ -612,12 +625,20 @@ def check_behavior(raw_map):
     else:
         issues.append("四边留白 v2 要素缺失（纸张不放大/比例留白/窗口不外扩），可能退回产生巨大白边的旧方案")
     # 8) 预览：整批导出前闸门已撤（第十轮实测太慢），现在以清单里「逐行预览」为准。
-    # 旧规则要求 PreviewBeforePrint 开关 + PreviewHook 注册，与现行设计冲突，按真机结论纠正。
-    # Models/BatchEngine 里保留字段用于迁移旧配置（默认 false），不能再出现在设置界面。
+    # ★ 第三批：PreviewBeforePrint 配置字段与 BatchEngine 的预览闸门代码已彻底删除
+    #   （用户改不了、UI 从不注册，纯死开关）。规则改为「不得复活」。
     if 'PreviewBeforePrint' in forms:
         issues.append("设置里仍有已失效的 PreviewBeforePrint 开关（整批预览闸门已撤，会误导用户）")
-    if 'PreviewBeforePrint = false' not in models:
-        issues.append("PreviewBeforePrint 旧字段默认不为 false，老配置迁移后仍可能触发整批预览")
+    # 只扫代码行：注释里回顾旧实现时提到这些名字不算回退
+    models_code = "\n".join(l.split("//")[0] for l in models.splitlines())
+    batch_code = "\n".join(l.split("//")[0] for l in batch.splitlines())
+    forms_code = "\n".join(l.split("//")[0] for l in forms.splitlines())
+    if 'PreviewBeforePrint' in models_code or 'PreviewBeforePrint' in batch_code:
+        issues.append("第三批回退：PreviewBeforePrint 死开关又回来了（已彻底删除，不得复活）")
+    if 'PreviewHook' in batch_code or 'PreviewDecision' in batch_code:
+        issues.append("第三批回退：BatchEngine 的整批预览闸门（PreviewHook / PreviewDecision）又回来了")
+    if 'PreviewFailed' in batch_code or 'PreviewFailed' in forms_code:
+        issues.append("第三批回退：BatchResult.PreviewFailed 又回来了")
     # 2026-12-12 审计 P0-9 / P0-14：整批预览窗与图片预览窗已按审计要求删除，
     # 清单行预览改为直接出 PDF。旧规则「必须保留 PrintPreviewForm / RenderPreview」已作废，
     # 改为要求「不得复活旧图片预览链路」。
@@ -1851,6 +1872,105 @@ def check_round17():
     return checks, issues
 
 
+def check_round18():
+    """2026-12-12 审计第三批「简单易用改造」（用户最高原则）：
+    主按钮三步流程、菜单三项、清单只露日常操作、设置收敛一处删死开关、
+    未知图框自动识别先出图、图框库降级校准入口、通用型给确认清单、单一版本号。grep 级别。"""
+    checks, issues = [], []
+    commands = read("src/Commands.cs")
+    menu = read("src/MenuBuilder.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    models = read("src/Models.cs")
+    scanner = read("src/FrameScanner.cs")
+    picker = read("src/BlockPicker.cs")
+    batch = read("src/BatchEngine.cs")
+    version = read("src/Version.cs")
+    asm = read("src/Properties/AssemblyInfo.cs")
+    pkg = read("Bundle/MPlot.bundle/PackageContents.xml")
+
+    # ---- ① 主按钮三步流程 ----
+    if '[CommandMethod("MP_BATCH")]' in commands and "RunFrameScanAndConfirm(lib, false)" in commands:
+        checks.append("主按钮：MP_BATCH 直接扫描全图 → 确认清单 → 导出（不进图框库窗口、不问框选）")
+    else:
+        issues.append("第十八轮回退：主按钮 MP_BATCH 没了，或又回到「先进图框库窗口」的老流程")
+
+    # ---- ② 菜单三项 ----
+    if '"批打 PDF"' in menu and '"MP_BATCH"' in menu and "HiddenCommands" in menu:
+        checks.append("菜单三项：批打 PDF / 打印设置 / 一键卸载；框选与通用型降级为隐藏命令")
+    else:
+        issues.append("第十八轮回退：菜单又变回四项（或没有把 MP_BATCH 放第一位）")
+
+    # ---- ③ 清单只露日常操作 ----
+    if "高级…" in fbform and "Visible = false" in fbform:
+        checks.append("清单：批量/筛选/排序/编号/管理图框库全部收进默认折叠的「高级」面板")
+    else:
+        issues.append("第十八轮回退：清单顶部又堆回 17 个按钮")
+    if '"导出 PDF ("' in fbform:
+        checks.append("清单：确认按钮直接写「导出 PDF (N 张)」")
+    else:
+        issues.append("第十八轮回退：确认按钮文案又回到「确认导出 PDF」")
+    if "Keys.Delete" in fbform and "CellDoubleClick" in fbform:
+        checks.append("清单：Delete = 删行、双击只读列 = 预览（按人类习惯）")
+    else:
+        issues.append("第十八轮回退：Delete 删行 / 双击预览被删掉")
+
+    # ---- ④ 未知图框自动识别先出图 ----
+    if "AutoRecognizeUnknownFrames" in models and "LooksLikeFrame" in scanner and "UnknownFrame" in scanner:
+        checks.append("没录入也能先用：未录入块按「像图框」判据自动收进清单并标橙")
+    else:
+        issues.append("第十八轮回退：未录入块又一律跳过（第一次用必须先录图框库）")
+    if "unknownFrame && !LooksLikeFrame" in scanner:
+        checks.append("自动识别有判据护栏：非图框块（正方形/细长条/非标准幅面）不会涌进清单")
+    else:
+        issues.append("第十八轮回退：自动识别没有判据，设备块/家具块会全涌进清单")
+    if "UnknownFrame" in fbform:
+        checks.append("清单里未录入行整行标橙 + 提示来源，误收的删掉即可")
+    else:
+        issues.append("第十八轮回退：未录入行没有任何视觉提醒")
+    # 点选路径：未知块不能留空纸张（审计 P1-9）
+    picker_code = "\n".join(l.split("//")[0] for l in picker.splitlines())
+    if "!g.IsCustom || fc.Paper == null" in picker_code:
+        checks.append("点选未知块：纸张落「自定义（还原后宽×高）」，不再留空导致预检报错")
+    else:
+        issues.append("第十八轮回退：点选未知块又回到「纸张留空、比例算不出、预检报错」")
+
+    # ---- ⑤ 设置收敛一处 + 删死开关 ----
+    if "class MiscSettingsForm" not in forms and "高级…" in forms:
+        checks.append("设置只在一处改：「其余设置」窗已并入「打印设置」的高级折叠区")
+    else:
+        issues.append("第十八轮回退：又出现第二个设置窗口，或设置窗没有高级折叠区")
+    if "RestoreFromJson" in models and "RestoreFromJson(c, before)" in forms:
+        checks.append("设置保存失败会回滚内存并弹窗（不再「内存已改、磁盘没改」静默走人）")
+    else:
+        issues.append("第十八轮回退：设置保存失败又静默")
+    if "_ox.Enabled = !_center.Checked" in forms and "UpdateMarginWarn" in forms:
+        checks.append("设置互斥联动：居中时偏移禁用；留白超 20mm 给软警告")
+    else:
+        issues.append("第十八轮回退：居中时偏移仍可编辑（改了不生效），或留白没有软上限提醒")
+
+    # ---- ⑥ 通用型给确认清单 ----
+    if "class GeneralConfirmForm" in forms and "RunGeneralBatch(List<SheetItem> sheets" in batch:
+        checks.append("通用型：先给确认清单（按 TabOrder 列出、默认全勾、空布局标注）再导出")
+    else:
+        issues.append("第十八轮回退：通用型又点命令直接开打（用户看不到要打哪些布局）")
+    if "LayoutTabOrder" in scanner and "OrderBy(x => x.LayoutTabOrder)" in scanner:
+        checks.append("通用型按 CAD 标签顺序（TabOrder）出图，不再按布局名字母序")
+    else:
+        issues.append("第十八轮回退：通用型又按布局名排序")
+
+    # ---- ⑦ 单一版本号 ----
+    if 'Version = "3.0.0"' in version and 'AssemblyVersion("3.0.0.0")' in asm and 'AppVersion="3.0.0"' in pkg:
+        checks.append("单一版本号：AppVersion 3.0.0 = 程序集 3.0.0.0 = PackageContents 3.0.0")
+    else:
+        issues.append("第十八轮回退：版本号又各处不一致（AppVersion / 程序集 / PackageContents）")
+    if "AppVersion.Full" in commands:
+        checks.append("启动提示与日志读 AppVersion，不再写死 v1.0.0")
+    else:
+        issues.append("第十八轮回退：启动日志又写死版本号")
+    return checks, issues
+
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -2107,7 +2227,14 @@ def main():
     for i in r17_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or st_issues)
+    print("\n--- 第十八轮防回退自检（审计第三批：简单易用改造）---")
+    r18_checks, r18_issues = check_round18()
+    for c in r18_checks:
+        print("  " + c)
+    for i in r18_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

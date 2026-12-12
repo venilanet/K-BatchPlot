@@ -52,6 +52,13 @@ namespace MPlot
         public bool PaperAutoDetected { get; set; }
         /// <summary>本张图号/图名的位置是自动定位到的（属性位置或标题栏文字位置）。</summary>
         public bool PosAutoDetected { get; set; }
+        /// <summary>
+        /// ★ 第三批：本张图框的块名不在图框库里，是靠「像图框」判据自动收进来的。
+        /// 清单里必须标红提醒（可能误收设备块/家具块），用户删行即可。
+        /// </summary>
+        public bool UnknownFrame { get; set; }
+        /// <summary>★ 第三批：通用型的布局标签顺序（Layout.TabOrder），出图顺序按它排而不是按名字。</summary>
+        public int LayoutTabOrder { get; set; }
     }
 
     /// <summary>手动框选的一个打印范围及其识别到的图号/图名，供批量打印使用。</summary>
@@ -460,7 +467,17 @@ namespace MPlot
 
                         string name = AcadUtil.EffectiveBlockName(br, tr);
                         FrameEntry f = FindConfig(lib, name);
-                        if (f == null) { if (!string.IsNullOrEmpty(name)) unmatched.Add(name); continue; }
+                        bool unknownFrame = false;
+                        if (f == null)
+                        {
+                            if (!string.IsNullOrEmpty(name)) unmatched.Add(name);
+                            // ★ 第三批「没录入也能先用」：未录入的块不再一律跳过。
+                            //   开启 AutoRecognizeUnknownFrames 时先建临时条目（不入库），
+                            //   后面用 LooksLikeFrame 判「像不像图框」，像才收进清单。
+                            if (!cfg.AutoRecognizeUnknownFrames || string.IsNullOrEmpty(name)) continue;
+                            unknownFrame = true;
+                            f = new FrameEntry { BlockName = name, Paper = null };
+                        }
 
                         // 外部参照里的图框默认不收
                         if (!cfg.ScanXrefFrames && IsFromXref(br, tr)) continue;
@@ -518,9 +535,14 @@ namespace MPlot
                         {
                             PaperSpec g = PaperPresets.GuessScaled(cw, ch, 1, 1,
                                 fc.Paper == null ? "" : fc.Paper.Preset);
-                            if (g != null && !g.IsCustom) { fc.Paper = g; paperAuto = true; }
+                            // ★ 第三批：库纸张为空（未录入 / 点选的未知块）时，自定义也必须接受——
+                            //   否则纸张留空、比例算不出、预检直接报错，「没录入也能先用」就不成立（审计 P1-9）。
+                            //   已录入条目仍然只认标准幅面，绝不拿「自定义 84100mm」覆盖库里的纸张。
+                            if (g != null && (!g.IsCustom || fc.Paper == null)) { fc.Paper = g; paperAuto = true; }
                             // 猜不到标准幅面时保留库纸张，绝不拿「自定义 84100mm」覆盖它。
                         }
+                        // ★ 第三批：未录入块必须「像图框」才收，否则图纸里的设备块 / 家具块会全涌进清单。
+                        if (unknownFrame && !LooksLikeFrame(name, cw, ch)) continue;
                         bool dnAnchorManual = f.HasDnAnchor, ttAnchorManual = f.HasTtAnchor;
                         // ★ 学习键加布局 + 纸张 + 方向 + 动态状态：旧实现只按块名记第一张，
                         //   第一张错就带偏整批（审计 P1）。本批学到的锚点一律按局部坐标存（AnchorSpace=1）。
@@ -580,9 +602,11 @@ namespace MPlot
                                 + (!string.IsNullOrEmpty(meta.DrawNo) && !string.IsNullOrEmpty(meta.DrawNoFrom) ? "；图号←" + meta.DrawNoFrom : "")
                                 + (paperAuto ? "；纸张自动；实测" + ((int)Math.Round(cw)).ToString() + "×" + ((int)Math.Round(ch)).ToString() + "mm" + ScaleNote(sc) : "")
                                 + ((meta.DrawNoPos.HasValue || meta.TitlePos.HasValue) ? "；位置自动" : "")
-                                + (boundaryAbnormal ? "；边界异常" : ""),
+                                + (boundaryAbnormal ? "；边界异常" : "")
+                                + (unknownFrame ? "；未录入·自动识别（块名不在图框库，纸张按实测自动识别，请核对）" : ""),
                             PaperAutoDetected = paperAuto,
                             PosAutoDetected = meta.DrawNoPos.HasValue || meta.TitlePos.HasValue,
+                            UnknownFrame = unknownFrame,
                             Center = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0)
                         };
                         res.Sheets.Add(item);
@@ -705,6 +729,36 @@ namespace MPlot
         }
 
         // ---------------------------------------------------------------- 匹配
+        /// <summary>
+        /// ★ 第三批「像图框」判据：未录入图框库的块，只有满足下列条件之一才自动收进清单。
+        ///   ① 块名带图框关键词（图框 / 图幅 / 图签 / frame / title / tk）；
+        ///   ② 按实测尺寸反推能命中标准幅面（GuessScaled 返回非自定义）。
+        /// 一律排除：近似正方形、细长条（长宽比 &gt; 4）、比 A4 小得多的块——
+        /// 否则图纸里的设备块、家具块会全涌进清单。
+        /// 误收的行在清单里标红（UnknownFrame），用户删掉即可；
+        /// 关掉 AutoRecognizeUnknownFrames 就退回「只认图框库」的旧行为。
+        /// </summary>
+        public static bool LooksLikeFrame(string blockName, double measuredW, double measuredH)
+        {
+            if (measuredW <= 0 || measuredH <= 0) return false;
+            double lo = Math.Min(measuredW, measuredH);
+            double hi = Math.Max(measuredW, measuredH);
+            if (lo < 120 || hi < 180) return false;      // 比 A4（297×210）小得多 → 不是图框
+            double ratio = hi / lo;
+            if (ratio < 1.05) return false;               // 近似正方形 → 不是图框
+            if (ratio > 4.0) return false;                // 细长条 → 不是图框
+
+            string n = (blockName ?? "").ToLowerInvariant();
+            if (n.Contains("图框") || n.Contains("图幅") || n.Contains("图签")
+                || n.Contains("frame") || n.Contains("title") || n.Contains("tk"))
+                return true;
+
+            // 实测尺寸可能是「纸张 × 插入比例」（A1 以 1:100 插入 = 84100×59400），
+            // GuessScaled 内部会遍历常见比例反推标准幅面，所以这里能认出来。
+            PaperSpec g = PaperPresets.GuessScaled(measuredW, measuredH, 1, 1, "");
+            return g != null && !g.IsCustom;
+        }
+
         public static FrameEntry FindConfig(FrameLibrary lib, string blockName)
         {
             if (lib == null || string.IsNullOrEmpty(blockName)) return null;
@@ -1000,6 +1054,25 @@ namespace MPlot
                         {
                             Layout lo = tr.GetObject(de.Value, OpenMode.ForRead) as Layout;
                             if (lo == null || lo.ModelType) continue;
+                            // ★ 第三批（审计 P1）：按布局标签顺序（TabOrder）排，不再按布局名字母序——
+                            //   用户在 CAD 里排好的标签顺序才是出图顺序；名字排序会把「A、B、A:B」打乱。
+                            int tab = 0;
+                            try { tab = lo.TabOrder; } catch { }
+                            // 空布局检测：布局自己的块表记录里一个实体都没有 → 打出来就是一张空白页。
+                            // 不直接跳过（万一判断有偏差会丢图），标出来让用户在确认清单里取消勾选。
+                            bool empty = false;
+                            try
+                            {
+                                BlockTableRecord lbtr = tr.GetObject(lo.BlockTableRecordId, OpenMode.ForRead) as BlockTableRecord;
+                                empty = (lbtr == null);
+                                if (lbtr != null)
+                                {
+                                    bool any = false;
+                                    foreach (ObjectId oid in lbtr) { any = true; break; }
+                                    empty = !any;
+                                }
+                            }
+                            catch { }
                             result.Add(new SheetItem
                             {
                                 Seq = ++i,
@@ -1007,9 +1080,12 @@ namespace MPlot
 
                                 LayoutId = de.Value,
                                 LayoutName = de.Key,
+                                LayoutTabOrder = tab,
                                 BlockName = de.Key,
                                 Config = new FrameEntry { Priority = i, NameTemplate = "N_C" },
                                 DrawNo = "", Title = de.Key, Rev = "",
+                                MetaSource = (empty ? "空布局（布局内没有任何实体，打出来是空白页，建议取消勾选）" : "")
+                                            + (tab > 0 ? "" : "；标签顺序未知"),
                                 Center = Point3d.Origin
                             });
                         }
@@ -1018,7 +1094,9 @@ namespace MPlot
                 catch (Exception ex) { Logger.Warn("布局扫描失败：" + ex.Message); }
                 tr.Commit();
             }
-            result = NaturalSort(result, x => x.LayoutName ?? "");
+            // ★ 排序：按布局标签顺序（TabOrder）。旧实现按名字排，与用户在 CAD 里排的标签顺序不一致。
+            //   OrderBy 是稳定排序，TabOrder 取不到（0）时保持字典原顺序。
+            result = result.OrderBy(x => x.LayoutTabOrder).ToList();
             for (int i = 0; i < result.Count; i++)
             {
                 result[i].Index = i + 1;

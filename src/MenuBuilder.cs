@@ -14,24 +14,36 @@ namespace MPlot
     }
 
     /// <summary>
-    /// 顶部菜单栏「K-批量打印」，共 4 项：
-    ///   批打到文件 (通用型) / 批打到文件 (图框型) / 打印设置 / 一键卸载…。不加分隔符、不加图标。
+    /// 顶部菜单栏「K-批量打印」，★ 第三批只留三项：
+    ///   批打 PDF / 打印设置 / 一键卸载…。不加分隔符、不加图标。
+    ///
+    /// 旧版是「批打到文件 (通用型) / 批打到文件 (图框型) / 打印设置 / 一键卸载」四项，
+    /// 第一次用的人得先做选择题（我该点哪个？），与「最简单、最直观」的最高原则冲突。
+    /// 现在唯一入口是「批打 PDF」= MP_BATCH：直接扫描全图 → 确认清单 → 导出。
+    /// MP_FRAME（框选范围）/ MP_GENERAL（通用型）命令仍然保留，只是不再占菜单位，
+    /// 需要时从清单的「高级」入口或命令行调用。
     ///
     /// 为什么用 COM 的 dynamic 而不是生成 CUIX：
     ///   1) 老批打工具就是往当前菜单组 Add PopupMenu + InsertInMenuBar，行为一致；
     ///   2) 不需要引用 AcCui.dll，也不需要随包带一个二进制 .cuix，避开 AutoCAD 版本差异；
     ///   3) dynamic 走 IDispatch 后期绑定，Interop 类型库版本换了也不会编译失败。
-    /// 菜单若因权限/精简 CUI 配置创建失败，4 个命令仍可直接在命令行调用（MP_MENU 可重建菜单）。
+    /// 菜单若因权限/精简 CUI 配置创建失败，命令仍可直接在命令行调用（MP_MENU 可重建菜单）。
     /// </summary>
     public static class MenuBuilder
     {
         public const string MenuTitle = "K-批量打印";
 
         public static readonly MenuItemDef[] Items = {
-            new MenuItemDef("批打到文件 (通用型)",  "MP_GENERAL"),
-            new MenuItemDef("批打到文件 (图框型)",  "MP_FRAME"),
-            new MenuItemDef("打印设置",             "MP_PRINTSET"),
-            new MenuItemDef("一键卸载…",           "MP_UNINSTALL")
+            new MenuItemDef("批打 PDF",   "MP_BATCH"),
+            new MenuItemDef("打印设置",   "MP_PRINTSET"),
+            new MenuItemDef("一键卸载…",  "MP_UNINSTALL")
+        };
+
+        /// <summary>菜单上不显示、但仍然可用的命令（清单「高级」入口 / 命令行）。</summary>
+        public static readonly MenuItemDef[] HiddenCommands = {
+            new MenuItemDef("批打到文件 · 框选范围（图框型）", "MP_FRAME"),
+            new MenuItemDef("批打到文件 · 按布局（通用型）",   "MP_GENERAL"),
+            new MenuItemDef("重建菜单",                       "MP_MENU")
         };
 
         private static bool _ok;
@@ -282,7 +294,8 @@ namespace MPlot
         {
             List<string> lines = new List<string>();
             foreach (MenuItemDef d in Items) lines.Add("  " + d.Label.PadRight(24) + " → " + d.Command);
-            lines.Add("  (重建菜单)                  → MP_MENU");
+            lines.Add("  —— 以下不在菜单上，需要时直接敲命令 ——");
+            foreach (MenuItemDef d in HiddenCommands) lines.Add("  " + d.Label.PadRight(24) + " → " + d.Command);
             return string.Join(Environment.NewLine, lines.ToArray());
         }
     }

@@ -172,9 +172,9 @@ namespace MPlot
 
         // ================================================================ 标签页 2
         /// <summary>
-        /// 目录/输出/合并/命名等「全局设置」此前在这里和「其余设置」各有一份编辑入口，用户分不清改哪个生效。
-        /// 现在收敛为一处：本页只做只读说明 + 一个按钮跳到统一的「其余设置」窗（MiscSettingsForm），
-        /// 两份 UI 都写同一份 config.json，改任何一处都生效，不再有第二套编辑控件。
+        /// ★ 第三批「设置只在一个地方改」：目录/输出/合并/命名等全局设置全部并入「打印设置」窗
+        /// （日常三项 + 折叠的「高级」），原来的「其余设置」窗已删除。
+        /// 本页只留一个按钮跳过去，不再有第二套编辑控件。
         /// </summary>
         private void BuildTab2()
         {
@@ -182,14 +182,9 @@ namespace MPlot
 
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true };
             p.Controls.Add(Ui.L("排序、输出目录、图纸目录（CSV / DWG 表格）、PDF 合并、命名前缀这些全局设置，"));
-            p.Controls.Add(Ui.L("统一放在「打印设置」和「其余设置」里管理，不在这里重复维护。"));
+            p.Controls.Add(Ui.L("统一在「打印设置」里改（日常三项在最上面，其余在「高级」里），这里不重复维护。"));
             p.Controls.Add(Ui.L("点下面的按钮直接打开设置窗口（改完立即生效，图框库本身不受影响）。"));
             p.Controls.Add(Ui.Row(
-                Ui.B("打开「其余设置」", delegate
-                {
-                    using (MiscSettingsForm m = new MiscSettingsForm())
-                        m.ShowDialog(this);
-                }, 160),
                 Ui.B("打开「打印设置」", delegate
                 {
                     using (SettingsForm s = new SettingsForm())
@@ -197,7 +192,7 @@ namespace MPlot
                 }, 150)));
             p.Controls.Add(Ui.L(""));
             p.Controls.Add(Ui.L("说明：图框信息录入页只管「哪一种图框、什么纸张、怎么命名」；"));
-            p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在上面的设置窗口里。"));
+            p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在「打印设置」里。"));
             tp.Controls.Add(p);
             _tabs.TabPages.Add(tp);
         }

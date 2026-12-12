@@ -637,9 +637,7 @@ namespace MPlot
         public double MmPerDrawingUnit { get; set; }
         public bool RotateToBestFit { get; set; }         // 图框旋转 90° 时自动把纸张转过来
         public bool HideSystemPrinters { get; set; }
-        /// <summary>打印前先弹出预览窗口（默认关，可在打印设置里手动打开）。</summary>
-        public bool PreviewBeforePrint { get; set; }
-        /// <summary>配置版本号：用于一次性迁移（例如把旧默认残留的 PreviewBeforePrint 重置为关）。</summary>
+        /// <summary>配置版本号：用于一次性迁移。</summary>
         public int ConfigVersion { get; set; }
 
         // ---- 其余设置 ----
@@ -668,6 +666,13 @@ namespace MPlot
         public bool ScanPaperSpace { get; set; }
         public bool ScanXrefFrames { get; set; }
         public bool RectFrameFallback { get; set; }       // 图框是普通矩形多段线时的兜底
+        /// <summary>
+        /// ★ 第三批「没录入也能先用」：未录入图框库的块，只要看起来像图框
+        /// （块名带图框关键词，或还原插入比例后命中标准幅面）就自动收进清单，
+        /// 纸张按实测自动识别，来源标「未录入·自动识别」并标红提醒。
+        /// 默认开——第一次用的人不录图框库也能直接出图；误收的行在清单里删掉即可。
+        /// </summary>
+        public bool AutoRecognizeUnknownFrames { get; set; }
         public bool TitleBarTextFallback { get; set; }    // 块无属性时，按标题栏位置找文字
         /// <summary>图框属性读取模式：DisplayText 读动态块显示值（默认），RawAttribute 只读 ATTRIB 存储值。</summary>
         public AttrReadMode AttrReadMode { get; set; }
@@ -717,16 +722,29 @@ namespace MPlot
         /// <summary>★ P0-3：最近一次 Load 失败的原因（供 UI 弹窗告知用户）；成功时为空串。</summary>
         public static string LastLoadError { get; private set; }
 
-        /// <summary>一次性配置迁移。旧版本默认「打印前预览」开，导致批量导出每张先渲染一遍预览、整批工作量翻倍；
-        /// 这里把旧配置残留的 PreviewBeforePrint=true 重置为关（用户若确实需要，在设置里重新勾选即可）。</summary>
+        /// <summary>
+        /// ★ 第三批：把保存前的 JSON 灌回实例。设置窗落盘失败时用它回滚内存，
+        /// 保证「内存 = 磁盘」，绝不出现「内存已改、磁盘没改」后静默走人（审计 P1）。
+        /// </summary>
+        public static void RestoreFromJson(GlobalConfig c, string json)
+        {
+            if (c == null || string.IsNullOrEmpty(json)) return;
+            MiniJson.Populate(json, c);
+        }
+
+        /// <summary>
+        /// 一次性配置迁移。
+        /// ★ 第三批：旧的「打印前整批预览」开关（PreviewBeforePrint）已彻底删除——
+        ///   设置窗没有勾选框、UI 也从不注册预览回调，用户改不了也用不上，纯属死开关。
+        ///   现在预览只走清单行「预览」按钮（直接出 PDF，预览所见 = 导出所得）。
+        ///   老配置文件里的该字段会被 MiniJson.Populate 当未知字段忽略，不影响读取。
+        /// </summary>
         private static void MigrateConfig(GlobalConfig c)
         {
             try
             {
-                if (c.ConfigVersion >= 2) return;   // 已是新版本，无需迁移
-                // 版本 < 2：旧默认预览开，重置为关，让老用户立刻提速
-                c.PreviewBeforePrint = false;
-                c.ConfigVersion = 2;
+                if (c.ConfigVersion >= 3) return;   // 已是新版本，无需迁移
+                c.ConfigVersion = 3;
                 try { c.Save(); } catch { }
             }
             catch { }
@@ -753,8 +771,7 @@ namespace MPlot
             MmPerDrawingUnit = 0;   // 0 = 读 INSUNITS 自动推断
             RotateToBestFit = true;
             HideSystemPrinters = true;
-            PreviewBeforePrint = false;   // 默认关：批量导出直接出图，避免每张先渲染一遍预览、整批工作量翻倍
-            ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 2 并做一次性迁移
+            ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 3
 
             OutputDir = "";
             GhostscriptPath = "";
@@ -784,6 +801,7 @@ namespace MPlot
             ScanPaperSpace = false;
             ScanXrefFrames = false;
             RectFrameFallback = true;
+            AutoRecognizeUnknownFrames = true;   // ★ 第三批：默认开，没录入图框库也能先出图
             TitleBarTextFallback = true;
             AttrReadMode = AttrReadMode.DisplayText;
             IgnoreEmptyNames = false;

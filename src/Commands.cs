@@ -50,7 +50,8 @@ namespace MPlot
                 // ★ 2026-12-12 审计 P0-9 / P0-14：整批预览窗与图片预览窗已彻底删除
                 //   （旧预览用图片介质、只比宽高比，与导出必然可能脱节；生成期间还能重入点确认）。
                 //   清单行「预览」直接出 PDF（复用真实导出链路），预览所见 = 导出所得。
-                //   BatchEngine.PreviewHook 机制保留但保持未注册，不再有可达的旧预览路径。
+                // ★ 第三批：连 BatchEngine 里的预览闸门代码与 PreviewBeforePrint 配置一起删掉
+                //   （用户改不了、UI 从不注册，纯死开关）。预览只剩清单行「预览」一条路。
 
                 // 有些单位用精简 CUI / 权限受限，Initialize 阶段 COM 菜单接口还没就绪，
                 // 首次创建会失败。切图纸时重试一次；再挂一个 Idle 兜底，保证「装完重启就有菜单」。
@@ -82,10 +83,11 @@ namespace MPlot
                 }
                 catch (Exception ex) { Logger.Verbose("Idle 事件不可用（不影响命令）：" + ex.Message); }
 
-                Logger.Info("K-批量打印 v1.0.0 已加载；菜单=" + menu);
-                AcadUtil.Say("K-批量打印 已加载。MP_FRAME 图框型批打 / MP_GENERAL 通用型批打 / MP_PRINTSET 打印设置。");
+                Logger.Info(AppVersion.Full + " 已加载；菜单=" + menu);
+                // ★ 第三批：只教一个入口。旧的「图框型 / 通用型」两个入口会让第一次用的人先做选择题。
+                AcadUtil.Say(AppVersion.Full + " 已加载。点菜单「批打 PDF」即可出图（命令 MP_BATCH）。");
                 if (!menu)
-                    AcadUtil.Say("菜单未自动挂上（不影响功能），输入 MP_MENU 可重建，或直接敲命令。");
+                    AcadUtil.Say("菜单未自动挂上（不影响功能），输入 MP_MENU 可重建，或直接敲 MP_BATCH。");
             }
             catch (Exception ex)
             {
@@ -236,17 +238,53 @@ namespace MPlot
             }
         }
 
+        // ================================================================ 0 批打 PDF（★唯一需要记住的入口）
+        /// <summary>
+        /// ★ 第三批主按钮：三步出图 —— 点「批打 PDF」→ 看确认清单 → 点「导出 PDF」。
+        /// 不进图框库窗口、不问框选、不弹方式选择：直接扫描当前图纸全部图框
+        /// （含未录入图框库的常见图框，见 AutoRecognizeUnknownFrames），
+        /// 图上标红框 + 顺序号，停在确认清单等用户看一眼再导出。
+        /// 想只打一部分：在清单里删行，或用「点选图框」追加。
+        /// </summary>
+        [CommandMethod("MP_BATCH")]
+        public static void Batch()
+        {
+            try
+            {
+                FrameLibrary lib = FrameLibrary.Load();
+                RunFrameScanAndConfirm(lib, false);
+            }
+            catch (Exception ex) { Logger.Error("批打 PDF 失败", ex); MessageBox.Show("批打 PDF 失败：" + ex.Message); }
+        }
+
         // ================================================================ 1 批打到文件 (通用型)
         [CommandMethod("MP_GENERAL")]
         public static void General()
         {
             try
             {
-                // 通用型直接自动扫描遍历布局，不再弹「选择批打方式」窗（手动框选已移到图框库窗口里）。
+                // ★ 第三批：通用型也先给确认清单（旧实现点命令直接开打，用户看不到要打哪些布局，
+                //   空布局会打出空白页）。布局按 CAD 标签顺序（TabOrder）列出，默认全勾。
+                var doc = AcCore.DocumentManager.MdiActiveDocument;
+                if (doc == null) { MessageBox.Show("请先打开一张 DWG"); return; }
+                List<SheetItem> sheets = FrameScanner.ScanLayouts(doc.Database, GlobalConfig.Current);
+                if (sheets.Count == 0)
+                {
+                    MessageBox.Show("当前 DWG 没有可打印的布局（模型空间不计入通用型）。\r\n要打模型空间里的图框，请用菜单「批打 PDF」。",
+                                    "K-批量打印", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                List<SheetItem> picked;
+                using (GeneralConfirmForm f = new GeneralConfirmForm(sheets))
+                {
+                    ShowForm(f);
+                    if (!f.Confirmed) { AcadUtil.Say("已取消，本次未导出任何图纸。"); return; }
+                    picked = f.Selected;
+                }
                 Point3d? pt = AskTablePoint();
                 RunWithProgress("批打到文件 (通用型)", delegate(Action<int, int, string> p, Func<bool> c)
                 {
-                    return BatchEngine.RunGeneralBatch(p, c, pt);
+                    return BatchEngine.RunGeneralBatch(picked, p, c, pt);
                 });
             }
             catch (Exception ex) { Logger.Error("通用型批打失败", ex); MessageBox.Show("通用型批打失败：" + ex.Message); }
@@ -322,20 +360,28 @@ namespace MPlot
                     return;
                 }
 
-                RunFrameScanAndConfirm(lib);
+                RunFrameScanAndConfirm(lib, true);
             }
             catch (Exception ex) { Logger.Error("图框型批打失败", ex); MessageBox.Show("图框型批打失败：" + ex.Message); }
         }
 
         /// <summary>图框型核心后半段：框选范围 → 扫描 → 可编辑清单确认 → 打印。库已就绪时直接调用。</summary>
-        private static void RunFrameScanAndConfirm(FrameLibrary lib)
+        /// <param name="askRegions">
+        /// true = 先让用户框选范围（MP_FRAME 校准入口）；false = 直接扫描全图
+        /// （★ 第三批主按钮「批打 PDF」：点下去就出清单，不框选、不进图框库窗口）。
+        /// </param>
+        private static void RunFrameScanAndConfirm(FrameLibrary lib, bool askRegions)
         {
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
             SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
-            bool cancelled;
-            List<Extents2d> regions = PickFrameRegions(out cancelled);
-            // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
-            if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
+            List<Extents2d> regions = new List<Extents2d>();
+            if (askRegions)
+            {
+                bool cancelled;
+                regions = PickFrameRegions(out cancelled);
+                // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
+                if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
+            }
             // 框完先按框选顺序盖红框+数字，扫描时也能看到自己圈了哪些；扫描完再按打印顺序重编号。
             if (regions != null && regions.Count > 0) SheetOrderOverlay.ShowRects(regions);
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
@@ -447,8 +493,8 @@ namespace MPlot
                 return;
             }
             bool ok = MenuBuilder.RebuildMenu();
-            MessageBox.Show(ok ? "菜单已重建：" + MenuBuilder.MenuTitle
-                               : "菜单创建失败，可直接输入 MP_GENERAL / MP_FRAME / MP_PRINTSET 使用。",
+            MessageBox.Show(ok ? "菜单已重建：" + MenuBuilder.MenuTitle + "\r\n\r\n" + MenuBuilder.CommandListText()
+                               : "菜单创建失败，可直接输入 MP_BATCH 使用。",
                             "K-批量打印", MessageBoxButtons.OK,
                             ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }

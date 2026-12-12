@@ -31,20 +31,14 @@ namespace MPlot
         public string TaskId { get; set; }
         /// <summary>本次任务的独立临时工作目录（单页 PDF 先落这里，成功后才移到输出目录）。</summary>
         public string TempDir { get; set; }
-        /// <summary>预览生成失败的图纸（"第 N 张 · 图号 图名：原因"），不再只给一句笼统错误。</summary>
-        public List<string> PreviewFailed { get; set; }
         public BatchResult()
         {
             Sheets = new List<SheetItem>();
             Warnings = new List<string>();
             OutputDir = ""; MergedPath = ""; MergeError = ""; CsvPath = ""; TableNote = ""; SummaryFile = "";
             TaskId = ""; TempDir = "";
-            PreviewFailed = new List<string>();
         }
     }
-
-    /// <summary>打印前预览闸门的返回决定：确认导出 / 取消任务 / 放弃预览并明确确认后直接导出。</summary>
-    public enum PreviewDecision { Confirmed, Canceled, ContinueWithoutPreview }
 
     /// <summary>把扫描、命名、打印、合并、目录串成一条流水线。所有菜单入口最终都落到这里。</summary>
     public static class BatchEngine
@@ -76,6 +70,23 @@ namespace MPlot
             if (doc == null) { res.Warnings.Add("没有打开的图纸"); return res; }
             List<SheetItem> sheets = FrameScanner.ScanLayouts(doc.Database, GlobalConfig.Current);
             if (sheets.Count == 0) res.Warnings.Add("当前 DWG 没有可打印的布局（模型空间不计入通用型）");
+            // 通用型保留每个布局自己的页面设置，这才是「批量打印布局」的语义
+            return Execute(sheets, true, true, "", progress, canceled, tablePoint, false, res);
+        }
+
+        /// <summary>
+        /// ★ 第三批：通用型确认清单勾选后的执行入口（sheets 由 UI 传入，已按布局标签顺序排好、
+        /// 已按勾选结果重编序号）。旧实现点命令直接开打，用户看不到要打哪些布局。
+        /// </summary>
+        public static BatchResult RunGeneralBatch(List<SheetItem> sheets, Action<int, int, string> progress,
+            Func<bool> canceled, Point3d? tablePoint)
+        {
+            BatchResult res = new BatchResult();
+            if (sheets == null || sheets.Count == 0)
+            {
+                res.Warnings.Add("没有勾选任何布局，未导出");
+                return res;
+            }
             // 通用型保留每个布局自己的页面设置，这才是「批量打印布局」的语义
             return Execute(sheets, true, true, "", progress, canceled, tablePoint, false, res);
         }
@@ -216,17 +227,6 @@ namespace MPlot
             var doc = AcCore.DocumentManager.MdiActiveDocument;
             return doc == null ? "" : Path.GetFileNameWithoutExtension(doc.Name ?? "");
         }
-
-        // ---------------------------------------------------------------- 打印前预览闸门
-        /// <summary>
-        /// 由 UI 层注册的打印前预览回调：参数 = (逐张打印请求, 对应图纸, 标题)。
-        /// 返回 Confirmed=确认导出 / Canceled=取消任务 / ContinueWithoutPreview=放弃预览并明确确认后直接导出。
-        /// 预览窗口自身的异常由注册方在回调内转成决定，BatchEngine 收到异常时不再静默继续导出。
-        /// </summary>
-        public static Func<List<PlotRequest>, List<SheetItem>, string, PreviewDecision> PreviewHook;
-
-        /// <summary>最近一次预览里生成失败的图纸标签（由 UI 层在回调返回前写入，供 Execute 记入结果）。</summary>
-        public static List<string> PreviewFailedLabels = new List<string>();
 
         // ---------------------------------------------------------------- 导出前检查
         /// <summary>
@@ -649,53 +649,10 @@ namespace MPlot
 
             int total = sheets.Count;
 
-            // ---- 打印前预览闸门：用与实打完全相同的 PlotRequest 渲染，所见即所得 ----
-            // 图纸多时渲染较慢，所以只在输出到文件、且配置开启、且 UI 注册了预览回调时才做。
-            // 预览是正式导出的前置确认步骤：预览失败绝不静默继续导出——用户必须在预览窗里
-            // 选「重新生成预览」「放弃预览并确认直接导出」或「取消任务」；预览窗本身打不开时，
-            // 回调方会先请用户定夺，这里收到异常只做最后一道防线：取消任务。
-            if (toFile && cfg.PreviewBeforePrint && total > 0 && PreviewHook != null)
-            {
-                try
-                {
-                    List<PlotRequest> previewReqs = new List<PlotRequest>();
-                    for (int i = 0; i < total; i++)
-                    {
-                        previewReqs.Add(BuildRequest(sheets[i], i, cfg, device, toFile, preserveLayout,
-                                                     outDir, forceScale, forceDen));
-                    }
-                    if (progress != null) progress(0, total, "正在生成导出预览…");
-                    string projectName = "";
-                    try { projectName = FrameLibrary.Load().ProjectName ?? ""; } catch { }
-                    PreviewDecision decision = PreviewHook(previewReqs, sheets, projectName);
-                    if (decision == PreviewDecision.Canceled)
-                    {
-                        res.Canceled = true;
-                        Logger.Info("用户在导出预览中取消，未生成任何 PDF");
-                        return res;
-                    }
-                    if (decision == PreviewDecision.ContinueWithoutPreview)
-                    {
-                        res.Warnings.Add("用户在预览中选择了「不预览，直接导出」");
-                        Logger.Warn("用户放弃预览、确认直接导出");
-                    }
-                    if (PreviewFailedLabels != null && PreviewFailedLabels.Count > 0)
-                    {
-                        res.PreviewFailed.AddRange(PreviewFailedLabels);
-                        foreach (string f in PreviewFailedLabels)
-                            res.Warnings.Add("预览生成失败：" + f);
-                    }
-                    PreviewFailedLabels = new List<string>();
-                }
-                catch (Exception ex)
-                {
-                    // 预览回调异常：不再退回「直接打印」——取消本次任务，绝不静默出图
-                    res.Canceled = true;
-                    res.Warnings.Add("导出预览失败，任务已取消（未生成 PDF）：" + ex.Message);
-                    Logger.Warn("导出预览异常，任务取消：" + ex.Message);
-                    return res;
-                }
-            }
+            // ★ 第三批：整批「打印前预览闸门」已彻底删除（审计 P1 死开关）。
+            //   旧实现留着一个用户改不了（设置窗没有勾选框）、UI 也永不注册的 PreviewHook，
+            //   40 多行代码永远走不到——正是审计说的「死开关/无效组合」。
+            //   现在预览只走清单行「预览」按钮（直接出 PDF，预览所见 = 导出所得）。
 
             for (int i = 0; i < total; i++)
             {

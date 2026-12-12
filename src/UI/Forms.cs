@@ -202,7 +202,6 @@ namespace MPlot
             };
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
             foreach (string w in r.Warnings) sb.AppendLine("[提示] " + w);
-            foreach (string f in r.PreviewFailed) sb.AppendLine("[预览失败] " + f);
             warn.Text = sb.ToString();
 
             FlowLayoutPanel bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
@@ -361,19 +360,54 @@ namespace MPlot
         }
     }
 
-    // ================================================================ 打印设置
+    // ================================================================ 打印设置（★第三批：唯一设置入口）
+    /// <summary>
+    /// ★ 第三批「设置收敛一处 + 删死开关」：
+    ///   · 菜单只有「打印设置」一个入口；原来的「其余设置」窗已并入这里，不再有两个窗口写同一份 config.json。
+    ///   · 日常区只留三件事：输出位置、四边留白、合集开关 + 合集名；纸张默认跟图框，不用设。
+    ///   · 其余全部收进默认折叠的「高级」面板。
+    ///   · 死设置已删：整批「打印前预览」开关（用户改不了、UI 从不注册）；
+    ///     「默认打印机 / 打印份数」没有对应的命令入口（批打到纸张的命令已下线），不再给控件，
+    ///     免得用户改了以为生效。config.json 里的旧字段会被忽略，不影响读取。
+    ///   · 互斥联动：勾选「居中打印」时偏移输入框自动禁用（居中时偏移本来就不生效）。
+    ///   · 留白软上限：超过 20mm 时给出警告（图纸会明显缩小），但不硬性禁止。
+    ///   · 保存失败必须让用户知道：落盘失败时把内存回滚成保存前的值，
+    ///     绝不出现「内存已改、磁盘没改」的静默不一致（审计 P1）。
+    /// </summary>
     public sealed class SettingsForm : Form
     {
-        private readonly ComboBox _dev, _ctb, _colorMode, _scale, _printer;
+        // ---- 日常 ----
+        private readonly TextBox _out, _merged;
+        private readonly NumericUpDown _margin;
+        private readonly CheckBox _merge;
+        private readonly Label _marginWarn;
+        // ---- 高级：打印参数 ----
+        private readonly ComboBox _dev, _ctb, _colorMode, _scale;
         private readonly CheckBox _styles, _lw, _center, _rot;
-        private readonly NumericUpDown _ox, _oy, _margin, _num, _den, _copies;
+        private readonly NumericUpDown _ox, _oy, _num, _den;
+        // ---- 高级：输出 / 合并 / 目录 / 命名 ----
+        private readonly TextBox _gs, _csv, _prefix, _date;
+        private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc;
+        private readonly ComboBox _mergeMode, _sort;
+        private readonly NumericUpDown _textH;
 
         public SettingsForm()
         {
             Text = "打印设置"; Font = Ui.Font9; StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 470); MinimizeBox = false;
+            ClientSize = new Size(620, 520); MinimizeBox = false;
             GlobalConfig c = GlobalConfig.Current;
 
+            // ---- 日常控件 ----
+            _out = Ui.T(c.OutputDir, 330);
+            _merged = Ui.T(c.MergedFileName, 200);
+            _merge = Ui.C("导出后合并成一份图纸合集 PDF", c.MergePdf);
+            _margin = Ui.N(c.WindowMarginMm, 0, 100, 1);
+            _marginWarn = Ui.L("", 0);
+            _marginWarn.ForeColor = Color.DarkOrange;
+            _margin.ValueChanged += delegate { UpdateMarginWarn(); };
+            UpdateMarginWarn();
+
+            // ---- 高级控件：打印参数 ----
             List<string> devices = AcadUtil.GetPlotDevices();
             if (!devices.Contains(c.PlotDevice)) devices.Insert(0, c.PlotDevice);
             _dev = Ui.D(devices, 330, Math.Max(0, devices.IndexOf(c.PlotDevice)));
@@ -388,94 +422,25 @@ namespace MPlot
                 else if (_colorMode.SelectedIndex == 2) SelectCtb("monochrome.ctb");
                 else if (_colorMode.SelectedIndex == 3) SelectCtb("Grayscale.ctb");
             };
-            List<string> printers = AcadUtil.GetPlotDevices();
-            printers.Insert(0, "");
-            _printer = Ui.D(printers, 300, Math.Max(0, printers.IndexOf(c.DefaultPrinter ?? "")));
-
             _styles = Ui.C("按打印样式打印（CTB 生效）", c.PlotWithPlotStyles);
             _lw = Ui.C("打印线宽", c.PlotWithLineweights);
             _center = Ui.C("居中打印", c.PlotCentered);
             _rot = Ui.C("图框旋转 90° 时自动旋转纸张", c.RotateToBestFit);
             _ox = Ui.N(c.PlotOffsetX, -500, 500, 1); _oy = Ui.N(c.PlotOffsetY, -500, 500, 1);
-            _margin = Ui.N(c.WindowMarginMm, 0, 100, 1);
             _num = Ui.N(c.CustomScaleNumerator, 0.01, 10000, 2);
             _den = Ui.N(c.CustomScaleDenominator, 0.01, 100000, 2);
-            _copies = Ui.N(c.PaperCopies, 1, 99, 0);
             // 顺序必须与 ScaleMode 枚举一致：AutoFromFrame / OneToOne / ScaleToFit / Custom
             _scale = Ui.D(new[] { "自动按图框反算比例（推荐）", "强制 1:1", "布满纸张 ScaleToFit", "自定义比例" },
                           260, (int)c.ScaleMode);
+            // ★ 互斥联动：居中时偏移不生效，直接禁用，避免「改了没反应」。
+            _center.CheckedChanged += delegate { _ox.Enabled = !_center.Checked; _oy.Enabled = !_center.Checked; };
+            _ox.Enabled = !_center.Checked; _oy.Enabled = !_center.Checked;
 
-            FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(12), AutoScroll = true };
-            p.Controls.Add(Ui.Row(Ui.L("PDF 打印机(PC3)", 120), _dev));
-            p.Controls.Add(Ui.Row(Ui.L("打印样式 CTB", 120), _ctb));
-            p.Controls.Add(Ui.Row(Ui.L("颜色输出", 120), _colorMode,
-                                  Ui.L("快捷预设，选完可直接改 CTB")));
-            p.Controls.Add(Ui.Row(_styles, _lw, _center));
-            p.Controls.Add(Ui.Row(Ui.L("打印偏移 X/Y (mm)", 120), _ox, _oy));
-            p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", 120), _margin,
-                                  Ui.L("纸张不变、内容缩小留白，默认 2mm；设 0 则贴边")));
-            p.Controls.Add(Ui.Row(Ui.L("出图比例", 120), _scale));
-            p.Controls.Add(Ui.Row(Ui.L("自定义比例", 120), Ui.L("分子"), _num, Ui.L("分母"), _den));
-            p.Controls.Add(Ui.Row(_rot));
-            p.Controls.Add(Ui.L("── 批打到纸张 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("默认打印机", 120), _printer));
-            p.Controls.Add(Ui.Row(Ui.L("打印份数", 120), _copies));
-            p.Controls.Add(Ui.L("纸张尺寸由图框库每条的「对应纸张」决定；PC3 里没有该尺寸时会选最接近的大一号纸。"));
-
-            FlowLayoutPanel b = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6) };
-            b.Controls.Add(Ui.B("保存", delegate { Save(); }));
-            b.Controls.Add(Ui.B("取消", delegate { Close(); }));
-            b.Controls.Add(Ui.B("刷新设备列表", delegate { PaperMatcher.InvalidateCache(); Ui.Info("已刷新，重开本窗口生效"); }));
-            Controls.Add(p); Controls.Add(b);
-        }
-
-        private void SelectCtb(string name)
-        {
-            for (int i = 0; i < _ctb.Items.Count; i++)
-                if (string.Equals(_ctb.Items[i].ToString(), name, StringComparison.OrdinalIgnoreCase))
-                { _ctb.SelectedIndex = i; return; }
-            if (name == "") { _ctb.Text = ""; return; }
-            _ctb.Items.Insert(0, name); _ctb.SelectedIndex = 0;
-        }
-
-        private void Save()
-        {
-            GlobalConfig c = GlobalConfig.Current;
-            c.PlotDevice = _dev.Text; c.StyleSheet = _ctb.Text;
-            c.ColorMode = (ColorMode)Math.Max(0, _colorMode.SelectedIndex);
-            c.PlotWithPlotStyles = _styles.Checked; c.PlotWithLineweights = _lw.Checked;
-            c.PlotCentered = _center.Checked; c.RotateToBestFit = _rot.Checked;
-            c.PlotOffsetX = (double)_ox.Value; c.PlotOffsetY = (double)_oy.Value;
-            c.WindowMarginMm = (double)_margin.Value;
-            c.ScaleMode = (ScaleMode)_scale.SelectedIndex;
-            c.CustomScaleNumerator = (double)_num.Value; c.CustomScaleDenominator = (double)_den.Value;
-            c.DefaultPrinter = _printer.Text; c.PaperCopies = (int)_copies.Value;
-            c.Save(); PaperMatcher.InvalidateCache();
-            Ui.Info("打印设置已保存"); Close();
-        }
-    }
-
-    // ================================================================ 其余设置
-    public sealed class MiscSettingsForm : Form
-    {
-        private readonly TextBox _out, _gs, _merged, _csv, _prefix, _date;
-        private readonly CheckBox _merge, _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc;
-        private readonly ComboBox _mergeMode, _sort;
-        private readonly NumericUpDown _textH;
-
-        public MiscSettingsForm()
-        {
-            Text = "其余设置"; Font = Ui.Font9; StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(600, 560); MinimizeBox = false;
-            GlobalConfig c = GlobalConfig.Current;
-
-            _out = Ui.T(c.OutputDir, 330);
+            // ---- 高级控件：输出 / 合并 / 目录 / 命名 ----
             _gs = Ui.T(c.GhostscriptPath, 330);
-            _merged = Ui.T(c.MergedFileName, 200);
             _csv = Ui.T(c.CatalogCsvName, 200);
             _prefix = Ui.T(c.ProjectPrefix, 160);
             _date = Ui.T(c.DateFormat, 120);
-            _merge = Ui.C("自动合并为一份图纸合集 PDF", c.MergePdf);
             _overwrite = Ui.C("同名文件直接覆盖", c.OverwriteExisting);
             _keep = Ui.C("合并后保留单页 PDF（推荐）", c.KeepSinglePdfsAfterMerge);
             _bg = Ui.C("关闭后台打印（推荐，保证合并前文件已落盘）", c.DisableBackgroundPlot);
@@ -490,23 +455,63 @@ namespace MPlot
                          220, (int)c.SortMode);
 
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(12), AutoScroll = true };
-            p.Controls.Add(Ui.L("── 输出 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("全局输出目录", 110), _out, Ui.B("浏览", delegate { BrowseFolder(_out); }, 70)));
+
+            // ---- 日常区：第一次用的人只看这一段 ----
+            p.Controls.Add(Ui.L("── 日常（这三项基本够用）──"));
+            p.Controls.Add(Ui.Row(Ui.L("输出位置", 110), _out, Ui.B("浏览", delegate { BrowseFolder(_out); }, 70)));
             p.Controls.Add(Ui.L("留空 = 当前 DWG 同目录下的「PDF输出」文件夹"));
-            p.Controls.Add(Ui.Row(_overwrite, _bg));
-            p.Controls.Add(Ui.L("── PDF 合并 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("Ghostscript", 110), _gs, Ui.B("浏览", delegate { BrowseExe(_gs); }, 70),
-                                  Ui.B("自动探测", delegate { DetectGs(); }, 90)));
+            p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", 110), _margin, _marginWarn));
+            p.Controls.Add(Ui.L("纸张默认跟图框：A1 图框就打 A1，这里不用设。留白靠比例缩小实现，图框外框绝不外扩。"));
             p.Controls.Add(Ui.Row(_merge, Ui.L("合集文件名"), _merged));
-            p.Controls.Add(Ui.Row(Ui.L("合并通道", 110), _mergeMode));
-            p.Controls.Add(Ui.Row(_keep));
-            p.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。"));
-            p.Controls.Add(Ui.L("── 图纸目录 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("排序方式", 110), _sort, _desc));
-            p.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
-            p.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
-            p.Controls.Add(Ui.L("── 命名 ──"));
-            p.Controls.Add(Ui.Row(Ui.L("项目前缀 P", 110), _prefix, Ui.L("日期格式 D"), _date));
+            p.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf"));
+
+            // ---- 高级区：默认折叠 ----
+            Button advBtn = Ui.B("高级…", null, 90);
+            Panel adv = new Panel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Width = 580, Visible = false, Padding = new Padding(0, 4, 0, 0)
+            };
+            FlowLayoutPanel af = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.TopDown, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 580
+            };
+            af.Controls.Add(Ui.L("── 打印参数 ──"));
+            af.Controls.Add(Ui.Row(Ui.L("PDF 打印机(PC3)", 120), _dev));
+            af.Controls.Add(Ui.Row(Ui.L("打印样式 CTB", 120), _ctb));
+            af.Controls.Add(Ui.Row(Ui.L("颜色输出", 120), _colorMode, Ui.L("快捷预设，选完可直接改 CTB")));
+            af.Controls.Add(Ui.Row(_styles, _lw, _center));
+            af.Controls.Add(Ui.Row(Ui.L("打印偏移 X/Y (mm)", 120), _ox, _oy, Ui.L("居中时偏移不生效，已自动禁用")));
+            af.Controls.Add(Ui.Row(Ui.L("出图比例", 120), _scale));
+            af.Controls.Add(Ui.Row(Ui.L("自定义比例", 120), Ui.L("分子"), _num, Ui.L("分母"), _den));
+            af.Controls.Add(Ui.Row(_rot));
+            af.Controls.Add(Ui.L("── 输出与合并 ──"));
+            af.Controls.Add(Ui.Row(_overwrite, _bg));
+            af.Controls.Add(Ui.Row(Ui.L("Ghostscript", 110), _gs, Ui.B("浏览", delegate { BrowseExe(_gs); }, 70),
+                                  Ui.B("自动探测", delegate { DetectGs(); }, 90)));
+            af.Controls.Add(Ui.Row(Ui.L("合并通道", 110), _mergeMode));
+            af.Controls.Add(Ui.Row(_keep));
+            af.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。"));
+            af.Controls.Add(Ui.L("── 图纸目录 ──"));
+            af.Controls.Add(Ui.Row(Ui.L("排序方式", 110), _sort, _desc));
+            af.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
+            af.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
+            af.Controls.Add(Ui.L("── 命名 ──"));
+            af.Controls.Add(Ui.Row(Ui.L("项目前缀 P", 110), _prefix, Ui.L("日期格式 D"), _date));
+            af.Controls.Add(Ui.L("── 辅助 ──"));
+            af.Controls.Add(Ui.Row(
+                Ui.B("辅助功能…", delegate { using (ToolsForm t = new ToolsForm()) t.ShowDialog(this); }, 120),
+                Ui.B("刷新设备列表", delegate { PaperMatcher.InvalidateCache(); Ui.Info("已刷新，重开本窗口生效"); }, 120)));
+            adv.Controls.Add(af);
+
+            advBtn.Click += delegate
+            {
+                adv.Visible = !adv.Visible;
+                advBtn.Text = adv.Visible ? "收起高级" : "高级…";
+            };
+            p.Controls.Add(Ui.Row(advBtn, Ui.L("打印机、CTB、比例、合并通道、目录、命名等不常用设置在这里。", 420)));
+            p.Controls.Add(adv);
 
             FlowLayoutPanel b = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6) };
             b.Controls.Add(Ui.B("保存", delegate { Save(); }));
@@ -514,36 +519,197 @@ namespace MPlot
             Controls.Add(p); Controls.Add(b);
         }
 
+        /// <summary>留白软上限提示：超过 20mm 图纸会明显缩小，提醒但不禁止。</summary>
+        private void UpdateMarginWarn()
+        {
+            double v = (double)_margin.Value;
+            if (v > 20) _marginWarn.Text = "留白偏大（>20mm），图纸会明显缩小";
+            else if (v <= 0) _marginWarn.Text = "0 = 贴边，图框线可能落到不可打印区";
+            else _marginWarn.Text = "";
+        }
+
+        private void SelectCtb(string name)
+        {
+            for (int i = 0; i < _ctb.Items.Count; i++)
+                if (string.Equals(_ctb.Items[i].ToString(), name, StringComparison.OrdinalIgnoreCase))
+                { _ctb.SelectedIndex = i; return; }
+            if (name == "") { _ctb.Text = ""; return; }
+            _ctb.Items.Insert(0, name); _ctb.SelectedIndex = 0;
+        }
+
         private void BrowseFolder(TextBox t)
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
                 if (d.ShowDialog() == DialogResult.OK) t.Text = d.SelectedPath;
         }
+
         private void BrowseExe(TextBox t)
         {
             using (OpenFileDialog d = new OpenFileDialog { Filter = "gswin64c.exe|gswin64c.exe;gswin32c.exe|所有 EXE|*.exe" })
                 if (d.ShowDialog() == DialogResult.OK) t.Text = d.FileName;
         }
+
         private void DetectGs()
         {
             string p = PdfMerger.FindGhostscript(GlobalConfig.Current);
-            if (string.IsNullOrEmpty(p)) Ui.Warn("没找到 Ghostscript，可手动指定，或直接使用内置 PdfSharp 合并通道。");
+            if (string.IsNullOrEmpty(p)) Ui.Warn("没找到 Ghostscript，可手动指定，或直接使用内置合并通道。");
             else { _gs.Text = p; Ui.Info("已找到：" + p); }
         }
+
         private void Save()
         {
             GlobalConfig c = GlobalConfig.Current;
-            c.OutputDir = _out.Text.Trim(); c.GhostscriptPath = _gs.Text.Trim();
-            c.MergePdf = _merge.Checked; c.MergedFileName = _merged.Text.Trim();
-            c.MergeMode = (MergeMode)Math.Min(2, _mergeMode.SelectedIndex);
+            // 保存前的快照：落盘失败时用它把内存回滚，保证「内存 = 磁盘」。
+            string before = "";
+            try { before = MiniJson.Stringify(c); } catch { }
+
+            List<string> clamped = new List<string>();
+            int colorIdx = Clamp(_colorMode, 0, 3, "颜色输出", clamped);
+            int scaleIdx = Clamp(_scale, 0, 3, "出图比例", clamped);
+            int mergeIdx = Clamp(_mergeMode, 0, 2, "合并通道", clamped);
+            int sortIdx = Clamp(_sort, 0, 3, "排序方式", clamped);
+
+            c.OutputDir = _out.Text.Trim();
+            c.MergedFileName = _merged.Text.Trim();
+            c.MergePdf = _merge.Checked;
+            c.WindowMarginMm = (double)_margin.Value;
+
+            c.PlotDevice = _dev.Text; c.StyleSheet = _ctb.Text;
+            c.ColorMode = (ColorMode)colorIdx;
+            c.PlotWithPlotStyles = _styles.Checked; c.PlotWithLineweights = _lw.Checked;
+            c.PlotCentered = _center.Checked; c.RotateToBestFit = _rot.Checked;
+            c.PlotOffsetX = (double)_ox.Value; c.PlotOffsetY = (double)_oy.Value;
+            c.ScaleMode = (ScaleMode)scaleIdx;
+            c.CustomScaleNumerator = (double)_num.Value; c.CustomScaleDenominator = (double)_den.Value;
+            // ★ DefaultPrinter / PaperCopies 不再从界面写：没有对应的命令入口，给控件只会让人以为改了生效。
+
+            c.GhostscriptPath = _gs.Text.Trim();
+            c.MergeMode = (MergeMode)mergeIdx;
             c.OverwriteExisting = _overwrite.Checked; c.KeepSinglePdfsAfterMerge = _keep.Checked;
             c.DisableBackgroundPlot = _bg.Checked;
             c.CatalogCsv = _csvOn.Checked; c.CatalogCsvName = _csv.Text.Trim();
             c.CatalogTable = _table.Checked; c.TableAskForInsertPoint = _askPt.Checked;
             c.TableTextHeightMm = (double)_textH.Value;
-            c.SortMode = (SortMode)_sort.SelectedIndex; c.SortDescending = _desc.Checked;
+            c.SortMode = (SortMode)sortIdx; c.SortDescending = _desc.Checked;
             c.ProjectPrefix = _prefix.Text; c.DateFormat = _date.Text.Trim();
-            c.Save(); Ui.Info("其余设置已保存"); Close();
+
+            try
+            {
+                c.Save();   // 原子落盘（第二批 ConfigStore：临时文件 + 替换 + .bak）
+            }
+            catch (Exception ex)
+            {
+                // ★ 落盘失败：内存回滚成保存前的值，绝不「内存已改、磁盘没改」后静默走人。
+                try { GlobalConfig.RestoreFromJson(c, before); } catch { }
+                Ui.Warn("设置保存失败，磁盘上的设置没有改动：\r\n" + ex.Message
+                        + "\r\n\r\n请检查 %APPDATA%\\MPlot 目录的写入权限后重试。");
+                return;
+            }
+            PaperMatcher.InvalidateCache();
+            string msg = "打印设置已保存";
+            if (clamped.Count > 0)
+                msg += "\r\n\r\n以下下拉项的值不在可选范围内，已按默认值保存：\r\n· " + string.Join("\r\n· ", clamped.ToArray());
+            Ui.Info(msg);
+            Close();
+        }
+
+        /// <summary>下拉索引越界时钳位并记一笔（审计 P1：旧实现钳位后静默写回，用户不知道）。</summary>
+        private static int Clamp(ComboBox cb, int lo, int hi, string name, List<string> notes)
+        {
+            int v = cb.SelectedIndex;
+            if (v < lo || v > hi) { notes.Add(name); return lo; }
+            return v;
+        }
+    }
+
+    // ================================================================ 通用型确认清单（★第三批）
+    /// <summary>
+    /// ★ 第三批「通用型也给确认清单」：旧实现点「通用型」直接开打，用户看不到要打哪些布局，
+    /// 空布局会打出空白页、顺序也不按 CAD 标签顺序。现在先按 TabOrder 列出来、默认全勾，
+    /// 空布局标出提示，用户取消勾选后再导出。
+    /// Enter = 确认导出，Esc = 取消（全插件统一习惯）。
+    /// </summary>
+    public sealed class GeneralConfirmForm : Form
+    {
+        private readonly CheckedListBox _list = new CheckedListBox();
+        private readonly List<SheetItem> _all;
+        private readonly Button _ok;
+        public bool Confirmed { get; private set; }
+        public List<SheetItem> Selected { get; private set; }
+
+        public GeneralConfirmForm(List<SheetItem> sheets)
+        {
+            _all = sheets ?? new List<SheetItem>();
+            Text = "批打 PDF（按布局）—— 确认清单";
+            Font = Ui.Font9;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(640, 460);
+            MinimizeBox = false; MaximizeBox = false;
+
+            Label hint = Ui.L("下面是当前 DWG 的全部布局，已按 CAD 标签顺序排列。取消勾选不想打的；标了「空布局」的打出来是空白页。", 0);
+            hint.AutoSize = true;
+            hint.MaximumSize = new Size(610, 0);
+
+            _list.Dock = DockStyle.Fill;
+            _list.Font = Ui.Font9;
+            _list.CheckOnClick = true;
+            for (int i = 0; i < _all.Count; i++)
+            {
+                SheetItem sh = _all[i];
+                string txt = (i + 1).ToString("00") + "  " + (sh.LayoutName ?? "")
+                             + (string.IsNullOrEmpty(sh.MetaSource) ? "" : "   [" + sh.MetaSource + "]");
+                _list.Items.Add(txt, true);
+            }
+            // ItemCheck 触发时 CheckedItems 还没更新，按 e.NewValue 手工修正计数
+            _list.ItemCheck += delegate(object s2, ItemCheckEventArgs e)
+            {
+                int n = _list.CheckedItems.Count + (e.NewValue == CheckState.Checked ? 1 : -1);
+                UpdateOk(n);
+            };
+
+            _ok = Ui.B("导出 PDF (0 张)", delegate { Confirm(); }, 170);
+            FlowLayoutPanel b = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
+            b.Controls.Add(_ok);
+            b.Controls.Add(Ui.B("取消", delegate { Close(); }, 90));
+
+            Panel top = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 8, 10, 4) };
+            top.Controls.Add(hint);
+
+            Controls.Add(_list);
+            Controls.Add(top);
+            Controls.Add(b);
+
+            // ★ Enter = 确认导出，Esc = 取消（全插件统一，不许例外）
+            AcceptButton = _ok;
+            KeyPreview = true;
+            KeyDown += delegate(object s3, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { Confirmed = false; Close(); e.Handled = true; }
+            };
+            UpdateOk(_all.Count);
+        }
+
+        private void UpdateOk(int n)
+        {
+            if (n < 0) n = 0;
+            _ok.Text = "导出 PDF (" + n + " 张)";
+            _ok.Enabled = n > 0;
+        }
+
+        private void Confirm()
+        {
+            Selected = new List<SheetItem>();
+            for (int i = 0; i < _list.Items.Count && i < _all.Count; i++)
+                if (_list.GetItemChecked(i)) Selected.Add(_all[i]);
+            // 取消勾选后重排序号与文件名，不能跳号
+            for (int i = 0; i < Selected.Count; i++)
+            {
+                Selected[i].Index = i + 1;
+                Selected[i].Seq = i + 1;
+                Selected[i].FileStem = AcadUtil.SafeFileName(Selected[i].LayoutName ?? ("布局" + (i + 1)));
+            }
+            Confirmed = Selected.Count > 0;
+            Close();
         }
     }
 

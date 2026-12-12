@@ -59,13 +59,15 @@ namespace MPlot
         {
             _items = items?? new List<SheetItem>();
             _lib = lib ?? new FrameLibrary();
-            Text = "批量导出 PDF (图框型) —— 确认图纸清单";
+            Text = "批打 PDF —— 确认图纸清单";
             Font = Ui.Font9;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1120, 700);
             MinimumSize = new Size(900, 560);
 
-            _hint = Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」会按这行的纸张/比例打一份临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红。\r\n「定位选中图纸」直接回图上看选中图框（可平移/缩放，按回车返回清单）；「图面编号」把当前清单的红框+打印顺序数字画到图上，没编号的图框就是漏选/漏打；「点选图框」可在图上连续点选图框块追加进清单（回车结束，Esc 取消）；点「确认导出 PDF」前会自动检查文件名、图框、纸张与输出目录。", 0);
+            // ★ 第三批：日常只留一句话。原来的两大段说明把第一次用的人淹没了，
+            //   而且大部分在讲「高级」里才有的功能。详细说明挪到「高级」面板展开后可见。
+            _hint = Ui.L("图上已标出红框与顺序号，没编号的图框=本次没选中。核对无误点右下角「导出 PDF」；点行内「预览」看效果，Delete 删行，上移/下移改顺序。其余工具都在「高级」里。", 0);
             // ★ 提示文字很长：必须让它按宽度自动换行并自动撑高。
             //   旧代码用固定宽度 900 + AutoSize=false，Label 高度只有一行，第二行文字直接压在下面
             //   那一排按钮上（2026-12-12 真机截图反馈的「压字」）。
@@ -121,6 +123,23 @@ namespace MPlot
             };
             // 纸张下拉框：格值不在下拉列表里时不弹报错框（没有纸张的行格值是空的）
             _grid.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
+            // ★ 第三批：按人类习惯补两个操作 —— Delete = 删选中行，双击只读列 = 预览。
+            //   （双击可编辑列仍然是进编辑态，不能抢走；双击行内按钮列由 CellMouseDown 处理。）
+            _grid.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Delete) return;
+                if (_grid.IsCurrentCellInEditMode) return;   // 正在改字，Delete 归编辑器
+                if (SelectedIndices().Count == 0) return;
+                DeleteSelected();
+                e.Handled = true;
+            };
+            _grid.CellDoubleClick += delegate(object s, DataGridViewCellEventArgs e)
+            {
+                if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
+                if (e.ColumnIndex != C_NO && e.ColumnIndex != C_FILE
+                    && e.ColumnIndex != C_STATUS && e.ColumnIndex != C_ORIENT) return;
+                PreviewRow(e.RowIndex);
+            };
             _grid.RowPostPaint += delegate(object s, DataGridViewRowPostPaintEventArgs e) { PaintRowNo(e);};
 
             FlowLayoutPanel top = new FlowLayoutPanel
@@ -130,11 +149,27 @@ namespace MPlot
                 Padding = new Padding(10, 8, 10, 4)
             };
             top.Controls.Add(_hint);
-            top.Controls.Add(Ui.Row(
+
+            // ★ 第三批：日常只露「预览 / 删行 / 改顺序 / 导出」（预览与删行在行内，上移下移在下面这一行），
+            //   筛选、排序、批量纸张、比例、命名、定位、点选、重排、统计、CSV、编号、管理图框库
+            //   全部收进默认折叠的「高级」面板——第一次用的人不该先面对 17 个按钮。
+            Button advBtn = null;
+            Panel adv = new Panel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Width = 1090, Visible = false, Padding = new Padding(0, 4, 0, 0)
+            };
+            FlowLayoutPanel advFlow = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.TopDown, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 1090
+            };
+            advFlow.Controls.Add(Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」会按这行的纸张/比例打一份临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红；块名不在图框库、靠「像图框」自动收进来的行会标橙色并写明来源，误收的删掉即可。", 0));
+            advFlow.Controls.Add(Ui.Row(
             Ui.L("筛选", 40), _filter,
             Ui.L("排序", 40), _sort,
             Ui.L("「异常图纸」= 导出前检查会报错的行（文件名/窗口/尺寸/纸张/比例问题）", 420)));
-            top.Controls.Add(Ui.Row(
+            advFlow.Controls.Add(Ui.Row(
             Ui.L("批量设置纸张", 96), _paper,
             Ui.L("比例分母(0=自动)", 120), _den,
             Ui.B("应用纸张", delegate { ApplyPaperToSelected();}, 96),
@@ -143,19 +178,32 @@ namespace MPlot
             Ui.B("定位选中图纸", delegate { LocateSelected();}, 110),
             Ui.B("点选图框", delegate { PickBlocks();}, 96),
             Ui.B("图号重排", delegate { Renumber();}, 96)));
-            top.Controls.Add(Ui.Row(
+            advFlow.Controls.Add(Ui.Row(
             Ui.B("删除选中", delegate { DeleteSelected();}, 96),
             Ui.B("清空清单", delegate { ClearList();}, 96),
-            Ui.B("上移", delegate { MoveRow(-1);}, 70),
-            Ui.B("下移", delegate { MoveRow(1);}, 70),
             Ui.B("纸张统计", delegate { ShowStat();}, 96),
             Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
             Ui.B("图面编号", delegate { ShowOrderMarks();}, 96),
             Ui.B("清编号", delegate { SheetOrderOverlay.Clear();}, 76),
             Ui.B("管理图框库", delegate { ManageLibrary();}, 110),
-            Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改；选中多行点上移/下移可整批移动。", 300)));
+            Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改。", 300)));
+            adv.Controls.Add(advFlow);
 
-            _confirmBtn = Ui.B("确认导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
+            advBtn = Ui.B("高级…", null, 90);
+            advBtn.Click += delegate
+            {
+                adv.Visible = !adv.Visible;
+                advBtn.Text = adv.Visible ? "收起高级" : "高级…";
+            };
+            // 日常行：只放「改顺序」和「高级」开关。
+            top.Controls.Add(Ui.Row(
+            Ui.B("上移", delegate { MoveRow(-1);}, 70),
+            Ui.B("下移", delegate { MoveRow(1);}, 70),
+            advBtn,
+            Ui.L("选中多行再点上移/下移可整批移动。", 320)));
+            top.Controls.Add(adv);
+
+            _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
             // ★ 底部两行必须用「固定高度 Panel + 明确 Dock」，不能用 AutoSize 的 RightToLeft 嵌套：
             //   AutoSize 的 FlowLayoutPanel 在 RightToLeft 下算宽度会塌成 0，按钮直接被裁掉看不见
             //   （2026-12-12 真机截图：底部只剩统计文字，「确认导出 PDF」和「取消」整个消失）。
@@ -404,6 +452,13 @@ namespace MPlot
                 if (s.Status == SheetStatus.Success) sc.Style.ForeColor = Color.Green;
                 else if (s.Status == SheetStatus.Failed) sc.Style.ForeColor = Color.Red;
                 else if (s.Status == SheetStatus.Skipped) sc.Style.ForeColor = Color.Gray;
+                // ★ 第三批：未录入图框库、靠「像图框」自动收进来的行整行标橙底，
+                //   让用户一眼看到「这行不是图框库里的，可能是误收的设备块」——删掉即可。
+                if (s.UnknownFrame)
+                {
+                    row.DefaultCellStyle.BackColor = Color.FromArgb(255, 244, 214);
+                    row.Cells[C_NO].ToolTipText = "块名不在图框库，按实测尺寸自动识别（" + (s.MetaSource ?? "") + "）";
+                }
             }
             ComputeErrorRows();
             MarkDuplicates();
@@ -1230,7 +1285,8 @@ namespace MPlot
 
         private void UpdateConfirmButton()
         {
-            _confirmBtn.Text = "确认导出 PDF (" + _items.Count + " 张)";
+            // ★ 第三批：按钮直接写「导出 N 张」，用户不用先数一遍清单。
+            _confirmBtn.Text = "导出 PDF (" + _items.Count + " 张)";
             _confirmBtn.Enabled = _items.Count > 0;
         }
 
