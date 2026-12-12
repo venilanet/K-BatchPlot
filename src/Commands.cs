@@ -268,7 +268,11 @@ namespace MPlot
                 }
                 if (tableCancelled)
                 {
-                    AcadUtil.Say("已按 Esc 取消，本次未导出任何图纸。");
+                    // ★ 第十三轮：Esc 取消只取消这一次导出，清单必须留着让人改完再点。
+                    //   旧版直接 return，而 SetBusy(true) 已经禁用了全部按钮 —— 窗口变成死的，
+                    //   用户只能关掉重开。这里把 busy 复位，清单原样保留。
+                    AcadUtil.Say("已按 Esc 取消本次导出，清单保留；改完可再点「导出 PDF」。");
+                    try { form.SetBusy(false); } catch { }
                     return;
                 }
                 Autodesk.AutoCAD.ApplicationServices.Document doc = _batchDoc;
@@ -315,7 +319,13 @@ namespace MPlot
                         System.Windows.Forms.Application.DoEvents();
                     };
                     Func<bool> canceled = delegate { return pf.CancelRequested; };
-                    r = job(prog, canceled);
+                    // ★ 第十三轮（检查报告 P2-8）：每一轮（含「重试失败项」「重新合并」）都要在文档锁内跑。
+                    //   旧版只有第一次导出外面套了 using(LockDocument())，重试那轮在锁外写文件/改设置，
+                    //   在部分 CAD 版本会报 eLockViolation 或静默失败。同一线程嵌套加锁是允许的。
+                    Autodesk.AutoCAD.ApplicationServices.Document jobDoc =
+                        AcCore.DocumentManager.MdiActiveDocument;
+                    if (jobDoc != null) { using (jobDoc.LockDocument()) { r = job(prog, canceled); } }
+                    else r = job(prog, canceled);
                     pf.Hide();
                     System.Windows.Forms.Application.DoEvents();
                     ResultAction act = ShowResult(r, title);
@@ -695,8 +705,9 @@ namespace MPlot
                         {
                             Logger.Info("选择完成：块 " + pickedBlocks + " 个 / 矩形多段线 " + pickedRects
                                         + " 个 / 忽略 " + ignored + " 个");
-                            AcadUtil.Say("选中 " + psr.Value.Count + " 个块，识别图框 " + regions.Count + " 张"
-                                + "（其余设备块/符号块已忽略，被大图框包含的小范围已去重）。");
+                            AcadUtil.Say("选中 " + psr.Value.Count + " 个对象，识别图框 " + regions.Count + " 张"
+                                + "（其中 " + pickedBlocks + " 个是图框块、" + pickedRects + " 个是散线矩形；"
+                                + "其余 " + ignored + " 个设备块/符号块/被包含的小块已忽略）。");
                         }
                     }
 
@@ -861,8 +872,13 @@ namespace MPlot
                 // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
                 if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
             }
-            selectMs = swAll.ElapsedMilliseconds;
-            AcadUtil.Say("[计时] 选择/框选 " + selectMs.ToString() + " ms（" + regions.Count + " 个范围）。");
+            // ★ 第十三轮（检查报告 P3）：把「人工操作时间」和「插件处理时间」分开报。
+            //   旧版 selectMs 从命令开始一直计到回车，里面绝大部分是用户在点选/拖框，
+            //   却写成「选择/框选 XXXms」，看着像插件自己慢。
+            long userMs = swAll.ElapsedMilliseconds;
+            selectMs = 0;   // 选择结果的后处理（白名单/去重）已在 PickFrameRegions 内完成，毫秒可忽略
+            AcadUtil.Say("[计时] 你框选/点选用了 " + userMs.ToString() + " ms（人工操作，不算插件耗时），"
+                + "选中 " + regions.Count + " 个范围。");
             // ★ 第五轮：选择阶段不画编号（原生高亮即可），扫描完成后只画一次最终顺序编号。
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
             if (acDoc == null) { SheetOrderOverlay.Clear(); return; }
@@ -873,6 +889,12 @@ namespace MPlot
                 ScanResult scan;
                 if (pickedIds.Count > 0)
                 {
+                    // ★ 第十三轮（检查报告 P2-11）：混合选择（图框块 + 散线矩形）时不再静默漏图。
+                    //   直达只收块，散线矩形不在清单里；旧版一个字都不说，用户以为全打上了。
+                    if (regions.Count > pickedIds.Count)
+                        AcadUtil.Say("注意：这 " + (regions.Count - pickedIds.Count)
+                            + " 个范围是散线矩形（不是图框块），直达清单只收选中的图框块，它们不会出现在清单里；"
+                            + "要按散线范围出图，请用菜单里的「手动框选范围」。");
                     AcadUtil.Say("选中的图框直接建清单（不回头全图扫描）…");
                     System.Diagnostics.Stopwatch swDirect = System.Diagnostics.Stopwatch.StartNew();
                     scan = FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds, regions);
@@ -954,6 +976,21 @@ namespace MPlot
                 }
                 catch (Exception ex) { Logger.Verbose("导出前预检失败（不影响批打）：" + ex.Message); }
 
+                // ★ 第十三轮（检查报告 P2-6）：清单已经开着就别再开第二个。
+                //   旧版直接 new，前一个窗口既没关也没人管 —— 两个清单各带一套旧数据，
+                //   用户点哪个都不知道在导出哪一份。现在只把已有窗口叫到前面。
+                if (_modelessBatch != null)
+                {
+                    try
+                    {
+                        _modelessBatch.Show();
+                        _modelessBatch.BringToFront();
+                        _modelessBatch.Activate();
+                    }
+                    catch (Exception exShow) { Logger.Verbose("唤出已有清单失败：" + exShow.Message); }
+                    AcadUtil.Say("清单窗口已经开着，已切到前面。要重新框选请点清单里的「重新框选」。");
+                    return;
+                }
                 // ★ 第四轮：清单改非模态。命令在这里返回，CAD 立刻恢复可用；
                 //   窗口自身靠回调完成导出 / 重选 / 取消，关窗与异常路径统一清标记。
                 FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib);

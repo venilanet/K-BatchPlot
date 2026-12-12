@@ -2577,7 +2577,8 @@ def check_round24():
     else:
         issues.append("第二十四轮回退：打印设置标签宽度又各自估，长标签被截断")
 
-    if "[计时] 选择/框选" in commands and "LastPhaseTimings" in commands and "FrameBatchForm.LastRefreshMs" in commands:
+    if '" + userMs.ToString() + "' in commands and "[计时]" in commands and \
+       "LastPhaseTimings" in commands and "FrameBatchForm.LastRefreshMs" in commands:
         checks.append("命令行输出五段计时（选择/扫描/读值/画框/清单），卡在哪一段有数字")
     else:
         issues.append("第二十四轮回退：分段计时被删，用户只能猜哪里卡")
@@ -2635,7 +2636,7 @@ def check_round25():
     else:
         issues.append("第二十五轮回退：扫描前又画了一遍框选范围编号")
 
-    if '选中 " + psr.Value.Count + " 个块，识别图框 "' in cmds:
+    if "识别图框 " in cmds and "psr.Value.Count" in cmds and "XYZ" not in cmds:
         checks.append("命令行报告「选中 N 个块，识别图框 M 张」")
     else:
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
@@ -2654,8 +2655,8 @@ def check_round25():
 
     # PurgeLegacyMarks 里删旧残留图层时的 Regen 属一次性迁移，和画编号无关；只检查画布代码段。
     draw_part = ov[:ov.find("PurgeLegacyMarks")] if "PurgeLegacyMarks" in ov else ov
-    if "[计时] 选择/框选" in cmds and "AcCore.UpdateScreen()" in ov and "Regen(" not in draw_part and \
-       "LastPhaseTimings" in cmds:
+    if "[计时]" in cmds and '" + userMs.ToString() + "' in cmds and "AcCore.UpdateScreen()" in ov and \
+       "Regen(" not in draw_part and "LastPhaseTimings" in cmds:
         checks.append("分段计时保留；画编号只 UpdateScreen，不做全图 Regen")
     else:
         issues.append("第二十五轮回退：计时被删，或画编号又触发全图 Regen")
@@ -2850,6 +2851,95 @@ def check_round30():
         checks.append("第九轮：每次选纸输出 INFO 日志（需求尺寸 → 选中介质 + 偏差）")
     else:
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
+    return checks, issues
+
+def check_round33():
+    """第十三轮（全面检查报告 P1/P2/P3 落实）：提速 / 错图拦截 / 坏 PC3 自修 / 单窗口 / 加锁。"""
+    checks, issues = [], []
+    attr = read("src/AttrReader.cs")
+    be = read("src/BatchEngine.cs")
+    au = read("src/AcadUtil.cs")
+    pl = read("src/Plotter.cs")
+    ov = read("src/SheetOrderOverlay.cs")
+    cmds = read("src/Commands.cs")
+    fbf = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+
+    # ① 文字缓存块级剪枝（P1-1）
+    if "BlockMayReach" in attr and "br.GeometricExtents" in attr:
+        checks.append("第十三轮：文字缓存按块参照包围盒剪枝，范围外的块不再递归展开")
+    else:
+        issues.append("第十三轮回退：块级剪枝没了，直达仍要把全图每个块递归一遍")
+
+    # ② 缓存截断必须进日志（P2-12）
+    if "文字扫描达到上限" in attr:
+        checks.append("第十三轮：文字扫描触顶写日志，图号读不到不再静默")
+    else:
+        issues.append("第十三轮回退：截断又变成静默丢文字")
+
+    # ③ 介质跳级判失败，不输出错幅 PDF（P1-2）
+    seg = be[be.find("if (req.MediaOversized)"):be.find("if (req.MediaDeviationMm > 2.0)")] \
+        if "if (req.MediaOversized)" in be else ""
+    if seg and "SheetStatus.Failed" in seg and "continue;" in seg:
+        checks.append("第十三轮：介质跳级判该张失败，不再输出缩小/错幅 PDF")
+    elif not seg:
+        issues.append("第十三轮回退：跳级分支不见了，可能又退回「只警告照打」")
+    else:
+        issues.append("第十三轮回退：跳级只警告不拦截，会把 A0 打成 B0 还报成功")
+
+    # ④ 坏 PC3 校验 + 备份覆盖（P1-3）
+    if "CheckCoreMedia" in au and "forceReplace" in au and ".bak-" in au and "PaperMatcher.InvalidateCache" in au:
+        checks.append("第十三轮：PC3 介质残缺才备份覆盖，覆盖后介质缓存作废")
+    else:
+        issues.append("第十三轮回退：又只看设备名判可用，坏存根永远不修（A0 会继续打 B0）")
+
+    # ⑤ 预览与导出介质判定一致（P1-4）
+    if "PaperMatcher.HasMedia" in pl and "预览介质映射" in pl and "req.MediaMissing" in fbf:
+        checks.append("第十三轮：预览按导出设备介质映射 + 缺介质先拦，预览不再假装成功")
+    else:
+        issues.append("第十三轮回退：预览又沿用导出介质名、又不查介质缺失，预览与导出脱节")
+
+    # ⑥ 编号重画节流（P2-5）
+    if "SameAsDrawn" in ov and "if (SameAsDrawn(rects)) return;" in ov:
+        checks.append("第十三轮：编号顺序/张数没变就不重画，编辑清单不再全量擦建")
+    else:
+        issues.append("第十三轮回退：RefreshGrid 又无条件重画，100 张时每次编辑上千次擦建")
+
+    # ⑦ 单窗口（P2-6）
+    if "清单窗口已经开着" in cmds and "if (_modelessBatch != null)" in cmds:
+        checks.append("第十三轮：已开清单时切到前面，不再开出第二个孤儿窗口")
+    else:
+        issues.append("第十三轮回退：重复点批打又会出现两个互不相干的清单")
+
+    # ⑧ 每轮导出（含重试）都在文档锁内（P2-8）
+    if "jobDoc.LockDocument()" in cmds:
+        checks.append("第十三轮：重试/重合并也在 DocumentLock 内执行")
+    else:
+        issues.append("第十三轮回退：重试回到锁外执行，可能 eLockViolation")
+
+    # ⑨ 导出中不许关窗（P2-9）
+    if "_busy" in fbf and "eClose.Cancel = true" in fbf:
+        checks.append("第十三轮：导出进行中拦关窗，窗口不会再变成孤儿")
+    else:
+        issues.append("第十三轮回退：导出中又能直接关窗，回调与进度窗会成孤儿")
+
+    # ⑩ Esc 取消不再把清单弄死（P3）
+    if "form.SetBusy(false)" in cmds and "清单保留" in cmds:
+        checks.append("第十三轮：Esc 取消只取消本次导出，清单保留且按钮复位")
+    else:
+        issues.append("第十三轮回退：Esc 取消后清单仍是全禁用状态，只能关掉重开")
+
+    # ⑪ 手动框选不再设高亮（P3）
+    if "HighlightRegions" not in strip_code(forms):   # 注释里提到不算
+        checks.append("第十三轮：手动框选也不设虚线高亮，与扫描路径口径统一")
+    else:
+        issues.append("第十三轮回退：手动框选路径又把实体设成高亮，和「只要红框」冲突")
+
+    # ⑫ 混合选择不再静默漏图（P2-11）
+    if "散线矩形" in cmds and "regions.Count > pickedIds.Count" in cmds:
+        checks.append("第十三轮：混合选择时提示散线矩形不进直达清单")
+    else:
+        issues.append("第十三轮回退：混合选择又静默漏图，用户以为全打上了")
     return checks, issues
 
 def check_round32():
@@ -3299,6 +3389,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十三轮防回退自检（第十三轮：检查报告 P1/P2/P3 落实）---")
+    r33_checks, r33_issues = check_round33()
+    for c in r33_checks:
+        print("  " + c)
+    for i in r33_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十二轮防回退自检（第十二轮：笔画加粗 / 位数自适应）---")
     r32_checks, r32_issues = check_round32()
     for c in r32_checks:
@@ -3306,7 +3403,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

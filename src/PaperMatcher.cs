@@ -118,6 +118,19 @@ namespace MPlot
             return canonical;
         }
 
+        /// <summary>
+        /// 该设备里是否真有这个名字的介质（大小写不敏感）。
+        /// ★ 第十三轮（检查报告 P1-4）：预览换了设备却沿用导出设备的介质名，
+        ///   名字不存在时 Validate 会静默退回默认纸 —— 预览与导出又脱节。用这个方法先判一次。
+        /// </summary>
+        public static bool HasMedia(string device, string canonical)
+        {
+            if (string.IsNullOrEmpty(canonical)) return false;
+            foreach (MediaInfo m in ListMedia(device))
+                if (string.Equals(m.CanonicalName, canonical, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
         public static MediaInfo ParseMedia(string canonical)
         {
             if (string.IsNullOrEmpty(canonical)) return null;
@@ -305,7 +318,11 @@ namespace MPlot
             return SnapDenominator(den, modelW, modelH, paperW, paperH, marginMm);
         }
 
-        /// <summary>给设置面板用：把库里登记的纸张转成 PC3 里可用的 canonical 名。</summary>
+        /// <summary>
+        /// 给设置面板用：把库里登记的纸张转成 PC3 里可用的 canonical 名。
+        /// ★ 2026-12-13 检查报告 P3「死代码」：当前没有调用方（选纸统一走 MatchDetailed），
+        ///   保留作 API 备用；不在正式路径上。
+        /// </summary>
         public static string ResolveFor(string device, PaperSpec paper, bool rotated)
         {
             double w = rotated ? paper.HeightMm : paper.WidthMm;

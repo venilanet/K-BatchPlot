@@ -703,6 +703,7 @@ namespace MPlot
 
             int total = sheets.Count;
             bool reportedMediaHint = false;   // 介质缺失的汇总提示只说一次
+            bool reportedOversizeHint = false; // 介质跳级的汇总提示只说一次
 
             // ★ 第三批：整批「打印前预览闸门」已彻底删除（审计 P1 死开关）。
             //   旧实现留着一个用户改不了（设置窗没有勾选框）、UI 也永不注册的 PreviewHook，
@@ -764,13 +765,36 @@ namespace MPlot
                         Logger.Warn("FAIL " + label + "：介质缺失（设备 " + device + "）");
                         continue;
                     }
-                    // 选纸偏差 >2mm / 跳级：进 Warnings，由结果窗提示（不阻断导出）
-                    if (req.MediaOversized || req.MediaDeviationMm > 2.0)
+                    // ★ 第十三轮（检查报告 P1-2）：跳级不再「只警告、照打」。
+                    //   跳级 = 设备里根本没有能装下这张图的纸，Plotter 会拿更大的纸画一个更小的图框，
+                    //   出来的 PDF 幅面是错的（真机：A0 打成 B0，白边 225mm）。这种错图不能算成功。
+                    //   现在与「介质缺失」同等判该张失败，只发一条可执行的汇总提示，不再逐张弹。
+                    if (req.MediaOversized)
+                    {
+                        s.Plotted = false;
+                        s.PdfPath = "";
+                        s.TempPdfPath = "";
+                        s.Status = SheetStatus.Failed;
+                        res.Failed++;
+                        s.Error = "设备「" + device + "」里没有能装下这张图（"
+                                + s.WidthMm.ToString("0") + "×" + s.HeightMm.ToString("0")
+                                + "mm）的纸张；继续打会输出错误幅面，本次不出这张";
+                        if (!reportedOversizeHint)
+                        {
+                            reportedOversizeHint = true;
+                            res.Warnings.Add("有图纸的尺寸比设备「" + device + "」里最大的纸还大（或缺少对应尺寸）。"
+                                           + "为防止打出缩小/错幅的 PDF，这些图已判失败。"
+                                           + "请在 CAD 里 PLOTTERMANAGER 给该 PC3 补上对应图纸尺寸后重试。");
+                        }
+                        Logger.Warn("FAIL " + label + "：介质跳级（偏差 "
+                            + req.MediaDeviationMm.ToString("0.#") + "mm），已拒绝输出错幅");
+                        continue;
+                    }
+                    // 偏差 >2mm 但不是跳级（PC3 里尺寸标注不精确 / 浮点误差）：仍然只警告
+                    if (req.MediaDeviationMm > 2.0)
                     {
                         string msg = "第 " + (i + 1) + " 张 · " + label + "：实际纸张与标称偏差 "
-                                   + req.MediaDeviationMm.ToString("0.#") + "mm"
-                                   + (req.MediaOversized ? "（PC3 里没有能装下标称尺寸的纸张，已跳级）" : "")
-                                   + "，请核对 PDF 幅面与留白";
+                                   + req.MediaDeviationMm.ToString("0.#") + "mm，请核对 PDF 幅面与留白";
                         res.Warnings.Add(msg);
                         Logger.Warn(msg);
                     }

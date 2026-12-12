@@ -75,12 +75,44 @@ namespace MPlot
         /// <summary>清单被删行 / 排序 / 上移下移后，若标记还开着就按新顺序重画。</summary>
         public static void RefreshIfVisible(IList<SheetItem> sheets)
         {
-            if (Visible) Show(sheets);
+            if (!Visible) return;
+            List<Extents2d> rects = new List<Extents2d>();
+            if (sheets != null)
+                foreach (SheetItem s in sheets)
+                    if (s != null) rects.Add(s.WindowWcs);
+            // ★ 第十三轮（检查报告 P2-5）：顺序和张数都没变就不重画。
+            //   旧实现 RefreshGrid 末尾无条件重画——改一个图号、点一下筛选，也是 1000 个
+            //   Transient 全部擦掉再建一遍（100 张 × 10 个实体），肉眼可见地卡。
+            if (SameAsDrawn(rects)) return;
+            ShowRects(rects, true);
         }
 
         public static void RefreshManualIfVisible(IList<ManualPickItem> items)
         {
-            if (Visible) ShowManual(items);
+            if (!Visible) return;
+            List<Extents2d> rects = new List<Extents2d>();
+            if (items != null)
+                foreach (ManualPickItem it in items)
+                    if (it != null) rects.Add(it.WindowWcs);
+            if (SameAsDrawn(rects)) return;
+            ShowRects(rects, true);
+        }
+
+        /// <summary>当前画在图上的一组矩形，与传入的是否完全一致（含顺序，容差 1e-6）。</summary>
+        private static bool SameAsDrawn(IList<Extents2d> rects)
+        {
+            if (rects == null) return false;
+            if (rects.Count != _rects.Count) return false;
+            for (int i = 0; i < rects.Count; i++)
+            {
+                Extents2d a = rects[i], b = _rects[i];
+                if (a == null || b == null) return false;
+                if (Math.Abs(a.MinPoint.X - b.MinPoint.X) > 1e-6) return false;
+                if (Math.Abs(a.MinPoint.Y - b.MinPoint.Y) > 1e-6) return false;
+                if (Math.Abs(a.MaxPoint.X - b.MaxPoint.X) > 1e-6) return false;
+                if (Math.Abs(a.MaxPoint.Y - b.MaxPoint.Y) > 1e-6) return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -156,6 +188,9 @@ namespace MPlot
         /// ★ 真机反馈「框选之后有点卡」：旧实现每框一个角点就 Clear + 全量重画 + 全屏 UpdateScreen，
         ///   框 N 个就是 N² 次图元创建，必然越来越卡。现在正常追加只画 1 个。
         ///   撤销 / 数量变少时（序号要重排）才退回全量重画。
+        /// ★ 2026-12-13 检查报告 P3「死代码」：目前没有调用方（选择阶段改为一律不画编号，
+        ///   扫描完才画一次）。保留是因为它实现了正确的增量语义，将来若恢复逐框预览可直接用；
+        ///   不在正式路径上，不影响出图。
         /// </summary>
         public static void SyncRects(IList<Extents2d> rects, bool quiet = true)
         {

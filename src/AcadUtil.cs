@@ -859,8 +859,22 @@ namespace MPlot
         {
             err = "";
             List<string> devices = GetPlotDevices();
+            // ★ 第十三轮（检查报告 P1-3）：设备名对得上 ≠ 设备是好的。
+            //   真机上的 DWG To PDF.pc3 只有 1137 字节（AutoCAD Beta 期的存根），介质表里
+            //   连横向 A0 都没有 —— 旧代码看到名字就直接 return true，于是 A0 永远跳级打 B0。
+            //   现在校验五种标准幅面：只有「确定残缺」才按坏存根处理（备份现有文件后覆盖官方模板）；
+            //   介质列表读不出来（无文档上下文 / 解析异常）视为「无法判断」，绝不冒险覆盖。
+            string existingDev = null;
             foreach (string d in devices)
-                if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) { existingDev = d; break; }
+            bool forceReplace = false;
+            if (existingDev != null)
+            {
+                int state = CheckCoreMedia(existingDev);
+                if (state != 0) return true;
+                forceReplace = true;
+                Logger.Warn("「" + existingDev + "」介质表残缺（缺 A4~A0 中的标准幅面），按坏存根处理：备份后补装官方模板。");
+            }
 
             // 1) 找 AutoCAD 安装目录里的模板（acad.exe 同级 / UserDataCache\Plotters）
             string template = "";
@@ -998,6 +1012,15 @@ namespace MPlot
                     if (!Directory.Exists(t)) Directory.CreateDirectory(t);
                     string dst = Path.Combine(t, "DWG To PDF.pc3");
                     if (!File.Exists(dst)) File.Copy(template, dst, false);
+                    else if (forceReplace)
+                    {
+                        // ★ 第十三轮：残缺存根才覆盖，且先留一份带时间戳的备份，用户随时能还原
+                        string bak = dst + ".bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+                        try { File.Copy(dst, bak, true); Logger.Info("已备份残缺 PC3 → " + bak); }
+                        catch (Exception exBak) { Logger.Warn("备份残缺 PC3 失败（继续覆盖）：" + exBak.Message); }
+                        File.Copy(template, dst, true);
+                        Logger.Info("已用官方模板覆盖残缺 PC3 → " + dst);
+                    }
                     copied = true;
                     Logger.Info("已补装 DWG To PDF.pc3 → " + t);
 
@@ -1026,12 +1049,57 @@ namespace MPlot
                 return false;
             }
 
-            // 3) 重新枚举确认
+            // 3) 重新枚举确认；覆盖过的话必须让介质缓存作废，否则下一次选纸还读旧存根的介质表
+            if (forceReplace) PaperMatcher.InvalidateCache();
             devices = GetPlotDevices();
             foreach (string d in devices)
                 if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             err = "已复制 DWG To PDF.pc3，但 AutoCAD 还没刷新设备列表；请重启 CAD 后重试（或手动 PLOTTERMANAGER 添加）。";
             return false;
+        }
+
+        /// <summary>
+        /// 校验一个 PC3 是否含 A4/A3/A2/A1/A0 五种标准幅面（任一方向即可）。
+        /// 返回 1=完整，0=确定残缺，-1=读不出来（无文档上下文 / 设备名不对）—— -1 时调用方不得覆盖文件。
+        /// ★ 第十三轮（检查报告 P1-3）：只按设备名判断可用性的做法，会让坏存根永远留在机器上。
+        /// </summary>
+        public static int CheckCoreMedia(string device)
+        {
+            if (string.IsNullOrEmpty(device)) return -1;
+            try
+            {
+                List<MediaInfo> list = PaperMatcher.ListMedia(device);
+                if (list == null || list.Count == 0) return -1;
+                double[][] need = new double[][]
+                {
+                    new double[] { 210, 297 },    // A4
+                    new double[] { 297, 420 },    // A3
+                    new double[] { 420, 594 },    // A2
+                    new double[] { 594, 841 },    // A1
+                    new double[] { 841, 1189 }    // A0
+                };
+                foreach (double[] n in need)
+                {
+                    bool hit = false;
+                    foreach (MediaInfo m in list)
+                    {
+                        bool ok = (Math.Abs(m.WidthMm - n[0]) <= 2 && Math.Abs(m.HeightMm - n[1]) <= 2)
+                               || (Math.Abs(m.WidthMm - n[1]) <= 2 && Math.Abs(m.HeightMm - n[0]) <= 2);
+                        if (ok) { hit = true; break; }
+                    }
+                    if (!hit)
+                    {
+                        Logger.Info("PC3「" + device + "」缺 " + n[0].ToString("0") + "×" + n[1].ToString("0") + " 介质");
+                        return 0;
+                    }
+                }
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                Logger.Verbose("校验 PC3 介质失败（按无法判断处理，不覆盖）：" + ex.Message);
+                return -1;
+            }
         }
 
         /// <summary>

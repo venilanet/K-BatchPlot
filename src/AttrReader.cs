@@ -732,6 +732,8 @@ namespace MPlot
         private static ObjectId _textCacheSpace = ObjectId.Null;
         private static bool _textCacheArmed;
         private const int MaxCacheTexts = 10000;
+        /// <summary>截断告警只报一次，避免每张图刷一条一样的日志。</summary>
+        private static bool _truncWarned;
         // ★ 第四轮：框选后只建「框内文字缓存」，不再全图遍历。
         //   无框选 / 缓存未武装时仍是全图范围（MinValue..MaxValue），行为向后兼容。
         private static double _cacheX0 = double.MinValue, _cacheY0 = double.MinValue;
@@ -756,6 +758,7 @@ namespace MPlot
         public static void BeginTextCache(Database db, IList<Extents2d> regions = null)
         {
             _textCache = null;
+            _truncWarned = false;   // 每轮扫描重新计一次截断告警
             _textCacheDb = db;
             _textCacheSpace = ObjectId.Null;
             _textCacheArmed = db != null;
@@ -884,6 +887,15 @@ namespace MPlot
                     }
                     tr.Commit();
                 }
+                // ★ 第十三轮（检查报告 P2-12）：截断绝不能静默。
+                //   命中上限后剩余文字根本不参与识别，图号/图名会「莫名读不到」，
+                //   用户只看到一片空白却不知道原因。这里明确进日志（每轮只报一次，不刷屏）。
+                if (texts.Count >= cap && !_truncWarned)
+                {
+                    _truncWarned = true;
+                    Logger.Warn("文字扫描达到上限 " + cap + " 条，剩余文字未参与识别，图号/图名可能读不到。"
+                              + "建议缩小框选范围、或把不相关的图层关掉后再批打。");
+                }
             }
             catch (Exception exx) { Logger.Verbose("区域文字扫描失败：" + exx.Message); }
             return texts;
@@ -918,6 +930,14 @@ namespace MPlot
             BlockReference br = en as BlockReference;
             if (br != null)
             {
+                // ★ 第十三轮（检查报告 P1-1）：块参照层先做包围盒剪枝。
+                //   旧实现即使缓存范围只覆盖 8 个图框，也要把模型空间里每个块参照递归展开到底，
+                //   才知道里面的文字落不落在范围里——全图几百个设备块/符号块白跑一遍，
+                //   这就是「直达仍要几百毫秒」的残留成本。
+                //   先在块参照自身包围盒上跟目标矩形比一次，完全不相交就整棵子树跳过；
+                //   包围盒拿不到（天正自定义实体等）时按「相交」处理，绝不为提速丢文字。
+                if (!BlockMayReach(br, x0, y0, x1, y1)) return;
+
                 // 1a) 块属性（ATTRIB）：图号图名最常见的存放方式。Position 已是 WCS，不用再变换。
                 if (depth == 0)
                 {
@@ -993,6 +1013,24 @@ namespace MPlot
             Point3d wcs = Transform(local, xform);
             if (InRect(wcs, x0, y0, x1, y1))
                 texts.Add(new Tuple<string, Point3d>(CleanText(txt), wcs));
+        }
+
+        /// <summary>
+        /// 块参照的包围盒是否可能进入目标矩形（第十三轮提速）。
+        /// 保守策略：只要拿不到包围盒 / 计算抛异常，就返回 true（照旧递归），
+        /// 因为剪枝算错会直接变成「图号读不到」——宁可慢，不可错。
+        /// </summary>
+        private static bool BlockMayReach(BlockReference br, double x0, double y0, double x1, double y1)
+        {
+            try
+            {
+                Extents3d ex = br.GeometricExtents;   // 已是 WCS
+                // 空范围（未武装缓存 / 全图）时矩形是 ±MaxValue，这里自然恒为相交，行为不变
+                if (ex.MaxPoint.X < x0 || ex.MinPoint.X > x1) return false;
+                if (ex.MaxPoint.Y < y0 || ex.MinPoint.Y > y1) return false;
+                return true;
+            }
+            catch { return true; }
         }
 
         private static bool InRect(Point3d p, double x0, double y0, double x1, double y1)

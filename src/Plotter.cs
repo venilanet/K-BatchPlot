@@ -550,10 +550,31 @@ namespace MPlot
                     return "";
                 }
 
+                // ★ 第十三轮（检查报告 P1-4）：预览换了设备，却直接沿用导出设备的介质名。
+                //   导出设备是自定义 PC3 时，它的介质名在 DWG To PDF 上并不存在，
+                //   Validate 会静默退回默认纸 —— 预览看着正常，导出才是真纸，两边又脱节。
+                //   这里把介质名映射到预览设备上真实存在的同名/同尺寸介质；映射不到就明确报错，
+                //   和导出失败的判定一致（预览绝不假装成功）。
+                string previewMedia = realReq.MediaName;
+                if (!string.IsNullOrEmpty(previewMedia) && !PaperMatcher.HasMedia(previewDev, previewMedia))
+                {
+                    MediaInfo want = PaperMatcher.ParseMedia(previewMedia);
+                    MediaChoice alt = want == null ? null
+                        : PaperMatcher.MatchDetailed(previewDev, want.WidthMm, want.HeightMm, false, -0.5);
+                    if (alt == null)
+                    {
+                        error = "预览设备「" + previewDev + "」里没有这张图需要的纸张（" + previewMedia
+                              + "），导出也会失败。请先在 PLOTTERMANAGER 里补上该尺寸。";
+                        return "";
+                    }
+                    previewMedia = alt.Media.CanonicalName;
+                    Logger.Info("预览介质映射：" + realReq.MediaName + " → " + previewMedia + "（预览设备与导出设备不同）");
+                }
+
                 PlotRequest req = new PlotRequest
                 {
                     Device = previewDev,
-                    MediaName = realReq.MediaName,
+                    MediaName = previewMedia,
                     OutputStem = stem,
                     LayoutId = realReq.LayoutId,
                     WindowDcs = realReq.WindowDcs,

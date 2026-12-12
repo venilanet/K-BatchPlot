@@ -1167,15 +1167,16 @@ namespace MPlot
             {
                 AcadUtil.Say("开始框选打印范围：\n"
                     + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
-                    + "  · 框完一个可继续框下一个，每个范围都会在图上高亮\n"
+                    + "  · 框完一个可继续框下一个；框完后图上会标出红色框 + 居中大数字\n"
                     + "  · 全部框完，在第一角点处直接按回车结束");
                 got = AcadUtil.PickRegionsWcs(
                     "框选第 " + (_rects.Count + 1) + " 个范围 · 第一角点（回车=结束）: ",
                     "框选下一范围 · 第一角点（回车=结束）: ", true);
             }
             if (got == null || got.Count == 0) { _hint.Text = "本次没有框选到范围（已取消）。"; return; }
-            // 高亮框选到的范围，让用户一眼看到「框住了哪些内容」（复刻 MSteel）。
-            try { AcadUtil.HighlightRegions(got); } catch { }
+            // ★ 第十三轮（检查报告 P3）：这里原来调 HighlightRegions 把框到的实体设成虚线高亮，
+            //   和扫描路径的「只要红框、不要高亮」不一致（用户明确要求过）。
+            //   现在两条路径统一：框完直接画 Transient 红框 + 顺序编号，高亮一律不设。
             double mmPer = AcadUtil.MmPerUnit(doc.Database);
             foreach (Extents2d r in got)
             {

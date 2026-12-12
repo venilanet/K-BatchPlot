@@ -66,12 +66,14 @@ namespace MPlot
         public Func<bool> DocumentGuard { get; set; }
 
         private readonly List<KeyValuePair<Control, bool>> _busyState = new List<KeyValuePair<Control, bool>>();
+        private bool _busy;
 
         /// <summary>导出执行期间禁用全部操作，防重入（非模态窗口不会自动挡住点击）。</summary>
         public void SetBusy(bool busy)
         {
             try
             {
+                _busy = busy;
                 if (busy)
                 {
                     _busyState.Clear();
@@ -309,8 +311,17 @@ namespace MPlot
             Controls.Add(bottom);     // Bottom：设置行 + 按钮行
             Controls.Add(_stat);      // Bottom：贴最底的状态行
             // ★ 无论确认导出、取消还是异常关闭，临时编号与高亮都不能留在图上（审计 P0-4）。
-            FormClosing += delegate
+            FormClosing += delegate(object sClose, FormClosingEventArgs eClose)
             {
+                // ★ 第十三轮（检查报告 P2-9）：导出进行中不许关窗。
+                //   旧版 SetBusy 只禁用子控件，右上角 × 照样能关；窗口一关，回调与进度窗全成孤儿，
+                //   导出还在后台写文件，用户却以为已经取消了。
+                if (_busy && eClose.CloseReason == CloseReason.UserClosing)
+                {
+                    eClose.Cancel = true;
+                    Ui.Warn("正在导出，请等这一批结束再关窗口（或点进度窗里的「取消」）。");
+                    return;
+                }
                 try { if (ClosedHandler != null) ClosedHandler(this); } catch { }
                 try { SheetOrderOverlay.Clear(); } catch { }
                 try { AcadUtil.ClearHighlight(); } catch { }
@@ -1323,6 +1334,13 @@ namespace MPlot
                 Cursor = Cursors.WaitCursor;
                 PlotRequest req = BatchEngine.BuildSinglePreviewRequest(s, _cfg);
                 if (req == null) err = "打印请求为空";
+                // ★ 第十三轮（检查报告 P1-4）：预览与导出的介质判定必须一致。
+                //   旧预览不查 MediaMissing，介质缺失时照样用默认纸打出一份 PDF 给人看，
+                //   等真导出才逐张失败——预览反而误导人。
+                else if (req.MediaMissing)
+                    err = "设备「" + req.Device + "」里没有这张图（"
+                        + s.WidthMm.ToString("0") + "×" + s.HeightMm.ToString("0")
+                        + "mm）需要的纸张，导出同样会失败。请先补介质或改打印设备。";
                 else pdf = Plotter.RenderPreviewPdf(req, out err);
             }
             catch (Exception ex) { err = ex.Message; Logger.Verbose("单张预览失败：" + ex.Message); }
@@ -1427,6 +1445,8 @@ namespace MPlot
                     {
                         PlotRequest req = BatchEngine.BuildSinglePreviewRequest(s, _cfg);
                         if (req == null) err = "打印请求为空";
+                        else if (req.MediaMissing)
+                            err = "设备「" + req.Device + "」里没有这张图需要的纸张，导出同样会失败（请先补介质）";
                         else pdf = Plotter.RenderPreviewPdf(req, out err);
                     }
                     catch (Exception ex) { err = ex.Message; }
