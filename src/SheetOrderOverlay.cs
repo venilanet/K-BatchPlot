@@ -221,19 +221,27 @@ namespace MPlot
                     //   真机日志：Autodesk.AutoCAD.Runtime.Exception: eNotApplicable
                     //   在 Autodesk.AutoCAD.DatabaseServices.DBText.set_AlignmentPoint(Point3d)；
                     //   默认对齐模式下该属性不可写。反射 2014 程序集确认 Justify 类型是 AttachmentPoint。
-                    DBText num = new DBText();
-                    num.Justify = AttachmentPoint.MiddleCenter;  // ① 先切到居中模式
-                    num.AlignmentPoint = center;                 // ② 此时才可写对齐点
-                    num.Position = center;
-                    num.TextString = (index + 1).ToString();
-                    num.Height = minSide * 0.90;                 // 真机确认大小合适，不动
-                    num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
-                    try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
+                    // ★ 第十轮：AlignmentPoint 之后绝不能再写 Position——
+                    //   Position 是左基线插入点，设成 center 会把居中对齐整体带偏
+                    //   （真机截图：数字跑到图框外右上/上方）。Justify + AlignmentPoint
+                    //   才是 MiddleCenter 渲染位置的权威，Position 由 CAD 自行维护。
+                    // ★ 第十轮：字体太细——大字高单笔画渲染看着像细线。
+                    //   同位置叠加两份独立 DBText，Transient 渲染笔画重叠变粗，
+                    //   视觉接近加粗；大小 / 颜色 / 居中不变。
+                    for (int copy = 0; copy < 2; copy++)
+                    {
+                        DBText num = new DBText();
+                        num.Justify = AttachmentPoint.MiddleCenter;  // ① 先切到居中模式
+                        num.AlignmentPoint = center;                 // ② 此时才可写对齐点，写完不再碰 Position
+                        num.TextString = (index + 1).ToString();
+                        num.Height = minSide * 0.90;                 // 真机确认大小合适，不动
+                        num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
+                        try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                            Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
 
-                    tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
-                    _marks.Add(new Mark { Ent = num, Db = db });
-                }
+                        tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+                        _marks.Add(new Mark { Ent = num, Db = db });
+                    }                }
                 catch (Exception exNum)
                 {
                     // 数字画不出来也要让用户看到红框，并在命令行/日志说明，不再静默全丢。

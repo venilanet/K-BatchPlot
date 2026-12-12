@@ -2853,6 +2853,36 @@ def check_round30():
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
 
+def check_round31():
+    """第十轮：编号数字居中定位（AlignmentPoint 后禁写 Position）+ 双层叠加加粗。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+
+    # ① AlignmentPoint 之后绝不能再写 num.Position（真机：数字跑到图框外右上）
+    i_align = ov.find("num.AlignmentPoint = center")
+    seg = ov[ov.find("for (int copy = 0"):ov.find("catch (Exception exNum)")] if "for (int copy = 0" in ov else ""
+    if seg and "num.Position" not in seg:
+        checks.append("第十轮：数字只用 Justify+AlignmentPoint 定位，AlignmentPoint 后不再写 Position")
+    elif not seg:
+        issues.append("第十轮回退：数字的双层叠加循环不见了，笔画又会变细")
+    else:
+        issues.append("第十轮回退：AlignmentPoint 之后又写了 Position，数字会偏出图框（真机已验证）")
+
+    # ② 双层叠加加粗
+    if "for (int copy = 0; copy < 2; copy++)" in ov:
+        checks.append("第十轮：数字同位置叠加两份 DBText，笔画重叠加粗")
+    else:
+        issues.append("第十轮回退：数字回到单份绘制，大字高下笔画过细")
+
+    # ③ 红框先画的红框优先原则不被回退（第八轮事故防线仍在）
+    i_box = ov.find("tm.AddTransient(box,")
+    i_num = ov.find("DBText num = new DBText()")
+    if 0 < i_box < i_num:
+        checks.append("第十轮：红框仍在数字之前绘制，数字异常不会连累红框")
+    else:
+        issues.append("第十轮回退：数字构造又跑到红框之前，异常时红框会一起消失")
+    return checks, issues
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -3200,7 +3230,14 @@ def main():
     for i in r30_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or st_issues)
+    print("\n--- 第三十一轮防回退自检（第十轮：数字居中 + 双层加粗）---")
+    r31_checks, r31_issues = check_round31()
+    for c in r31_checks:
+        print("  " + c)
+    for i in r31_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

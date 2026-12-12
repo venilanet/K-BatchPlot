@@ -1,4 +1,16 @@
-# K-BatchPlot 更新日志
+﻿# K-BatchPlot 更新日志
+
+## v3.3.7（2026-12-12）第十轮 —— 编号数字居中修正 + 笔画加粗
+
+用户反馈（真机截图）：数字还是细，且偏到图框外面（右上/上方）。
+
+- **偏位根因**：v3.3.5 修复 eNotApplicable 时写了 `Position = center`，
+  但 Position 是左基线插入点——在 AlignmentPoint 之后设置它会把 MiddleCenter 
+  居中对齐整体带偏，文字从中心向右上延伸出框。删掉该行，只留 Justify + AlignmentPoint。
+- **细笔画**：同位置叠加两份独立 DBText，Transient 渲染笔画重叠变粗；
+  字高（短边 90%）与 ACI 红不变。
+- 红框先画先登记、数字独立 try/catch 的第八轮防线保持不变。
+- 静态检查新增第三十一轮 3 条（禁写 Position / 双层叠加 / 红框优先）。
 
 ## v3.3.6（2026-12-12）第九轮 —— 修复 A0 打印缩小（选纸跳级）
 
