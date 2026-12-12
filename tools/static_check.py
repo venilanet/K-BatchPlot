@@ -1427,10 +1427,10 @@ def check_round12():
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
     # ★ 第四轮：数字改为左上角、缩小、用 MText 颜色格式码强制红（真机 ColorIndex 被样式覆盖成白色）
-    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleLeft", "C1;", "minSide * 0.13")):
-        checks.append("图面编号用真实 CAD 实体画红框 + 左上角小红数字（{\C1;} 强制红色，不遮挡图面）")
+    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "C1;", "minSide * 0.22")):
+        checks.append("图面编号用红框 + 居中大红数字（第五轮：{\C1;} 强制红色，短边 22%）")
     else:
-        issues.append("第十二轮回退：图面编号缺红框/红色数字/左上角定位中的任一项")
+        issues.append("第十二轮回退：图面编号缺红框/居中大红数字中的任一项")
     if "IsPlottable = false" in ov or "AddTransient" in ov:
         checks.append("编号不混进 PDF（Transient 不写库，或专用图层设为不打印）")
     else:
@@ -1439,10 +1439,10 @@ def check_round12():
         checks.append("编号可整批擦除，且不碰用户图形")
     else:
         issues.append("第十二轮回退：编号没有可靠的清除入口")
-    if "SheetOrderOverlay.ShowRects(regions)" in commands and "SheetOrderOverlay.Show(scan.Sheets)" in commands:
-        checks.append("图框型：框完先编号，扫描后按打印顺序重编号")
+    if "SheetOrderOverlay.Show(scan.Sheets)" in commands and "SheetOrderOverlay.ShowRects(regions)" not in commands:
+        checks.append("图框型：扫描后按打印顺序画一次编号（第五轮：选择阶段不预画）")
     else:
-        issues.append("第十二轮回退：图框型框选/扫描后没有接图面编号")
+        issues.append("第十二轮回退：图框型扫描后没画编号，或选择阶段又在预画")
     if "SheetOrderOverlay.Clear();" in commands and commands.count("SheetOrderOverlay.Clear();") >= 2:
         checks.append("每轮开始先清旧编号（手动/图框两条入口都清）")
     else:
@@ -2043,11 +2043,11 @@ def check_round19():
         checks.append("框选支持 U 撤销上一个范围")
     else:
         issues.append("第十九轮回退：框错无法撤销，只能推翻重来")
-    # 第二十轮改法：框选改成原生选择集后没有逐角点回调了，但「选完立刻画」的要求不变。
-    if "SheetOrderOverlay.ShowRects(regions, true)" in commands:
-        checks.append("命令层选完图框立刻重画（红框 + 序号），不再等全部流程走完")
+    # ★ 第五轮改法：扫描完成后才画一次最终顺序编号；选择阶段只靠原生高亮，绝不预画编号。
+    if "SheetOrderOverlay.Show(scan.Sheets)" in commands and "SheetOrderOverlay.ShowRects(regions)" not in commands:
+        checks.append("命令层扫描完成后画一次最终顺序编号（选择阶段不预画，避免刷屏卡顿）")
     else:
-        issues.append("第十九轮回退：命令层没把选中的图框画到图上，用户看不到选了哪些")
+        issues.append("第十九轮回退：选择阶段又预画编号，或扫描后没画最终顺序编号")
     if "public static void ShowRects" in overlay:
         checks.append("图面标记仍走 Transient（不写图纸数据库）")
     else:
@@ -2059,7 +2059,7 @@ def check_round19():
         checks.append("清单已无高级折叠面板（第三轮按原版布局重做，工具改走右键菜单）")
     else:
         issues.append("第十九轮回退：高级折叠面板又回来了")
-    if "收起高级" in forms and "Width = 720, Visible = true" in forms:
+    if "收起高级" in forms and "Width = contentWidth, Visible = true" in forms:
         checks.append("打印设置高级默认展开")
     else:
         issues.append("第十九轮回退：打印设置高级又默认折叠")
@@ -2511,10 +2511,10 @@ def check_round24():
     scanner = _rd("FrameScanner.cs")
     attr = _rd("AttrReader.cs")
 
-    if "C1;" in ov and "minSide * 0.13" in ov and "AttachmentPoint.MiddleLeft" in ov:
-        checks.append("序号用 MText 颜色格式码强制红色、缩到 13% 并移到左上角（不遮挡图面）")
+    if "C1;" in ov and "minSide * 0.22" in ov and "AttachmentPoint.MiddleCenter" in ov:
+        checks.append("序号用 MText 颜色格式码强制红色、居中、短边 22%（第五轮用户要求）")
     else:
-        issues.append("第二十四轮回退：序号又变白字或恢复居中大字遮挡图纸")
+        issues.append("第二十四轮回退：序号又变白字 / 缩回小字左上角 / 不居中")
 
     if "ShowModelessForm" in commands and "ShowModalDialog" in commands:
         checks.append("清单走非模态（ShowModelessDialog），其它窗仍走模态，互不干扰")
@@ -2566,8 +2566,8 @@ def check_round24():
     else:
         issues.append("第二十四轮回退：按钮又全部固定宽，125% 缩放下文字被截断")
 
-    if "const int lw = 160" in forms and "Width = 720, Visible = true" in forms:
-        checks.append("打印设置标签列宽统一、面板随窗口伸缩，不再出现「PDF 打印机/」截断")
+    if "int lw = Ui.LabelColumnWidth" in forms and "Width = contentWidth, Visible = true" in forms:
+        checks.append("打印设置标签列宽按字体+DPI 实测、面板随窗口伸缩，不再出现「PDF 打印机/」截断")
     else:
         issues.append("第二十四轮回退：打印设置标签宽度又各自估，长标签被截断")
 
@@ -2585,6 +2585,74 @@ def check_round24():
         checks.append("块定义包围盒缓存命中数写进计时输出，可核对是否同块名只算一次")
     else:
         issues.append("第二十四轮回退：块包围盒缓存不再可核对")
+
+    return checks, issues
+
+def check_round25():
+    """第五轮：框选过滤/去重、选择阶段不画编号、居中大红数字、打印设置无截断。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    def _rd(rel):
+        p = rel if _os.path.isabs(rel) else _os.path.join(_src, rel)
+        try:
+            return open(p, encoding="utf-8-sig").read()
+        except Exception:
+            return ""
+    cmds = _rd("Commands.cs")
+    ov = _rd("SheetOrderOverlay.cs")
+    forms = _rd("UI/Forms.cs")
+
+    if "PickFrameRegions(FrameLibrary lib" in cmds and \
+       "FrameScanner.FindConfig(lib, bname) != null" in cmds and \
+       "FrameScanner.LooksLikeFrame(bname, cw, ch)" in cmds:
+        checks.append("框选先过滤：只认图框库块名或标准幅面判据，设备块/符号块不进范围")
+    else:
+        issues.append("第二十五轮回退：选择集又不过滤，三位数编号会重新刷屏")
+
+    if "FindContainedRegions(candidates)" in cmds and "private static bool ContainsRect" in cmds:
+        checks.append("大图框完全包含的小范围去重，重复选同一框只留一张")
+    else:
+        issues.append("第二十五轮回退：被大框包含的小块没有去重")
+
+    start = cmds.find("private static List<Extents2d> PickFrameRegions(")
+    end = cmds.find("// ================================================================ 2 批打到文件", start)
+    body = cmds[start:end if end > start else len(cmds)]
+    if "ShowRects" not in body and "SyncRects" not in body:
+        checks.append("选择过程完全不画临时编号，只靠 CAD 原生高亮")
+    else:
+        issues.append("第二十五轮回退：选择过程又在画红框/编号，框选一片必然卡顿刷屏")
+
+    if "SheetOrderOverlay.ShowRects(regions)" not in cmds and "SheetOrderOverlay.Show(scan.Sheets)" in cmds:
+        checks.append("编号只在扫描完成、打印顺序确定后画一次")
+    else:
+        issues.append("第二十五轮回退：扫描前又画了一遍框选范围编号")
+
+    if '选中 " + psr.Value.Count + " 个块，识别图框 "' in cmds:
+        checks.append("命令行报告「选中 N 个块，识别图框 M 张」")
+    else:
+        issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
+
+    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.22" in ov and \
+       "C1;" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
+        checks.append("序号居中、短边 22%、MText 颜色码 + Color + ColorIndex 三重红色")
+    else:
+        issues.append("第二十五轮回退：序号又变小/不居中/丢掉红色保险")
+
+    if "Ui.LabelColumnWidth(new[]" in forms and 'Ui.B("收起高级", null, 0)' in forms and \
+       'Ui.B("自动探测", delegate { DetectGs(); }, 0)' in forms:
+        checks.append("打印设置标签按字体+DPI 实测列宽；收起高级/自动探测按钮 AutoSize")
+    else:
+        issues.append("第二十五轮回退：打印设置又写死标签宽或按钮宽，125% 下截断")
+
+    # PurgeLegacyMarks 里删旧残留图层时的 Regen 属一次性迁移，和画编号无关；只检查画布代码段。
+    draw_part = ov[:ov.find("PurgeLegacyMarks")] if "PurgeLegacyMarks" in ov else ov
+    if "[计时] 选择/框选" in cmds and "AcCore.UpdateScreen()" in ov and "Regen(" not in draw_part and \
+       "LastPhaseTimings" in cmds:
+        checks.append("分段计时保留；画编号只 UpdateScreen，不做全图 Regen")
+    else:
+        issues.append("第二十五轮回退：计时被删，或画编号又触发全图 Regen")
 
     return checks, issues
 
@@ -2893,7 +2961,14 @@ def main():
     for i in r24_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or st_issues)
+    print("\n--- 第二十五轮防回退自检（第五轮返工：过滤去重 / 不画选择编号 / 居中大红字 / 打印设置不截断）---")
+    r25_checks, r25_issues = check_round25()
+    for c in r25_checks:
+        print("  " + c)
+    for i in r25_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

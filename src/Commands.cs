@@ -344,8 +344,8 @@ namespace MPlot
         // ================================================================ 0 批打 PDF（★唯一需要记住的入口）
         /// <summary>
         /// ★ 主按钮（2026-12-12 第二轮按用户习惯返工）：
-        ///   点「批打 PDF」→ **先框选范围**（可连续框多个，每框完一个立刻画红框+序号，U 撤销上一个）
-        ///   → 回车后只扫描框内图框 → 确认清单 → 导出。
+        ///   点「批打 PDF」→ **先选图框**（点选/框选，选中对象原生高亮；v3.3.1 起选择阶段不画编号）
+        ///   → 回车后只扫描框内图框 → 扫描完成才画一次最终顺序编号 → 确认清单 → 导出。
         ///   直接回车不框选 = 扫描全图（保留，但必须是用户主动回车，不能点一下菜单就自动全图）。
         ///
         /// 为什么要框选：用户原话「不能先框选需要打的图……而不是一点击就自动扫描图框」。
@@ -433,6 +433,50 @@ namespace MPlot
         }
 
         /// <summary>
+        /// ★ 第五轮：找出「被另一个候选完全包含」的小范围下标。
+        /// 图框块里常套着图签块 / 会签块，框选时会被一起选进来；
+        /// 只删严格包含关系里的范围，两个不同图框交叠（都不完整包含）时两个都保留。
+        /// 面积相等且互相包含（重复选到同一个框）时只留前面的一个。
+        /// </summary>
+        private static List<int> FindContainedRegions(IList<Extents2d> rects)
+        {
+            List<int> drop = new List<int>();
+            if (rects == null || rects.Count < 2) return drop;
+            double[] area = new double[rects.Count];
+            for (int i = 0; i < rects.Count; i++)
+            {
+                double w = Math.Abs(rects[i].MaxPoint.X - rects[i].MinPoint.X);
+                double h = Math.Abs(rects[i].MaxPoint.Y - rects[i].MinPoint.Y);
+                area[i] = w * h;
+            }
+            for (int i = 0; i < rects.Count; i++)
+            {
+                if (drop.Contains(i)) continue;
+                for (int j = 0; j < rects.Count; j++)
+                {
+                    if (i == j || drop.Contains(j)) continue;
+                    if (!ContainsRect(rects[i], rects[j])) continue;
+                    bool strictlySmaller = area[i] > area[j] * 1.0000001;
+                    bool duplicateEarlier = Math.Abs(area[i] - area[j]) <= Math.Max(area[i], area[j]) * 1e-9 && i < j;
+                    if (strictlySmaller || duplicateEarlier) drop.Add(j);
+                }
+            }
+            return drop;
+        }
+
+        /// <summary>outer 是否完整包住 inner（带极小容差，防止浮点误差误判）。</summary>
+        private static bool ContainsRect(Extents2d outer, Extents2d inner)
+        {
+            double ow = Math.Abs(outer.MaxPoint.X - outer.MinPoint.X);
+            double oh = Math.Abs(outer.MaxPoint.Y - outer.MinPoint.Y);
+            double eps = Math.Max(1e-6, Math.Min(ow, oh) * 1e-6);
+            return inner.MinPoint.X >= outer.MinPoint.X - eps
+                && inner.MaxPoint.X <= outer.MaxPoint.X + eps
+                && inner.MinPoint.Y >= outer.MinPoint.Y - eps
+                && inner.MaxPoint.Y <= outer.MaxPoint.Y + eps;
+        }
+
+        /// <summary>
         /// 闭合的 4 顶点矩形多段线？（散线画的老图框常见这种）
         /// 判据：闭合 + 4 顶点 + 相邻边两两垂直 + 对边长度相等（2% 容差）。
         /// 用「垂直 + 对边相等」而不是「边平行于 XY 轴」，倾斜/旋转画出来的矩形也能认。
@@ -466,8 +510,10 @@ namespace MPlot
         /// ★ v3.2.2：pickedIds = 用户亲手点选到的图框块句柄。
         ///   下游 ScanInRegions 拿它做「点谁就收谁」的免过滤白名单，
         ///   根治「点了却被交叠比过滤掉、清单里没有」的问题。
+        /// ★ 第五轮：lib 用于「只认图框库块名」过滤；非图框块（设备/符号/嵌套块）
+        ///   在成范围前就被丢掉，绝不把上百个块画成红框编号。
         /// </summary>
-        private static List<Extents2d> PickFrameRegions(out bool cancelled, out List<ObjectId> pickedIds)
+        private static List<Extents2d> PickFrameRegions(FrameLibrary lib, out bool cancelled, out List<ObjectId> pickedIds)
         {
             cancelled = false;
             pickedIds = new List<ObjectId>();
@@ -516,6 +562,9 @@ namespace MPlot
                     if (doc != null && doc.Database != null)
                     {
                         int pickedBlocks = 0, pickedRects = 0, ignored = 0;
+                        // ★ 第五轮：先收集候选，再统一过滤 + 去重；不再「选一个画一个编号」。
+                        List<Extents2d> candidates = new List<Extents2d>();
+                        List<ObjectId> candidateIds = new List<ObjectId>();
                         using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
                         {
                             foreach (SelectedObject so in psr.Value)
@@ -528,9 +577,23 @@ namespace MPlot
                                     if (br != null)
                                     {
                                         Extents3d bex = br.GeometricExtents;
-                                        if (AddRegion(bex, regions))
+                                        double cw = Math.Abs(bex.MaxPoint.X - bex.MinPoint.X);
+                                        double ch = Math.Abs(bex.MaxPoint.Y - bex.MinPoint.Y);
+                                        // ★ 根因修复：图框库块名 或 标准幅面尺寸判据，二者满足其一才收；
+                                        //   设备块/符号块/嵌套块在这里就被排除，不进 regions、不画编号。
+                                        string bname = "";
+                                        try { bname = br.Name; } catch { }
+                                        bool known = FrameScanner.FindConfig(lib, bname) != null;
+                                        if (!known && !FrameScanner.LooksLikeFrame(bname, cw, ch))
                                         {
-                                            pickedIds.Add(br.ObjectId);   // ★ 亲点白名单
+                                            ignored++;
+                                            Logger.Verbose("选择过滤：非图框块 " + bname
+                                                + "（" + cw.ToString("F0") + "×" + ch.ToString("F0") + "）已忽略");
+                                            continue;
+                                        }
+                                        if (AddRegion(bex, candidates))
+                                        {
+                                            candidateIds.Add(br.ObjectId);  // ★ 亲点白名单（只放图框块）
                                             pickedBlocks++;
                                         }
                                         else ignored++;
@@ -542,8 +605,11 @@ namespace MPlot
                                         obj as Autodesk.AutoCAD.DatabaseServices.Polyline;
                                     if (pl != null)
                                     {
-                                        if (IsRectPolyline(pl) && AddRegion(pl.GeometricExtents, regions))
+                                        if (IsRectPolyline(pl) && AddRegion(pl.GeometricExtents, candidates))
+                                        {
+                                            candidateIds.Add(ObjectId.Null);
                                             pickedRects++;
+                                        }
                                         else ignored++;
                                         continue;
                                     }
@@ -557,10 +623,20 @@ namespace MPlot
                             }
                             tr.Commit();
                         }
+                        // ★ 第五轮：大图框完全包含的小范围去重（块内图签/设备块被一起框中时只留大图框）。
+                        List<int> drop = FindContainedRegions(candidates);
+                        for (int i = 0; i < candidates.Count; i++)
+                        {
+                            if (drop.Contains(i)) { ignored++; continue; }
+                            regions.Add(candidates[i]);
+                            if (i < candidateIds.Count && !candidateIds[i].IsNull) pickedIds.Add(candidateIds[i]);
+                        }
                         if (regions.Count > 0)
                         {
                             Logger.Info("选择完成：块 " + pickedBlocks + " 个 / 矩形多段线 " + pickedRects
                                         + " 个 / 忽略 " + ignored + " 个");
+                            AcadUtil.Say("选中 " + psr.Value.Count + " 个块，识别图框 " + regions.Count + " 张"
+                                + "（其余设备块/符号块已忽略，被大图框包含的小范围已去重）。");
                         }
                     }
 
@@ -574,10 +650,9 @@ namespace MPlot
 
                 if (regions.Count > 0)
                 {
-                    // 只画一次（选中的图框就这么多），不再逐个角点重画，框选阶段不再卡。
-                    try { SheetOrderOverlay.ShowRects(regions, true); }
-                    catch (Exception ex) { Logger.Verbose("图框范围标注失败：" + ex.Message); }
-                    AcadUtil.Say("已选 " + regions.Count + " 个图框作为打印范围（图上红框 + 序号）；正在识别图号图名…");
+                    // ★ 第五轮：选择阶段不再画任何红框/数字——框选一片时曾瞬间冒出上百个编号。
+                    //   此时对象保持 AutoCAD 原生选择高亮，扫描完成、清单顺序确定后只画一次。
+                    AcadUtil.Say("已选 " + regions.Count + " 张图框作为打印范围；正在识别图号图名…");
                 }
             }
             catch (Exception ex) { Logger.Verbose("选图框已结束：" + ex.Message); }
@@ -719,15 +794,14 @@ namespace MPlot
             {
                 bool cancelled;
                 List<ObjectId> ids;
-                regions = PickFrameRegions(out cancelled, out ids);
+                regions = PickFrameRegions(lib, out cancelled, out ids);
                 if (ids != null) foreach (ObjectId id in ids) pickedIds.Add(id);
                 // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
                 if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
             }
             selectMs = swAll.ElapsedMilliseconds;
             AcadUtil.Say("[计时] 选择/框选 " + selectMs.ToString() + " ms（" + regions.Count + " 个范围）。");
-            // 框完先按框选顺序盖红框+数字，扫描时也能看到自己圈了哪些；扫描完再按打印顺序重编号。
-            if (regions != null && regions.Count > 0) SheetOrderOverlay.ShowRects(regions);
+            // ★ 第五轮：选择阶段不画编号（原生高亮即可），扫描完成后只画一次最终顺序编号。
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
             if (acDoc == null) { SheetOrderOverlay.Clear(); return; }
             try

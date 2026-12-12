@@ -203,16 +203,17 @@ namespace MPlot
                 box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
                 box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
 
-                // ★ 第四轮真机反馈：ColorIndex=1 的红框正常，但序号显示白色。
-                //   原因：Transient 下 MText 的 ColorIndex 会被当前文字样式 / 内容格式覆盖。
-                //   三重保险：① MText 内容自带 {\C1;...} 颜色格式码（由 MText 渲染器解释，最可靠）；
-                //             ② 显式 Color.FromColorIndex(ByAci,1)；③ 保留 ColorIndex=1。
-                //   同时把数字缩小到短边 13%（原来 24% 遮挡图面），移到左上角内侧，不压图签主体。
+                // ★ 第五轮：用户明确要求「红色、居中、大一些」——v3.3.0 改成左上角 13% 是改反了。
+                //   回到图框中心、短边 22%（20%~25% 区间）。
+                //   颜色三重保险继续保留：① MText 内容 {\C1;...} 由渲染器解释；
+                //   ② 显式 Color.FromColorIndex(ByAci,1)；③ ColorIndex=1。
+                //   ★ 真机反馈若数字仍不是红色：必须改用 DBText（ACI 1 直接作用于实体），
+                //     并真机截图确认，不许只改代码就报完成。
                 MText num = new MText();
                 num.Contents = "{\\C1;" + (index + 1).ToString() + "}";
-                num.Location = new Point3d(x0 + minSide * 0.10, y1 - minSide * 0.10, 0);
-                num.Attachment = AttachmentPoint.MiddleLeft;
-                num.TextHeight = minSide * 0.13;
+                num.Location = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
+                num.Attachment = AttachmentPoint.MiddleCenter;
+                num.TextHeight = minSide * 0.22;
                 num.ColorIndex = 1;
                 try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
                     Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
