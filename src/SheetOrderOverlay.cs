@@ -32,6 +32,19 @@ namespace MPlot
         /// <summary>旧版本写进数据库时用的图层名；新版本不再写库，仅用于扫描时排除历史残留。</summary>
         public const string LayerName = "K-BATCHPLOT_图面编号";
 
+        /// <summary>
+        /// 序号专用文字样式名（第十四轮）。图纸里只加这一个样式，不动任何图形实体。
+        /// </summary>
+        public const string NumberStyleName = "K_BatchPlot_Number";
+
+        private static ObjectId _numStyleId = ObjectId.Null;
+        private static Database _numStyleDb;
+        private static bool _numStyleArial;
+        private static bool _numStyleWarned;
+        private static bool _numDiagLogged;
+        private static double _ratioSimHei = -1.0;
+        private static double _ratioArial = -1.0;
+
         private sealed class Mark
         {
             public Entity Ent;
@@ -215,6 +228,132 @@ namespace MPlot
             ShowRects(rects, quiet);
         }
 
+        /// <summary>
+        /// 序号文字的宽度比：单字前进宽 ÷ 大写字高（= AutoCAD 的 Height 口径）。
+        /// ★ 第十四轮：以前拍 0.556「Arial 数字约占 0.556 字高」，那是把 Height 当 em 用了。
+        ///   AutoCAD 的 Height 是字面高（cap 高），实际单字宽约 0.78 倍 Height，
+        ///   所以旧算法把宽度算小了近三成，居中必然往右下偏。现在实测。
+        /// </summary>
+        private static double NumberWidthRatio(bool arial)
+        {
+            if (arial) { if (_ratioArial > 0) return _ratioArial; }
+            else { if (_ratioSimHei > 0) return _ratioSimHei; }
+
+            double r = arial ? 0.777 : 0.620;   // 实测失败时的理论兜底（advance / cap）
+            try
+            {
+                string face = arial ? "Arial" : "SimHei";
+                using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(4, 4))
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                using (System.Drawing.Font f = new System.Drawing.Font(face, 200f,
+                           System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Pixel))
+                {
+                    double adv = 0.0, cap = 0.0;
+
+                    // ① 前进宽：测 "00" 再除以 2，抵掉首尾 bearing 的影响。
+                    //   GenericTypographic 是共享静态实例，必须先复制再用，否则改了全局测量格式。
+                    using (System.Drawing.StringFormat sf =
+                               new System.Drawing.StringFormat(System.Drawing.StringFormat.GenericTypographic))
+                    {
+                        sf.FormatFlags |= System.Drawing.StringFormatFlags.MeasureTrailingSpaces;
+                        adv = g.MeasureString("00", f, System.Drawing.PointF.Empty, sf).Width / 2.0;
+                    }
+
+                    // ② 字面高：取 "0" 的轮廓墨迹高度（纯测量，不画任何东西）
+                    using (System.Drawing.Drawing2D.GraphicsPath gp = new System.Drawing.Drawing2D.GraphicsPath())
+                    {
+                        gp.AddString("0", f.FontFamily, (int)f.Style, 200f,
+                            System.Drawing.PointF.Empty, System.Drawing.StringFormat.GenericTypographic);
+                        cap = gp.GetBounds().Height;
+                    }
+
+                    if (adv > 1.0 && cap > 1.0) r = adv / cap;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Verbose("字体宽度实测失败，按理论值 " + r.ToString("0.###") + " 居中：" + ex.Message);
+            }
+
+            if (arial) _ratioArial = r; else _ratioSimHei = r;
+            return r;
+        }
+
+        /// <summary>
+        /// 取（首次则建）序号专用文字样式：真 TrueType 黑体，可变字高，宽度因子 1。
+        /// 找不到 simhei.ttf 就退 arial.ttf 并加宽一点。返回 ObjectId.Null = 没建成，调用方退回当前样式。
+        /// ★ 代价说清楚：会在图纸的文字样式表里**新增一个** K_BatchPlot_Number（仅样式定义，
+        ///   不 AppendEntity 任何图元），同名样式已存在则直接复用，不重复建。
+        /// </summary>
+        /// <param name="arial">out：实际用的是不是 Arial 兜底（决定字宽比）。</param>
+        private static ObjectId EnsureNumberStyle(Database db, out bool arial)
+        {
+            arial = _numStyleArial;
+            if (db == null) return ObjectId.Null;
+            if (object.ReferenceEquals(_numStyleDb, db) && !_numStyleId.IsNull) return _numStyleId;
+
+            Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
+            arial = false;
+            try
+            {
+                string fonts = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+                if (string.IsNullOrEmpty(fonts) || !System.IO.Directory.Exists(fonts))
+                    fonts = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                if (!System.IO.File.Exists(System.IO.Path.Combine(fonts, "simhei.ttf"))) arial = true;
+            }
+            catch { arial = true; }
+
+            try
+            {
+                // 建样式要改数据库：非模态回调里没有命令上下文，必须自己加文档锁。
+                Autodesk.AutoCAD.ApplicationServices.DocumentLock dl =
+                    doc == null ? null : doc.LockDocument();
+                using (dl)
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    TextStyleTable st = tr.GetObject(db.TextStyleTableId, OpenMode.ForWrite) as TextStyleTable;
+                    if (st == null) return ObjectId.Null;
+
+                    if (st.Has(NumberStyleName))
+                    {
+                        // 已有同名样式：直接复用（用户自己建过就尊重他的）
+                        _numStyleId = st[NumberStyleName];
+                        _numStyleDb = db;
+                        _numStyleArial = arial;
+                        tr.Commit();
+                        return _numStyleId;
+                    }
+
+                    TextStyleTableRecord rec = new TextStyleTableRecord();
+                    rec.Name = NumberStyleName;
+                    rec.FileName = arial ? "arial.ttf" : "simhei.ttf";   // TrueType，不是 SHX
+                    rec.BigFontFileName = "";
+                    rec.TextSize = 0.0;                                   // 0 = 可变字高，必须
+                    rec.XScale = arial ? 1.15 : 1.0;                      // 退 Arial 时加宽，接近黑体实心感
+
+                    ObjectId id = st.Add(rec);
+                    tr.AddNewlyCreatedDBObject(rec, true);
+                    tr.Commit();
+
+                    _numStyleId = id;
+                    _numStyleDb = db;
+                    _numStyleArial = arial;
+                    Logger.Info("已新建序号文字样式 " + NumberStyleName + "（" + rec.FileName + "），仅样式定义，不改图形实体。");
+                    return id;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_numStyleWarned)
+                {
+                    _numStyleWarned = true;
+                    Logger.Warn("序号专用文字样式建不出来（退回图纸当前字体，笔画可能偏细）：" + ex.ToString());
+                }
+                return ObjectId.Null;
+            }
+        }
+
         /// <summary>画一个范围（红框 + 居中序号）。单点失败只影响这一个，不中断整批。</summary>
         private static bool DrawOne(TransientManager tm, Extents2d r, int index, Database db)
         {
@@ -252,57 +391,61 @@ namespace MPlot
                 Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
                 try
                 {
-                    // ★★ 第十一轮：不再依赖 Justify / AlignmentPoint 的渲染语义，改为纯几何手动居中。
-                    //   踩过两次坑，都是「CAD 内部对齐规则」不可控：
+                    // ★★ 第十一轮的铁律不变：不再依赖 Justify / AlignmentPoint 的渲染语义，纯几何手动居中。
+                    //   踩过三次坑，都是「CAD 内部对齐规则」不可控：
                     //     ① 默认 Left 下写 AlignmentPoint → eNotApplicable，红框数字一起消失（v3.3.4）；
                     //     ② AlignmentPoint 之后写 Position → 居中被带偏，跑到框外右上（v3.3.6）；
                     //     ③ 删掉 Position 只留 AlignmentPoint → 数字跑到世界原点，彻底看不见（v3.3.7 真机）。
                     //   结论：未入库的 DBText 在 Transient 下只认 Position（左基线点）。
-                    //   那就自己算：左基线 = 中心 − (半宽, 半高)，回到默认 BaseLeft 对齐，一个对齐属性都不碰。
-                    //   数字宽按 Arial 数字 0.556 字高估，1~3 位都在框内（字高 0.90 短边时最大误差 <5% 短边）。
+                    //   仍然自己算：左基线 = 中心 − (半宽, 半高)，一个对齐属性都不碰。
+                    //
+                    // ★★ 第十四轮：不再"拿笔画硬拼"，改用真宽字体，而且只画一份。
+                    //   前情：之前用图纸当前文字样式，工程图多半是 SHX 单线字，笔画本身没有宽度；
+                    //   第 12 轮靠 9 份错开叠加模拟加粗，真机看着边缘发毛、像重影（用户原话「有点奇怪」）。
+                    //   现在给序号单独挂一个 TrueType 黑体样式（K_BatchPlot_Number，simhei.ttf），
+                    //   笔画天生是实心的，一份就够粗：Transient 每框从 10 个降到 2 个（红框 + 数字）。
                     string label = (index + 1).ToString();
-                    double numH = minSide * 0.90;              // 真机确认大小合适，不动
-                    double numW = label.Length * numH * 0.556; // Arial 数字约 0.556 字高宽
-                    // ★ 第十二轮：位数多时按框宽收字高。3 位数（≥100 张图）按原公式算出 1.5 倍短边宽，
-                    //   必然溢到框外；这里只收字高，不动「范围不外扩」的原则，框内永远留 8% 余量。
+
+                    bool useArial;
+                    ObjectId styleId = EnsureNumberStyle(db, out useArial);
+                    // 字宽实测（黑体数字约 0.62、Arial 约 0.78 倍字高），不再拍 0.556。
+                    double numH = minSide * 0.90;                          // 真机确认大小合适，不动
+                    double numW = label.Length * numH * NumberWidthRatio(useArial);
+
+                    // 一次性写清「这次到底挂的哪个字体、按多宽居中」——真机只看截图分不清是
+                    // 黑体生效了还是退回默认细字，日志里要有据可查。
+                    if (!_numDiagLogged)
+                    {
+                        _numDiagLogged = true;
+                        Logger.Info("序号字体：" + (styleId.IsNull ? "未挂专用样式（退回图纸当前字体）" : NumberStyleName + " / " + (useArial ? "arial.ttf" : "simhei.ttf"))
+                            + "，单字宽比 " + NumberWidthRatio(useArial).ToString("0.###") + " 字高，每框 1 份 DBText。");
+                    }
+
+                    // ★ 第十二轮留下的位数自适应：3 位数（≥100 张图）按框宽收字高，永远留在框里。
                     double maxW = w * 0.92;
                     if (numW > maxW) { double k = maxW / numW; numH *= k; numW = maxW; }
                     Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
 
-                    // ★★ 第十二轮：把「笔画」真正做粗。
-                    //   真机截图里数字笔画细得像单线字——DBText 用的是当前文字样式的字形，
-                    //   工程图纸多半是 SHX 单线字体，笔画本身没有宽度；
-                    //   上一版同位置再叠一份，等于把同样的线叠在同一像素上，视觉一点没变粗。
-                    //   现在改成 3×3 网格偏移叠加（中心 + 周围 8 点），等效于给字形轮廓做膨胀：
-                    //   偏移量 d = 3% 字高 ⇒ 笔画加粗约 2d ≈ 0.054×短边，比红框线宽（0.025×短边）还粗一档，
-                    //   就是用户要的「跟红框一样宽甚至更宽」。
-                    //   仍然全部走 Transient：不改图层、不建文字样式、不写数据库，退出即消失。
-                    double d = numH * 0.03;
-                    for (int gy = -1; gy <= 1; gy++)
+                    DBText num = new DBText();
+                    num.TextString = label;
+                    // 顺序要紧：先挂样式，再设字高。换 TextStyleId 会把字高刷成样式的默认值
+                    //（我们建的样式 TextSize = 0 = 可变字高，但先设样式后设高度的顺序一律统一）。
+                    if (!styleId.IsNull)
                     {
-                        for (int gx = -1; gx <= 1; gx++)
+                        try { num.TextStyleId = styleId; }
+                        catch (Exception exStyle)
                         {
-                            // 单份失败不影响其它份，也不影响红框
-                            try
-                            {
-                                DBText num = new DBText();
-                                num.TextString = label;
-                                num.Height = numH;
-                                // 只给左基线点（Position），不设 Justify / 不设 AlignmentPoint（第十一轮的坑）
-                                num.Position = new Point3d(anchor.X + gx * d, anchor.Y + gy * d, 0);
-                                num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
-                                try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
-
-                                tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
-                                _marks.Add(new Mark { Ent = num, Db = db });
-                            }
-                            catch (Exception exOne)
-                            {
-                                Logger.Verbose("编号笔画层绘制跳过（" + gx + "," + gy + "）：" + exOne.Message);
-                            }
+                            Logger.Warn("第" + (index + 1) + "个编号挂专用黑体失败（退回图纸当前字体）：" + exStyle.Message);
                         }
                     }
+                    num.Height = numH;
+                    num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
+                    num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
+                    try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
+
+                    tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+                    _marks.Add(new Mark { Ent = num, Db = db });
                 }
                 catch (Exception exNum)
                 {

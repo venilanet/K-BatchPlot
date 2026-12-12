@@ -219,11 +219,11 @@ USING_RULES = [
     # Autodesk（归属以 verify_acad_api.ps1 的真反射核对为准：
     # PlotSettings / PlotSettingsValidator 属于 DatabaseServices，不是 PlottingServices；
     # 2026-11-19 审计曾误判为缺 PlottingServices，已用 e0cf2ac 真机编译过的事实纠正）。
-    ("Autodesk.AutoCAD.DatabaseServices", ["ObjectId", "ObjectIdCollection", "Transaction", "TransactionManager", "Database", "BlockReference", "BlockTable", "BlockTableRecord", "AttributeReference", "AttributeDefinition", "DBText", "MText", "DBPoint", "Line", "Polyline", "Polyline2d", "Circle", "Arc", "Ellipse", "Entity", "DBObject", "OpenMode", "Extents2d", "Extents3d", "PlotType", "PlotPaperUnit", "Layout", "LayoutManager", "LayerTable", "LayerTableRecord", "TextStyleTable", "DimStyleTable", "Viewport", "ViewTableRecord", "Tolerance", "Handle", "RXObject", "RXClass", "SymbolTable", "SymbolTableRecord", "Hatch", "Dimension", "Spline", "Region", "Solid3d", "SubentityId", "FullSubentityPath", "BlockBegin", "Mline", "Face", "DBDictionary", "Xrecord", "PlotSettings", "PlotSettingsValidator", "DxfCode", "ResultBuffer", "AttributeCollection", "DBDictionaryEntry", "DynamicBlockReferenceProperty", "DynamicBlockReferencePropertyCollection", "Table", "Cell", "CustomScale", "StdScaleType", "PlotRotation"]),
+    ("Autodesk.AutoCAD.DatabaseServices", ["ObjectId", "ObjectIdCollection", "Transaction", "TransactionManager", "Database", "BlockReference", "BlockTable", "BlockTableRecord", "AttributeReference", "AttributeDefinition", "DBText", "MText", "DBPoint", "Line", "Polyline", "Polyline2d", "Circle", "Arc", "Ellipse", "Entity", "DBObject", "OpenMode", "Extents2d", "Extents3d", "PlotType", "PlotPaperUnit", "Layout", "LayoutManager", "LayerTable", "LayerTableRecord", "TextStyleTable", "TextStyleTableRecord", "DimStyleTable", "Viewport", "ViewTableRecord", "Tolerance", "Handle", "RXObject", "RXClass", "SymbolTable", "SymbolTableRecord", "Hatch", "Dimension", "Spline", "Region", "Solid3d", "SubentityId", "FullSubentityPath", "BlockBegin", "Mline", "Face", "DBDictionary", "Xrecord", "PlotSettings", "PlotSettingsValidator", "DxfCode", "ResultBuffer", "AttributeCollection", "DBDictionaryEntry", "DynamicBlockReferenceProperty", "DynamicBlockReferencePropertyCollection", "Table", "Cell", "CustomScale", "StdScaleType", "PlotRotation"]),
     ("Autodesk.AutoCAD.EditorInput", ["Editor", "PromptSelectionOptions", "PromptSelectionResult", "PromptStatus", "PromptEntityOptions", "PromptEntityResult", "PromptStringOptions", "PromptStringResult", "PromptIntegerOptions", "PromptIntegerResult", "PromptDoubleOptions", "PromptDoubleResult", "PromptKeywordOptions", "PromptPointOptions", "PromptPointResult", "SelectionSet", "SelectionFilter", "TypedValue", "PromptNestedEntityOptions", "PromptNestedEntityResult", "PromptAngleOptions", "PromptDistanceOptions", "DragStatus", "SelectedObject", "PromptCornerOptions"]),
     ("Autodesk.AutoCAD.Geometry", ["Point2d", "Point3d", "Vector2d", "Vector3d", "Matrix2d", "Matrix3d", "Scale3d", "LineSegment2d", "LineSegment3d", "Plane", "Tolerance", "Interval", "CircularArc2d", "CircularArc3d", "Curve3d"]),
     ("Autodesk.AutoCAD.PlottingServices", ["PlotFactory", "PlotEngine", "PlotInfo", "PlotInfoValidator", "PlotPageInfo", "PlotProgressDialog", "MatchingPolicy", "PlotConfigManager", "PlotConfig"]),
-    ("Autodesk.AutoCAD.ApplicationServices", ["Application", "Document", "DocumentCollection", "DocumentManager", "DocumentEventArgs"]),
+    ("Autodesk.AutoCAD.ApplicationServices", ["Application", "Document", "DocumentCollection", "DocumentManager", "DocumentEventArgs", "DocumentLock"]),
     ("Autodesk.AutoCAD.Runtime", ["Exception", "RXObject", "CommandMethodAttribute", "CommandClassAttribute", "ExtensionApplicationAttribute", "LispFunctionAttribute", "ErrorStatus", "Interop", "CommandMethod", "CommandClass", "ExtensionApplication", "IExtensionApplication"]),
 ]
 GENERIC_TYPES = {"List", "Dictionary", "HashSet", "IEnumerable", "IList", "ICollection", "KeyValuePair", "Queue", "Stack", "IComparer", "IDictionary", "Nullable", "Func", "Action"}
@@ -2853,6 +2853,66 @@ def check_round30():
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
 
+def check_round34():
+    """第十四轮：序号改真宽 TrueType 黑体，一份 DBText，删掉 9 层偏移叠加。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+    code = strip_code(ov)
+
+    # ① 专用样式名 + 黑体优先 / Arial 兜底
+    if ("K_BatchPlot_Number" in ov and "simhei.ttf" in ov and "arial.ttf" in ov
+            and "NumberStyleName" in ov):
+        checks.append("第十四轮：序号挂专用样式 K_BatchPlot_Number，优先 simhei.ttf，缺字体退 arial.ttf")
+    else:
+        issues.append("第十四轮回退：专用黑体样式不见了，序号又会退回图纸当前（多为单线）字体")
+
+    # ② 可变字高 + 宽度因子：TextSize=0 是硬条件，否则 DBText.Height 设不上
+    if "rec.TextSize = 0" in ov and "rec.XScale" in ov:
+        checks.append("第十四轮：样式 TextSize=0（可变字高）+ XScale 兜底加宽")
+    else:
+        issues.append("第十四轮回退：样式固定字高会让 DBText.Height 失效，序号大小不可控")
+
+    # ③ 只画一份：叠加循环必须彻底消失
+    if "for (int gy = -1" not in code and "for (int copy = 0" not in code:
+        checks.append("第十四轮：每框只有 1 个 DBText，9 份偏移叠加已彻底删除（不会再有重影）")
+    else:
+        issues.append("第十四轮回退：叠加循环还在，边缘依然会发毛、重影")
+
+    # ④ 字宽实测 + 理论兜底（拍 0.556 是把字高当 em 用，居中必然偏）
+    if ("MeasureString" in ov and "GetBounds" in ov and "0.777" in ov and "0.620" in ov):
+        checks.append("第十四轮：单字宽比实测（advance ÷ 字面高），失败退理论值，不再拍 0.556")
+    else:
+        issues.append("第十四轮回退：字宽又回到拍脑袋常数，多位数字会偏出中心")
+
+    # ⑤ 样式缓存：每张图不重复开事务建样式
+    if "ReferenceEquals(_numStyleDb, db)" in ov:
+        checks.append("第十四轮：样式 id 按数据库缓存，N 张图只查/建一次，不重复开事务")
+    else:
+        issues.append("第十四轮回退：每张图都去查样式表，100 张就是 100 次事务")
+
+    # ⑥ 写库必须有文档锁（非模态回调里没有命令上下文）
+    if "doc.LockDocument()" in ov:
+        checks.append("第十四轮：建样式前加文档锁，非模态回调里也不会 eLockViolation")
+    else:
+        issues.append("第十四轮回退：裸写样式表，非模态回调路径会抛 eLockViolation")
+
+    # ⑦ 红框先画 / 线宽 2.5% / 字高 90% / 位数自适应 一律不动
+    ok_style = ("minSide * 0.025" in ov and "minSide * 0.90" in ov
+                and "numW > maxW" in ov and "k = maxW / numW" in ov)
+    i_box = ov.find("tm.AddTransient(box,")
+    i_num = ov.find("DBText num = new DBText()")
+    if ok_style and 0 < i_box < i_num:
+        checks.append("第十四轮：红框线宽 2.5%、字高 90%、位数自适应、红框优先全部保持不变")
+    else:
+        issues.append("第十四轮回退：红框线宽/字高/位数自适应/绘制顺序被改动，需人工复核")
+
+    # ⑧ 诊断日志：真机只看截图分不清是黑体生效还是退回默认
+    if "序号字体：" in ov:
+        checks.append("第十四轮：日志写明本次挂的字体与实测字宽比，真机可据此定位")
+    else:
+        issues.append("第十四轮回退：不记录实际字体，真机看着不对只能猜")
+    return checks, issues
+
 def check_round33():
     """第十三轮（全面检查报告 P1/P2/P3 落实）：提速 / 错图拦截 / 坏 PC3 自修 / 单窗口 / 加锁。"""
     checks, issues = [], []
@@ -2947,22 +3007,19 @@ def check_round32():
     checks, issues = [], []
     ov = read("src/SheetOrderOverlay.cs")
 
-    # ① 3×3 偏移叠加（真机教训：同位置叠两份在单线字体下毫无变化）
-    has_grid = ("for (int gy = -1; gy <= 1; gy++)" in ov
-                and "for (int gx = -1; gx <= 1; gx++)" in ov)
-    has_off = "anchor.X + gx * d" in ov and "anchor.Y + gy * d" in ov and "double d = numH *" in ov
-    if has_grid and has_off:
-        checks.append("第十二轮：编号按 3×3 网格错开叠加，等效轮廓膨胀，笔画比红框线还粗")
-    elif not has_grid:
-        issues.append("第十二轮回退：3×3 偏移叠加不见了，单线字体下数字又会细回去")
+    # ① 「笔画比红框还粗」的要求仍在——第十四轮起改由真宽黑体一份满足，叠加已删
+    if "simhei.ttf" in ov and "num.TextStyleId = styleId" in ov and "for (int gy = -1" not in ov:
+        checks.append("第十二轮：笔画够粗的要求仍满足——第十四轮起改用真宽黑体，一份即粗，叠加全删")
+    elif "for (int gy = -1" in ov:
+        issues.append("第十二轮回退：又回到 9 份偏移叠加，边缘会发毛、出现重影")
     else:
-        issues.append("第十二轮回退：叠加没有偏移量，九份画在同一像素上等于白叠")
+        issues.append("第十二轮回退：既没有真宽字体也没有叠加，笔画会细回去")
 
     # ② 每份独立 try/catch：单份失败不能拖累其它层，更不能拖累红框
-    if "catch (Exception exOne)" in ov:
-        checks.append("第十二轮：每份笔画独立 try/catch，单份失败不连累红框")
+    if "catch (Exception exStyle)" in ov:
+        checks.append("第十二轮：挂专用字体失败只降级当张数字，红框与其它张不受影响")
     else:
-        issues.append("第十二轮回退：叠加改回整块 try，一份抛异常九份全丢")
+        issues.append("第十二轮回退：字体设置没有局部 try/catch，一处抛异常会连累红框")
 
     # ③ 位数自适应：超过框宽 92% 按比例收字高（3 位数原本溢出框外）
     if "numW > maxW" in ov and "k = maxW / numW" in ov:
@@ -2978,11 +3035,12 @@ def check_round32():
 
     # ⑤ 仍然只走 Transient：不建文字样式、不写数据库
     code = strip_code(ov)          # 去注释 / 去字符串：注释里提到 AppendEntity 不算违规
+    # 第十四轮明确接受「新增一个文字样式定义」，但图元仍绝不许 AppendEntity 进图纸
     if ("tm.AddTransient" in code and "AppendEntity" not in code
-            and "TextStyleTable" not in code and "AddNewlyCreatedDBObject" not in code):
-        checks.append("第十二轮：9 层叠加仍只走 Transient，不建文字样式、不写数据库")
+            and "AddNewlyCreatedDBObject(rec, true)" in code and "TextStyleTable" in code):
+        checks.append("第十二轮：编号仍只走 Transient 显示；唯一写库是新增一个文字样式定义，不 AppendEntity")
     else:
-        issues.append("第十二轮回退：加粗改用了写库/建文字样式，会污染用户图纸")
+        issues.append("第十二轮回退：要么图元被 AppendEntity 进图纸，要么样式定义没落地（字体挂不上）")
     return checks, issues
 
 def check_round31():
@@ -2991,21 +3049,21 @@ def check_round31():
     ov = read("src/SheetOrderOverlay.cs")
 
     # ① 手动几何居中：宽度补偿 + 半高偏移，center 只作计算原点
-    seg = ov[ov.find("for (int gy = -1"):ov.find("catch (Exception exNum)")] if "for (int gy = -1" in ov else ""
+    # 第十四轮起没有叠加循环了，定位段改为「构造 DBText → 外层 catch」
+    seg = ov[ov.find("DBText num = new DBText()"):ov.find("catch (Exception exNum)")] \
+        if "DBText num = new DBText()" in ov else ""
     has_center_math = ("numW" in ov and "numH" in ov and "center.X - numW * 0.5" in ov
                        and "center.Y - numH * 0.5" in ov)
     if seg and has_center_math:
         checks.append("第十一轮：数字按「中心 − 半宽半高」算出左基线点，视觉居中且不依赖对齐属性")
-    elif not seg:
-        issues.append("第十轮回退：数字的双层叠加循环不见了，笔画又会变细")
     else:
         issues.append("第十一轮回退：缺宽度/半高补偿，数字会偏在图框中心右上方（真机已验证偏出框）")
 
-    # ② 叠加加粗仍在（第十二轮起改为带偏移的 3×3 网格，判据随之改绑）
-    if "anchor.X + gx * d" in ov and "anchor.Y + gy * d" in ov:
-        checks.append("第十轮：数字仍是多层叠加加粗（第十二轮升级为带偏移的 3×3 网格）")
+    # ② 「笔画要够粗」的要求仍在——第十四轮起由真宽 TrueType 黑体满足，不再靠多份叠加
+    if "num.TextStyleId = styleId" in ov and "simhei.ttf" in ov:
+        checks.append("第十轮：笔画够粗的要求仍满足（第十四轮起用真宽黑体一份，不再多份叠加）")
     else:
-        issues.append("第十轮回退：数字又回到单份同位置绘制，单线字体下笔画必定过细")
+        issues.append("第十轮回退：既没真宽字体也没了叠加，单线字体下笔画必定过细")
 
     # ③ 红框先画的红框优先原则不被回退（第八轮事故防线仍在）
     i_box = ov.find("tm.AddTransient(box,")
@@ -3389,6 +3447,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十四轮防回退自检（第十四轮：序号真宽黑体 / 删叠加）---")
+    r34_checks, r34_issues = check_round34()
+    for c in r34_checks:
+        print("  " + c)
+    for i in r34_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十三轮防回退自检（第十三轮：检查报告 P1/P2/P3 落实）---")
     r33_checks, r33_issues = check_round33()
     for c in r33_checks:
@@ -3403,7 +3468,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
