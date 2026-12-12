@@ -918,18 +918,21 @@ def check_round5():
         checks.append("Scan 武装文字缓存")
     else:
         issues.append("卡顿回退：Scan 未武装文字缓存")
-    if "defCache" in acad and "FrameExtentsEx(br, tr, defCache)" in scanner \
+    if "defCache" in acad and ("FrameExtentsEx(br, tr, defCache)" in scanner
+                               or "FrameExtentsEx(br, ctx.Tr, ctx.DefCache)" in scanner) \
             and "FrameExtentsEx(br, tr, defCache)" in picker:
         checks.append("定义包围盒缓存：同一图框定义同批只算一次（Scan + 点选都用）")
     else:
         issues.append("卡顿回退：FrameExtents 未按块定义缓存，同一图框每张都重算定义")
-    if "if (cfg.RectFrameFallback && res.Sheets.Count == 0)" in scanner:
+    if ("if (cfg.RectFrameFallback && res.Sheets.Count == 0)" in scanner
+            or "if (cfg.RectFrameFallback && !noRectFallback && res.Sheets.Count == 0)" in scanner):
         checks.append("矩形兜底只在没有块图框时才跑（有块图时不全图扫多段线）")
     else:
         issues.append("卡顿回退：矩形兜底未跳过，块图存在时仍全图扫矩形")
     # 判据与版本无关：只要「有交叠判定」且「框选条件在取包围盒之前就短路」即可，
     # 不绑 5 参数签名（否则旧版会因为签名不同被误判成卡顿回退，失去区分力）。
-    if "OverlapsAnyRegion" in scanner and "if (regions != null && regions.Count > 0" in scanner:
+    if "OverlapsAnyRegion" in scanner and ("if (regions != null && regions.Count > 0" in scanner
+        or "if (ctx.Regions != null && ctx.Regions.Count > 0" in scanner):
         checks.append("框选预过滤：框外图框在算包围盒、读文字之前就跳过")
     else:
         issues.append("卡顿回退：Scan 未做框选预过滤（仍全图扫完再筛）")
@@ -2438,7 +2441,8 @@ def check_round23():
         issues.append("第二十三轮回退：扫描器没有亲点白名单，点选与框选无法区分")
 
     # ---- 2 两段过滤都要给亲点让路（预过滤 + 扫后复核）----
-    if "!IsExact(br.ObjectId, exactIds)" in scanner:
+    if ("!IsExact(br.ObjectId, exactIds)" in scanner
+            or "!IsExact(br.ObjectId, ctx.ExactIds)" in scanner):
         checks.append("扫描预过滤对亲点块放行（不再按交叠比提前跳过）")
     else:
         issues.append("第二十三轮回退：预过滤仍按交叠比砍亲点块（动态块/嵌套块会点不中）")
@@ -2671,6 +2675,55 @@ def check_round26():
         checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%")
     else:
         issues.append("第六轮回退：编号又缩小回 22%/13%，或丢了居中/红色")
+    return checks, issues
+
+def check_round27():
+    """第六轮第 3 条：选择集直达清单；只 0 张才兜底走区域扫描。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    def _rd(rel):
+        p = rel if _os.path.isabs(rel) else _os.path.join(_src, rel)
+        try:
+            return open(p, encoding="utf-8-sig").read()
+        except Exception:
+            return ""
+    scanner = _rd("FrameScanner.cs")
+    cmds = _rd("Commands.cs")
+
+    if "public static ScanResult ScanDirect" in scanner and \
+       "foreach (ObjectId id in directIds)" in scanner and \
+       "ProcessOneBlock(ctx, id, br, btr, space.Item2)" in scanner:
+        checks.append("直达路径只处理选中的块，建行逻辑与全图扫描共用 ProcessOneBlock")
+    else:
+        issues.append("第六轮第3条回退：直达没有只处理选中块，或又抄了一套识别逻辑")
+
+    st = scanner.find("public static ScanResult ScanDirect")
+    en = scanner.find("public static ScanResult ScanInRegions", st)
+    seg = scanner[st:en] if en > st else scanner[st:]
+    if "BeginTextCache" not in seg and "AttrReader.EndTextCache()" in seg:
+        checks.append("直达不建区域文字缓存，AttrReader 只读每个图框标题栏附近")
+    else:
+        issues.append("第六轮第3条回退：直达又建了全图/区域文字缓存")
+
+    if "if (cfg.RectFrameFallback && !noRectFallback" in scanner:
+        checks.append("直达模式不走矩形兜底（兜底只在 Commands 层 0 张时显式调用）")
+    else:
+        issues.append("第六轮第3条回退：直达 0 张就偷偷全图扫矩形")
+
+    if "选中的图框直接建清单（不回头全图扫描）" in cmds and "选择集直达建清单" in cmds and \
+       "退回按框选区域扫描" in cmds and "ScanResult scan;" in cmds:
+        checks.append("命令行分别报直达 / 兜底路径与毫秒数，能看出走的是哪条")
+    else:
+        issues.append("第六轮第3条回退：直达/兜底没有日志标识或计时")
+
+    if "FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds)" in cmds and \
+       "FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds)" in cmds:
+        checks.append("空选=全图扫描与直达 0 张兜底两条路径都保留")
+    else:
+        issues.append("第六轮第3条回退：空选或兜底路径丢失")
+
     return checks, issues
 
 def read(rel):
@@ -2992,7 +3045,14 @@ def main():
     for i in r26_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or st_issues)
+    print("\n--- 第二十七轮防回退自检（第六轮第3条：选择集直达清单）---")
+    r27_checks, r27_issues = check_round27()
+    for c in r27_checks:
+        print("  " + c)
+    for i in r27_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

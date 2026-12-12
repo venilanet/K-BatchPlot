@@ -806,13 +806,34 @@ namespace MPlot
             if (acDoc == null) { SheetOrderOverlay.Clear(); return; }
             try
             {
-                // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
-                // 免得用户以为卡死了反复点。
-                AcadUtil.Say("正在扫描图框…");
-                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds);
-                AcadUtil.Say("[计时] 扫描图框 + 读图号图名 " + sw.ElapsedMilliseconds.ToString()
-                    + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
+                // ★ 第六轮第 3 条：选中 INSERT 直达清单，不再回头全图重扫。
+                //   只有「空选=全图」和「直达 0 张」两种情况才走 ScanInRegions，且命令行写明走了哪条路。
+                ScanResult scan;
+                if (pickedIds.Count > 0)
+                {
+                    AcadUtil.Say("选中的图框直接建清单（不回头全图扫描）…");
+                    System.Diagnostics.Stopwatch swDirect = System.Diagnostics.Stopwatch.StartNew();
+                    scan = FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds);
+                    AcadUtil.Say("[计时] 选择集直达建清单 " + swDirect.ElapsedMilliseconds.ToString()
+                        + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
+                    if (scan.Sheets.Count == 0)
+                    {
+                        AcadUtil.Say("直达未识别到图框，退回按框选区域扫描（仅此情况遍历全图）…");
+                        System.Diagnostics.Stopwatch swFallback = System.Diagnostics.Stopwatch.StartNew();
+                        scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds);
+                        AcadUtil.Say("[计时] 兜底区域扫描 " + swFallback.ElapsedMilliseconds.ToString()
+                            + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
+                    }
+                }
+                else
+                {
+                    // 空选直接回车 = 用户明确要全图扫描；或只选了散线矩形没有块可直达。
+                    AcadUtil.Say("正在扫描图框（全图 / 框选区域）…");
+                    System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                    scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds);
+                    AcadUtil.Say("[计时] 扫描图框 + 读图号图名 " + sw.ElapsedMilliseconds.ToString()
+                        + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
+                }
                 // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
                 System.Diagnostics.Stopwatch swDraw = System.Diagnostics.Stopwatch.StartNew();
                 SheetOrderOverlay.Show(scan.Sheets);
