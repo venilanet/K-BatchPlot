@@ -39,10 +39,16 @@ namespace MPlot
         private readonly ComboBox _filter;
         private readonly ComboBox _sort;
         private readonly Button _confirmBtn;
+        // 合并选项直接放在导出确认页：不用先去「打印设置」翻开关，本次导出即刻生效。
+        private readonly CheckBox _mergePdf;
+        private readonly TextBox _mergedName;
         private HashSet<int> _errorRows = new HashSet<int>();
 
         public bool Confirmed { get; private set;}
         public List<SheetItem> Items { get { return _items;}}
+        /// <summary>本页勾选的合并开关与合集文件名（已做文件名清洗，直接写回配置即可）。</summary>
+        public bool MergePdf { get { return _mergePdf != null && _mergePdf.Checked; } }
+        public string MergedFileName { get { return _mergedName == null ? "图纸合集.pdf" : Naming.NormalizeMergedFileName(_mergedName.Text); } }
 
         // 列索引
         private const int C_NO = 0, C_PREVIEW = 1, C_DN = 2, C_TITLE = 3, C_REV = 4,
@@ -58,12 +64,14 @@ namespace MPlot
             ClientSize = new Size(1120, 700);
             MinimumSize = new Size(900, 560);
 
-            _hint = Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」可看这张的打印效果（滚轮放大、拖动平移、双击切适合窗口/实际大小）；重复图号、重复文件名、空文件名会标红。\r\n「定位选中图纸」直接回图上看选中图框（可平移/缩放，按回车返回清单）；「点选图框」可在图上连续点选图框块追加进清单（回车结束，Esc 取消）；点「确认导出 PDF」前会自动检查文件名、图框、纸张与输出目录。", 900);
+            _hint = Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」可看这张的打印效果（滚轮放大、拖动平移、双击切适合窗口/实际大小）；重复图号、重复文件名、空文件名会标红。\r\n「定位选中图纸」直接回图上看选中图框（可平移/缩放，按回车返回清单）；「图面编号」把当前清单的红框+打印顺序数字画到图上，没编号的图框就是漏选/漏打；「点选图框」可在图上连续点选图框块追加进清单（回车结束，Esc 取消）；点「确认导出 PDF」前会自动检查文件名、图框、纸张与输出目录。", 900);
 
             _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 130, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter();};
             _sort = Ui.D(new[] { "默认顺序", "按图号排序", "按图名排序", "按纸张排序"}, 130, 0);
             _sort.SelectedIndexChanged += delegate { SortList();};
+            _mergePdf = Ui.C("合并导出为一个 PDF", _cfg.MergePdf);
+            _mergedName = Ui.T(_cfg.MergedFileName, 240);
 
             _grid.Dock = DockStyle.Fill;
             _grid.AllowUserToAddRows = false;
@@ -124,18 +132,33 @@ namespace MPlot
             Ui.B("下移", delegate { MoveRow(1);}, 70),
             Ui.B("纸张统计", delegate { ShowStat();}, 96),
             Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
+            Ui.B("图面编号", delegate { ShowOrderMarks();}, 96),
+            Ui.B("清编号", delegate { SheetOrderOverlay.Clear();}, 76),
             Ui.B("管理图框库", delegate { ManageLibrary();}, 110),
             Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改；选中多行点上移/下移可整批移动。", 300)));
 
             _confirmBtn = Ui.B("确认导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
+            // 底部两行：上排合并开关+合集名，下排统计与确认按钮（右对齐）。
+            // 用 TopDown 的 FlowLayoutPanel，AutoSize 会把两行都撑开，不会挡住清单。
             FlowLayoutPanel bottom = new FlowLayoutPanel
             {
-                FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom,
-                Height = 84, Padding = new Padding(10)
+                FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Bottom,
+                AutoSize = true, Padding = new Padding(10, 2, 10, 6)
             };
-            bottom.Controls.Add(_confirmBtn);
-            bottom.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
-            bottom.Controls.Add(_stat);
+            bottom.Controls.Add(Ui.Row(
+                _mergePdf,
+                Ui.L("合集文件名", 80), _mergedName,
+                Ui.L("不用写 .pdf；留空 = 图纸合集.pdf；确认后写回打印设置", 400)));
+            FlowLayoutPanel btnRow = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = true, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink
+            };
+            btnRow.Controls.Add(_confirmBtn);
+            btnRow.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
+            btnRow.Controls.Add(_stat);
+            bottom.Controls.Add(btnRow);
 
             Controls.Add(_grid);
             Controls.Add(top);
@@ -347,6 +370,8 @@ namespace MPlot
             ApplyFilter();
             UpdateStat();
             UpdateConfirmButton();
+            // 清单被删行 / 排序 / 上移下移后，图上的大数字跟着新顺序更新，避免看到的序号与导出顺序不符
+            SheetOrderOverlay.RefreshIfVisible(_items);
         }
 
         /// <summary>算出导出前检查会报错的行号集合（不含输出目录检查：只看单张图纸自身问题）。</summary>
@@ -854,6 +879,44 @@ namespace MPlot
         }
 
         /// <summary>
+        /// 图面编号：把当前清单按打印顺序画成红框+大数字，直接回 CAD 图上看漏框/漏打。
+        /// 和「定位」一样临时让出交互权，可平移缩放，按回车回清单；清单里删行/排序后
+        /// RefreshGrid 会自动按新顺序重画，不会留下旧序号。
+        /// </summary>
+        private void ShowOrderMarks()
+        {
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            if (_items.Count == 0) { Ui.Warn("清单为空，没有可编号的图纸"); return; }
+            if (AcadUtil.Ed == null) { Ui.Warn("没有打开的图纸"); return; }
+
+            SheetOrderOverlay.Show(_items);
+            double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
+            foreach (SheetItem s in _items)
+            {
+                Extents2d r = s.WindowWcs;
+                x0 = Math.Min(x0, Math.Min(r.MinPoint.X, r.MaxPoint.X));
+                y0 = Math.Min(y0, Math.Min(r.MinPoint.Y, r.MaxPoint.Y));
+                x1 = Math.Max(x1, Math.Max(r.MinPoint.X, r.MaxPoint.X));
+                y1 = Math.Max(y1, Math.Max(r.MinPoint.Y, r.MaxPoint.Y));
+            }
+            if (x1 > x0 && y1 > y0)
+            {
+                double mx = (x1 - x0) * 0.05, my = (y1 - y0) * 0.05;
+                using (Ui.StartInteraction(this))
+                {
+                    AcadUtil.ZoomToRect(new Extents2d(x0 - mx, y0 - my, x1 + mx, y1 + my));
+                    AcadUtil.Say("图面编号：" + _items.Count + " 张，红色框内数字=打印顺序；没编号的图框=本次没选中。可平移/缩放，按回车返回清单");
+                    PromptStringOptions pso = new PromptStringOptions("\n图面编号已显示，可平移/缩放查看，按回车返回清单: ");
+                    pso.AllowSpaces = true;
+                    try { AcadUtil.Ed.GetString(pso); }
+                    catch (Exception ex) { Logger.Verbose("编号查看返回失败：" + ex.Message); }
+                }
+            }
+            RefreshGrid();
+        }
+
+        /// <summary>
         /// 定位选中图纸：不在缩略图里看，直接回 CAD 图上看。
         /// WinForms 模态窗做不到无模式，但本仓库已有现成机制 Ui.StartInteraction
         /// （ManualPickForm「在图上框选范围」就是这么做的）：临时让出 CAD 交互权，
@@ -1061,6 +1124,8 @@ namespace MPlot
             if (_items.Count == 0) { Ui.Warn("清单为空，没有可导出的图纸"); return;}
             if (!RunPreflightFlow()) return; // 用户选择回清单修改，或检查未通过
             Confirmed = true;
+            // 红框/大数字只是核对用的辅助标记，确认导出后先擦掉，绝不让它混进 PDF
+            SheetOrderOverlay.Clear();
             Close();
         }
 

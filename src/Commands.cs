@@ -161,6 +161,19 @@ namespace MPlot
         }
 
         /// <summary>需要往 DWG 里插入原生 TABLE 时，先在 CAD 里点一个位置（必须在窗口关闭后）。</summary>
+        /// <summary>
+        /// 把导出确认页（图框型清单 / 手动框选清单）上的合并选项写回配置。
+        /// 必须在用户点了确认之后才写；取消时设置不动。写回后保存，下次打开确认页仍显示上次的选择。
+        /// </summary>
+        private static void ApplyMergeOptions(bool merge, string mergedName)
+        {
+            GlobalConfig cfg = GlobalConfig.Current;
+            cfg.MergePdf = merge;
+            cfg.MergedFileName = Naming.NormalizeMergedFileName(mergedName);
+            try { cfg.Save(); }
+            catch (Exception ex) { Logger.Warn("保存合并 PDF 设置失败（本次导出仍生效）：" + ex.Message); }
+        }
+
         private static Point3d? AskTablePoint()
         {
             GlobalConfig cfg = GlobalConfig.Current;
@@ -173,12 +186,14 @@ namespace MPlot
         /// <summary>手动框选批量打印的公共流程（图框库窗口「手动框选」按钮调用）。</summary>
         internal static void RunManualPick(string title)
         {
+            SheetOrderOverlay.Clear();   // 上一轮编号先擦掉，避免跟本次框选混在一起
             using (ManualPickForm f = new ManualPickForm())
             {
                 ShowForm(f);
                 if (!f.PrintRequested) return;
                 System.Collections.Generic.List<ManualPickItem> picks = f.Items;
                 PaperSpec paper = f.Paper;
+                ApplyMergeOptions(f.MergePdf, f.MergedFileName);
                 RunWithProgress(title, delegate(Action<int, int, string> p, Func<bool> c)
                 {
                     return BatchEngine.RunManualBatch(picks, paper, p, c);
@@ -213,7 +228,8 @@ namespace MPlot
             {
                 AcadUtil.Say("图框型：框选要打印的图框范围\n"
                     + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
-                    + "  · 框完一个可继续框下一个，扫描后命中的图框会在图上高亮\n"
+                    + "  · 框完一个可继续框下一个，框完立刻显示红色顺序编号\n"
+                    + "  · 扫描后按打印顺序重新编号；没编号的图框就是漏选\n"
                     + "  · 全部框完按回车；直接回车 = 不框选、扫描全图");
                 List<Extents2d> got = AcadUtil.PickRegionsWcs(
                     "框选图框范围 · 第一角点（回车=扫描全图）: ",
@@ -269,7 +285,10 @@ namespace MPlot
         private static void RunFrameScanAndConfirm(FrameLibrary lib)
         {
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
+            SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
             List<Extents2d> regions = PickFrameRegions();
+            // 框完先按框选顺序盖红框+数字，扫描时也能看到自己圈了哪些；扫描完再按打印顺序重编号。
+            if (regions != null && regions.Count > 0) SheetOrderOverlay.ShowRects(regions);
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
             if (acDoc == null) return;
             // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
@@ -278,6 +297,9 @@ namespace MPlot
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
             AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
+            // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
+            SheetOrderOverlay.Show(scan.Sheets);
+            AcadUtil.Say("图上已标出 " + scan.Sheets.Count + " 个顺序编号；没编号的图框=本次没选中。");
             // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
             try
             {
@@ -302,6 +324,7 @@ namespace MPlot
                 ShowForm(ff);
                 if (!ff.Confirmed) return;
                 confirmed = ff.Items;
+                ApplyMergeOptions(ff.MergePdf, ff.MergedFileName);
             }
 
             Point3d? pt = AskTablePoint();

@@ -213,5 +213,19 @@ namespace MPlot
             string stem = s == null ? "" : (s.FileStem ?? "");
             return stem + ".pdf";
         }
+
+        /// <summary>
+        /// 输出确认页「合集文件名」输入框的归一化：非法字符替换成 _、去首尾空白、
+        /// 没有 .pdf 后缀就补上；留空用默认名。防止用户填的路径分隔符把合集写到别的目录。
+        /// </summary>
+        public static string NormalizeMergedFileName(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            if (s.Length == 0) return "图纸合集.pdf";
+            s = AcadUtil.SafeFileName(s);
+            if (s.Length == 0) return "图纸合集.pdf";
+            if (!s.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) s += ".pdf";
+            return s;
+        }
     }
 }

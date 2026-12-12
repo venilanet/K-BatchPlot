@@ -537,12 +537,15 @@ def check_behavior(raw_map):
         issues.append("缺连续框选矩形能力 PickRegionsWcs")
     if "RunManualBatch" not in raw_map.get("BatchEngine.cs", "") or "class ManualPickForm" not in forms:
         issues.append("缺手动框选批量流水线或窗口")
-    if commands.count("RunManualPick(") < 3:  # 1 定义 + 通用型 + 图框型
-        issues.append("手动框选未同时接入通用型与图框型入口")
+    # 当前设计（2026-11-19 回退后）：手动框选是「图框库」窗口里的入口，不再做成通用型菜单。
+    # 旧规则要求 RunManualPick 出现 3 次（定义+两个入口），与现行菜单三项冲突，已按实录纠正。
+    if "RunManualPick(\"批打到文件 · 手动框选\")" not in commands:
+        issues.append("图框库窗口的手动框选入口缺失（RunManualPick 未被调用）")
     if ("PickRegionsWcs" in raw_map.get("AcadUtil.cs", "") and
             "RunManualBatch" in raw_map.get("BatchEngine.cs", "") and
-            "class ManualPickForm" in forms and commands.count("RunManualPick(") >= 3):
-        checks.append("通用型/图框型均可手动框选，连续框多个+按区域读图号图名+纸张默认A3")
+            "class ManualPickForm" in forms and
+            "RunManualPick(\"批打到文件 · 手动框选\")" in commands):
+        checks.append("图框库窗口可手动框选，连续框多个+按区域读图号图名+纸张默认A3（菜单只三项）")
 
     # ---- 本轮：点选确认锚点（不同图框图号/图名位置不同）+ 缩略图 ----
     attr = raw_map.get("AttrReader.cs", "")
@@ -608,18 +611,23 @@ def check_behavior(raw_map):
         checks.append("四边留白v2：纸张不放大(负容差选纸防跳级)+内容按比例缩小留白+窗口不外扩")
     else:
         issues.append("四边留白 v2 要素缺失（纸张不放大/比例留白/窗口不外扩），可能退回产生巨大白边的旧方案")
-    # 8) 打印前预览：配置开关 + 共用 BuildRequest + 预览闸门 + 预览窗 + 真渲染。
-    if 'PreviewBeforePrint' not in models or 'PreviewBeforePrint = true' not in models:
-        issues.append("全局配置缺打印前预览开关 PreviewBeforePrint（应默认开）")
+    # 8) 预览：整批导出前闸门已撤（第十轮实测太慢），现在以清单里「逐行预览」为准。
+    # 旧规则要求 PreviewBeforePrint 开关 + PreviewHook 注册，与现行设计冲突，按真机结论纠正。
+    # Models/BatchEngine 里保留字段用于迁移旧配置（默认 false），不能再出现在设置界面。
+    if 'PreviewBeforePrint' in forms:
+        issues.append("设置里仍有已失效的 PreviewBeforePrint 开关（整批预览闸门已撤，会误导用户）")
+    if 'PreviewBeforePrint = false' not in models:
+        issues.append("PreviewBeforePrint 旧字段默认不为 false，老配置迁移后仍可能触发整批预览")
     if "class PrintPreviewForm" not in forms or "RenderPreview" not in forms:
-        issues.append("缺打印前预览窗口 PrintPreviewForm 或渲染调用")
+        issues.append("缺打印预览窗口 PrintPreviewForm 或渲染调用")
     if "PreviewHook" not in batch or "BuildRequest" not in batch:
-        issues.append("缺打印前预览闸门 PreviewHook 或共用打印参数 BuildRequest")
+        issues.append("缺共用打印参数 BuildRequest / 可恢复的预览钩子 PreviewHook")
     if "RenderPreview" not in plotter or "PublishToWeb PNG.pc3" not in plotter:
         issues.append("缺所见即所得预览渲染 Plotter.RenderPreview")
-    if ("PreviewBeforePrint" in models and "class PrintPreviewForm" in forms and
-            "PreviewHook" in batch and "BuildRequest" in batch and "RenderPreview" in plotter):
-        checks.append("打印前预览：共用打印参数渲染+缩略图点选放大+确认闸门，设置里可开关")
+    fb_preview = raw_map.get("UI/FrameBatchForm.cs", "")
+    if ("Plotter.RenderPreview" in fb_preview and "PreviewRow" in fb_preview and
+            "PreviewHook = delegate" not in commands and "class PrintPreviewForm" in forms):
+        checks.append("预览：清单每行可点预览+共用打印参数渲染；导出前整批预览闸门已撤（不拖时间）")
 
     # 9) 图框型完整复刻（参考 M-BatchPlot）：框选范围 + 可编辑清单 + 图号重排 + 纸张统计 + 导出目录 + 重复标红。
     fbform = raw_map.get("UI/FrameBatchForm.cs", "")
@@ -1373,6 +1381,99 @@ def check_round11():
     return checks, issues
 
 
+def check_round12():
+    """2026-12-12（用户截图：参考插件框选后图面显示红框+数字，一眼看出漏框/漏打）：
+    框选完立刻画红框+顺序数字，扫描后按打印顺序重编号；清单删行/排序后数字跟着变；
+    确认导出前清掉，且专用图层不打印。grep 级别。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+    commands = read("src/Commands.cs")
+    form = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+
+    if not ov:
+        issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
+        return checks, issues
+    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "ColorIndex = 1")):
+        checks.append("图面编号用 AutoCAD 2014 真实 API 画红框+居中大数字")
+    else:
+        issues.append("第十二轮回退：图面编号未用真实 CAD 实体绘制（Polyline/MText/居中/红色缺一）")
+    if "IsPlottable = false" in ov:
+        checks.append("编号专用图层设为不打印，忘记清也不会混进 PDF")
+    else:
+        issues.append("第十二轮回退：编号图层没设不打印，有混进 PDF 的风险")
+    if "public static void Clear()" in ov and "e.Erase()" in ov:
+        checks.append("编号可整批擦除，且不碰用户图形")
+    else:
+        issues.append("第十二轮回退：编号没有可靠的清除入口")
+    if "SheetOrderOverlay.ShowRects(regions)" in commands and "SheetOrderOverlay.Show(scan.Sheets)" in commands:
+        checks.append("图框型：框完先编号，扫描后按打印顺序重编号")
+    else:
+        issues.append("第十二轮回退：图框型框选/扫描后没有接图面编号")
+    if "SheetOrderOverlay.Clear();" in commands and commands.count("SheetOrderOverlay.Clear();") >= 2:
+        checks.append("每轮开始先清旧编号（手动/图框两条入口都清）")
+    else:
+        issues.append("第十二轮回退：旧编号没在入口清掉，会和新编号混在一起")
+    if all(k in form for k in ('Ui.B("图面编号"', 'Ui.B("清编号"', "private void ShowOrderMarks()",
+                              "SheetOrderOverlay.Clear();")):
+        checks.append("图框型清单可随时回图上看/清编号，确认导出前自动清")
+    else:
+        issues.append("第十二轮回退：图框型清单缺图面编号按钮或确认前没清编号")
+    if "SheetOrderOverlay.RefreshIfVisible(_items)" in form:
+        checks.append("清单删行/排序/移动后，图面数字按新顺序刷新")
+    else:
+        issues.append("第十二轮回退：清单顺序变了图面数字没跟着变，会按旧序号漏打")
+    if all(k in forms for k in ('Ui.B("图面编号"', "SheetOrderOverlay.ShowManual(_items)", "private void ShowOrderMarks()")):
+        checks.append("通用手动框选也显示红框+顺序数字，可回图上核对")
+    else:
+        issues.append("第十二轮回退：手动框选没有图面编号")
+    if "SheetOrderOverlay.RefreshManualIfVisible(_items)" in forms:
+        checks.append("手动清单删行/清空后图面编号同步")
+    else:
+        issues.append("第十二轮回退：手动清单删行后图面还是旧编号")
+    return checks, issues
+
+
+def check_round13():
+    """2026-12-12（用户截图：希望合并 PDF 勾选放在导出确认页，并能输入合集文件名）：
+    两个输出确认页都有合并开关+文件名输入；确认后才写回配置并保存；引擎仍按配置合并。grep 级别。"""
+    checks, issues = [], []
+    naming = read("src/Naming.cs")
+    commands = read("src/Commands.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    batch = read("src/BatchEngine.cs")
+
+    if all(k in naming for k in ("NormalizeMergedFileName", "AcadUtil.SafeFileName", '".pdf"')):
+        checks.append("合集文件名统一清洗：非法字符替换+补 .pdf+空名兜底")
+    else:
+        issues.append("第十三轮回退：缺 Naming.NormalizeMergedFileName（合集名可能带路径/非法字符）")
+
+    for label, src in (("图框型确认清单", fbform), ("手动框选清单", forms)):
+        if all(k in src for k in ('Ui.C("合并导出为一个 PDF"', "Ui.T(_cfg.MergedFileName",
+                                  "public bool MergePdf", "public string MergedFileName", "_mergePdf,")):
+            checks.append(label + "：底部有合并勾选+合集文件名输入，并暴露给打印入口")
+        else:
+            issues.append("第十三轮回退：" + label + "缺合并勾选/文件名输入/取值属性")
+
+    if commands.count("ApplyMergeOptions(") >= 3 and all(
+            k in commands for k in ("cfg.MergePdf = merge", "cfg.MergedFileName =", "cfg.Save();")):
+        checks.append("合并选项只在确认导出后写回配置并保存，取消不改设置")
+    else:
+        issues.append("第十三轮回退：合并选项没有在确认后写回配置（定义+两处调用+保存缺一）")
+
+    if "cfg.MergePdf && res.Success > 0" in batch and "cfg.MergedFileName" in batch:
+        checks.append("合并开关/文件名仍由 BatchEngine 真正执行（写回配置即生效）")
+    else:
+        issues.append("第十三轮回退：BatchEngine 不再读 MergePdf/MergedFileName，界面选项将失效")
+    return checks, issues
+
+
+def read(rel):
+    pp = os.path.join(ROOT, rel)
+    return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
+
+
 def main():
     tree = ET.parse(CSPROJ)
     listed = sorted(e.attrib["Include"].replace("\\", "/") for e in tree.findall(".//m:Compile", NS))
@@ -1474,7 +1575,7 @@ def main():
 
     static_classes = [
         "AcadUtil", "Logger", "MiniJson", "Naming", "PaperMatcher", "FrameScanner",
-        "PaperPresets", "AttrReader", "PdfMerger", "BuiltInPdfMerge", "Catalog",
+        "SheetOrderOverlay", "PaperPresets", "AttrReader", "PdfMerger", "BuiltInPdfMerge", "Catalog",
         "BatchEngine", "Plotter", "MenuBuilder", "Commands", "InfoForm", "Ui",
         "FrameLibrary", "GlobalConfig",
     ]
@@ -1582,7 +1683,21 @@ def main():
     for i in r11_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or st_issues)
+    print("\n--- 第十二轮防回退自检（框选后图面红框+顺序编号）---")
+    r12_checks, r12_issues = check_round12()
+    for c in r12_checks:
+        print("  " + c)
+    for i in r12_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第十三轮防回退自检（导出确认页合并 PDF 开关+合集文件名）---")
+    r13_checks, r13_issues = check_round13()
+    for c in r13_checks:
+        print("  " + c)
+    for i in r13_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助）")

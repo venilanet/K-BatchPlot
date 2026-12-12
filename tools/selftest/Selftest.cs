@@ -232,12 +232,21 @@ namespace MPlot
                     new SheetItem { FileStem = "" }
                 };
                 int n2 = Naming.FixDuplicateFileNames(fix2);
-                Check("FixDuplicateFileNames：忽略大小写，首次保留原名，后面 _01/_02",
+                // Windows 文件名大小写不敏感：a_01.pdf 与 A_01.pdf 是同一个文件，
+                // 生产实现必须跳过已用后缀，第四张只能拿到 A_02。旧断言写 A_01 是错的。
+                Check("FixDuplicateFileNames：忽略大小写，跳过已用的 _01 后缀",
                       n2 == 2 && fix2[0].FileStem == "A" && fix2[1].FileStem == "a_01"
-                      && fix2[2].FileStem == "B" && fix2[3].FileStem == "A_01" && fix2[4].FileStem == "",
+                      && fix2[2].FileStem == "B" && fix2[3].FileStem == "A_02" && fix2[4].FileStem == "",
                       "n=" + n2 + " " + string.Join(",", fix2.ConvertAll(x => x.FileStem).ToArray()));
                 Check("FullFileName 补 .pdf 后缀",
                       Naming.FullFileName(fix2[0]) == "A.pdf" && Naming.FullFileName(null) == ".pdf", "");
+                Check("NormalizeMergedFileName：空名兜底/补后缀/去路径与非法字符/保留大小写",
+                      Naming.NormalizeMergedFileName(null) == "图纸合集.pdf"
+                      && Naming.NormalizeMergedFileName("  ") == "图纸合集.pdf"
+                      && Naming.NormalizeMergedFileName("工程合集") == "工程合集.pdf"
+                      && Naming.NormalizeMergedFileName("工程合集.PDF") == "工程合集.PDF"
+                      && Naming.NormalizeMergedFileName("D:\\out\\合集") == "D__out_合集.pdf"
+                      && Naming.NormalizeMergedFileName("a/b?c*") == "a_b_c_.pdf", "");
 
                 PaperSpec ps;
                 Check("TryParseDisplay：A1", PaperPresets.TryParseDisplay("A1", out ps)

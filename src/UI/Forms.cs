@@ -1159,10 +1159,15 @@ namespace MPlot
         { FlowDirection = FlowDirection.LeftToRight, Dock = DockStyle.Bottom, Height = 132,
           AutoScroll = true, Padding = new Padding(6), WrapContents = false };
         private readonly Label _thumbTip = Ui.L("缩略图：框选后自动生成，点图可放大（失败不影响出图）", 460);
+        private readonly CheckBox _mergePdf;
+        private readonly TextBox _mergedName;
 
         public bool PrintRequested { get; private set; }
         public PaperSpec Paper { get; private set; }
         public List<ManualPickItem> Items { get { return _items; } }
+        /// <summary>手动框选页的合并选项，确认打印后写回配置再走统一打印流水线。</summary>
+        public bool MergePdf { get { return _mergePdf != null && _mergePdf.Checked; } }
+        public string MergedFileName { get { return _mergedName == null ? "图纸合集.pdf" : Naming.NormalizeMergedFileName(_mergedName.Text); } }
 
         public ManualPickForm()
         {
@@ -1180,6 +1185,8 @@ namespace MPlot
             };
             _w = Ui.N(420, 1, 10000, 1); _h = Ui.N(297, 1, 10000, 1);
             _w.Enabled = _h.Enabled = false;
+            _mergePdf = Ui.C("合并导出为一个 PDF", _cfg.MergePdf);
+            _mergedName = Ui.T(_cfg.MergedFileName, 220);
 
             _grid.Dock = DockStyle.Fill;
             _grid.AllowUserToAddRows = false; _grid.RowHeadersVisible = false;
@@ -1195,19 +1202,31 @@ namespace MPlot
 
             FlowLayoutPanel p = new FlowLayoutPanel
             { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(10) };
-            p.Controls.Add(Ui.L("① 选纸张（默认 A3）与比例后，点【在图上框选范围】。可连续框多个，每个回车确认一个，全部框完再按回车结束。"));
+            p.Controls.Add(Ui.L("① 选纸张（默认 A3）与比例后，点【在图上框选范围】。可连续框多个，每个回车确认一个，全部框完再按回车结束；框完会显示红框+顺序数字，点【图面编号】可回图上核对。"));
             p.Controls.Add(Ui.Row(Ui.L("纸张", 60), _paper, Ui.L("宽mm"), _w, Ui.L("高mm"), _h,
                                   Ui.L("比例"), Ui.L(ScaleLabel(), 220)));
             p.Controls.Add(Ui.Row(Ui.B("在图上框选范围（可连续）", delegate { PickRanges(); }, 220),
                                   Ui.B("删除选中", delegate { DeleteSelected(); }, 100),
-                                  Ui.B("清空", delegate { ClearAll(); }, 80)));
+                                  Ui.B("清空", delegate { ClearAll(); }, 80),
+                                  Ui.B("图面编号", delegate { ShowOrderMarks(); }, 96),
+                                  Ui.B("清编号", delegate { SheetOrderOverlay.Clear(); }, 76)));
             p.Controls.Add(_hint);
             p.Controls.Add(_grid);
 
             FlowLayoutPanel b = new FlowLayoutPanel
-            { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(8) };
-            b.Controls.Add(Ui.B("开始打印", delegate { Print(); }, 110));
-            b.Controls.Add(Ui.B("取消", delegate { Close(); }, 90));
+            { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Bottom,
+              AutoSize = true, Padding = new Padding(8, 2, 8, 6) };
+            b.Controls.Add(Ui.Row(_mergePdf, Ui.L("合集文件名", 76), _mergedName,
+                                  Ui.L("留空 = 图纸合集.pdf；确认后写回打印设置", 260)));
+            FlowLayoutPanel btnRow = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = true, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink
+            };
+            btnRow.Controls.Add(Ui.B("开始打印", delegate { Print(); }, 110));
+            btnRow.Controls.Add(Ui.B("取消", delegate { Close(); }, 90));
+            b.Controls.Add(btnRow);
             Controls.Add(p); Controls.Add(_thumbs); Controls.Add(b);
             Paper = PaperPresets.Get("A3");
         }
@@ -1250,7 +1269,8 @@ namespace MPlot
             }
             RefreshGrid();
             RefreshThumbs();
-            _hint.Text = "已框选 " + _items.Count + " 个范围。图号/图名自动读到的可直接改；读不到的请双击单元格补填。";
+            SheetOrderOverlay.ShowManual(_items);
+            _hint.Text = "已框选 " + _items.Count + " 个范围，图上已标红色顺序编号。图号/图名自动读到的可直接改；读不到的请双击单元格补填。";
         }
 
         /// <summary>为已框选范围生成缩略图并显示在一排；生成失败只跳过，不影响出图。</summary>
@@ -1323,6 +1343,7 @@ namespace MPlot
                 _grid.Rows.Add((i + 1).ToString(), it.DrawNo, it.Title, it.Rev,
                                w.ToString("0") + "×" + h.ToString("0"), it.MetaSource);
             }
+            SheetOrderOverlay.RefreshManualIfVisible(_items);
         }
 
         private void SyncRow(int row)
@@ -1353,12 +1374,43 @@ namespace MPlot
             _hint.Text = "已清空。点【在图上框选范围】重新框选。";
         }
 
+        /// <summary>把手动框选的范围按清单顺序画成红框+大数字，回图上核对漏框/漏打。</summary>
+        private void ShowOrderMarks()
+        {
+            if (_rects.Count == 0) { Ui.Warn("还没框选任何范围"); return; }
+            if (AcadUtil.Ed == null) { Ui.Warn("没有打开的图纸"); return; }
+            SheetOrderOverlay.ShowManual(_items);
+            double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
+            foreach (Extents2d r in _rects)
+            {
+                x0 = Math.Min(x0, Math.Min(r.MinPoint.X, r.MaxPoint.X));
+                y0 = Math.Min(y0, Math.Min(r.MinPoint.Y, r.MaxPoint.Y));
+                x1 = Math.Max(x1, Math.Max(r.MinPoint.X, r.MaxPoint.X));
+                y1 = Math.Max(y1, Math.Max(r.MinPoint.Y, r.MaxPoint.Y));
+            }
+            if (x1 > x0 && y1 > y0)
+            {
+                double mx = (x1 - x0) * 0.05, my = (y1 - y0) * 0.05;
+                using (Ui.StartInteraction(this))
+                {
+                    AcadUtil.ZoomToRect(new Extents2d(x0 - mx, y0 - my, x1 + mx, y1 + my));
+                    AcadUtil.Say("图面编号：" + _items.Count + " 个范围，红色框内数字=打印顺序；按回车返回清单");
+                    PromptStringOptions pso = new PromptStringOptions("\n图面编号已显示，可平移/缩放查看，按回车返回清单: ");
+                    pso.AllowSpaces = true;
+                    try { AcadUtil.Ed.GetString(pso); }
+                    catch (Exception ex) { Logger.Verbose("编号查看返回失败：" + ex.Message); }
+                }
+            }
+        }
+
         private void Print()
         {
             for (int i = 0; i < _items.Count; i++) SyncRow(i);
             if (_items.Count == 0) { Ui.Warn("还没框选任何范围"); return; }
             Paper = PaperPresets.Get(_paper.Text);
             if (Paper.IsCustom) { Paper.WidthMm = (double)_w.Value; Paper.HeightMm = (double)_h.Value; }
+            // 核对用的红框/数字绝不进 PDF：确认打印前先擦掉（图层本身也已设成不打印）
+            SheetOrderOverlay.Clear();
             PrintRequested = true;
             Close();
         }
