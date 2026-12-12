@@ -53,6 +53,55 @@ namespace MPlot
         public bool Confirmed { get; private set;}
         /// <summary>★ 第二轮：用户在清单里点了「重新框选」——外层要关掉本轮、回图上重框再扫，不用取消重来。</summary>
         public bool ReselectRequested { get; private set; }
+
+        // ★ 第四轮：清单改为非模态后，外层命令已经返回，不能再靠 using + ShowDialog 等结果。
+        //   三个回调由 Commands 装配：确认导出 / 重新框选 / 取消。为 null 时仍走老的模态路径，
+        //   保证图框库「开始批打」等其它调用方不受影响。
+        public Action<FrameBatchForm> ConfirmHandler { get; set; }
+        public Action<FrameBatchForm> ReselectHandler { get; set; }
+        public Action<FrameBatchForm> CancelHandler { get; set; }
+        /// <summary>窗口关闭（含右上角 X / Esc）时通知外层释放非模态引用。</summary>
+        public Action<FrameBatchForm> ClosedHandler { get; set; }
+        /// <summary>非模态期间图纸被切走/关闭时返回 false；关键操作前调用，提示并关窗。</summary>
+        public Func<bool> DocumentGuard { get; set; }
+
+        private readonly List<KeyValuePair<Control, bool>> _busyState = new List<KeyValuePair<Control, bool>>();
+
+        /// <summary>导出执行期间禁用全部操作，防重入（非模态窗口不会自动挡住点击）。</summary>
+        public void SetBusy(bool busy)
+        {
+            try
+            {
+                if (busy)
+                {
+                    _busyState.Clear();
+                    foreach (Control c in Controls) _busyState.Add(new KeyValuePair<Control, bool>(c, c.Enabled));
+                    foreach (KeyValuePair<Control, bool> kv in _busyState) kv.Key.Enabled = false;
+                    UseWaitCursor = true;
+                }
+                else
+                {
+                    foreach (KeyValuePair<Control, bool> kv in _busyState)
+                    {
+                        try { kv.Key.Enabled = kv.Value; } catch { }
+                    }
+                    _busyState.Clear();
+                    UseWaitCursor = false;
+                }
+            }
+            catch { }
+            Application.DoEvents();
+        }
+
+        /// <summary>图纸仍是最初那张才继续；否则提示并关窗（非模态必需）。</summary>
+        private bool DocOk()
+        {
+            if (DocumentGuard == null) return true;
+            if (DocumentGuard()) return true;
+            try { Ui.Warn("这张清单对应的图纸已关闭或切换到别的图纸，请重新点「批打 PDF」。"); } catch { }
+            try { Close(); } catch { }
+            return false;
+        }
         public List<SheetItem> Items { get { return _items;}}
         /// <summary>本页勾选的合并开关与合集文件名（已做文件名清洗，直接写回配置即可）。</summary>
         public bool MergePdf { get { return _mergePdf != null && _mergePdf.Checked; } }
@@ -173,11 +222,12 @@ namespace MPlot
                 Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false, AutoSize = false, Padding = new Padding(0)
             };
-            btnLeft.Controls.Add(Ui.B("预览选中", delegate { PreviewSelected();}, 92));
-            btnLeft.Controls.Add(Ui.B("预览全部", delegate { PreviewAll();}, 92));
-            btnLeft.Controls.Add(Ui.B("定位图名/图号", delegate { LocateFields();}, 126));
-            btnLeft.Controls.Add(Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 118));
-            btnLeft.Controls.Add(Ui.B("生成目录", delegate { ExportCsv();}, 90));
+            // ★ 第四轮：全部按文字实测宽度，125% DPI 下也不截断（真机截图曾截成「定位图名/图」）。
+            btnLeft.Controls.Add(Ui.B("预览选中", delegate { PreviewSelected();}, 0));
+            btnLeft.Controls.Add(Ui.B("预览全部", delegate { PreviewAll();}, 0));
+            btnLeft.Controls.Add(Ui.B("定位图名/图号", delegate { LocateFieldsWithMinimize();}, 0));
+            btnLeft.Controls.Add(Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 0));
+            btnLeft.Controls.Add(Ui.B("生成目录", delegate { ExportCsv();}, 0));
             FlowLayoutPanel btnRight = new FlowLayoutPanel
             {
                 Dock = DockStyle.Right, Width = 300, FlowDirection = FlowDirection.RightToLeft,
@@ -185,7 +235,7 @@ namespace MPlot
             };
             _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
             btnRight.Controls.Add(_confirmBtn);
-            btnRight.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
+            btnRight.Controls.Add(Ui.B("取消", delegate { CancelForm();}, 90));
             // 先后顺序：先加 Fill、后加 Right（WinForms 最后加入的先停靠）
             btnBar.Controls.Add(btnLeft);
             btnBar.Controls.Add(btnRight);
@@ -201,14 +251,14 @@ namespace MPlot
             _sort.Width = 132;
             _paper.Width = 140;
             _mergedName.Width = 150;
-            setRow.Controls.Add(Ui.L("筛选", 38));
+            setRow.Controls.Add(Ui.L("筛选"));
             setRow.Controls.Add(_filter);
-            setRow.Controls.Add(Ui.L("排序", 38));
+            setRow.Controls.Add(Ui.L("排序"));
             setRow.Controls.Add(_sort);
-            setRow.Controls.Add(Ui.L("纸张", 38));
+            setRow.Controls.Add(Ui.L("纸张"));
             setRow.Controls.Add(_paper);
             setRow.Controls.Add(Ui.B("应用", delegate { ApplyPaperToSelected();}, 54));
-            setRow.Controls.Add(Ui.L("比例", 38));
+            setRow.Controls.Add(Ui.L("比例"));
             setRow.Controls.Add(_den);
             setRow.Controls.Add(Ui.B("应用", delegate { ApplyDenToSelected();}, 54));
             setRow.Controls.Add(_mergePdf);
@@ -225,7 +275,7 @@ namespace MPlot
             menu.Items.Add("预览选中行", null, delegate { PreviewSelected();});
             menu.Items.Add("预览全部", null, delegate { PreviewAll();});
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("定位图名 / 图号（就地校准）", null, delegate { LocateFields();});
+            menu.Items.Add("定位图名 / 图号（就地校准）", null, delegate { LocateFieldsWithMinimize();});
             menu.Items.Add("在图上高亮选中图纸", null, delegate { LocateSelected();});
             menu.Items.Add("回图上看编号", null, delegate { ShowOrderMarks();});
             menu.Items.Add(new ToolStripSeparator());
@@ -261,6 +311,7 @@ namespace MPlot
             // ★ 无论确认导出、取消还是异常关闭，临时编号与高亮都不能留在图上（审计 P0-4）。
             FormClosing += delegate
             {
+                try { if (ClosedHandler != null) ClosedHandler(this); } catch { }
                 try { SheetOrderOverlay.Clear(); } catch { }
                 try { AcadUtil.ClearHighlight(); } catch { }
                 // ★ 第二轮：预览临时文件关清单即清理（正被阅读器占用时删不掉就留着，不报错）。
@@ -282,8 +333,54 @@ namespace MPlot
                         Size = new Size(Math.Min(Width, maxW), Math.Min(Height, maxH));
                 }
                 catch { }
+                FitColumns();
             };
+            Resize += delegate { FitColumns(); };
             RefreshGrid();
+            // ★ 第四轮：清单打开就选中第一行并整行高亮，用户一眼知道校准按钮会作用于哪一行。
+            if (_grid.Rows.Count > 0)
+            {
+                _grid.Rows[0].Selected = true;
+                _grid.CurrentCell = _grid.Rows[0].Cells[C_NO];
+            }
+        }
+
+        /// <summary>
+        /// 表格列宽随窗口伸缩：短列定宽，图名/文件名吃掉剩余宽度，最大化后不留灰色空区。
+        /// .NET 4.0 没有 DataGridViewColumn.MaximumWidth，所以手动分配，不用 Fill 模式。
+        /// </summary>
+        private void FitColumns()
+        {
+            try
+            {
+                if (_grid.Columns.Count < 11) return;
+                int fixedSum = 0;
+                foreach (DataGridViewColumn col in _grid.Columns)
+                    if (col.Name != "cTitle" && col.Name != "cFile") fixedSum += col.Width;
+                int rest = _grid.ClientSize.Width - 2 - fixedSum;
+                if (rest < 300) rest = 300;                 // 窄窗保底，允许横向滚动
+                int title = (int)(rest * 0.45);
+                if (title < 130) title = 130;
+                _grid.Columns["cTitle"].Width = title;
+                _grid.Columns["cFile"].Width = rest - title;
+            }
+            catch { }
+        }
+
+        /// <summary>定位校准时把清单最小化，腾出 CAD 图面；结束后恢复原窗口状态。</summary>
+        private void LocateFieldsWithMinimize()
+        {
+            FormWindowState old = WindowState;
+            try
+            {
+                WindowState = FormWindowState.Minimized;
+                Application.DoEvents();
+                LocateFields();
+            }
+            finally
+            {
+                try { WindowState = old; } catch { }
+            }
         }
 
         private void AddColumns()
@@ -337,6 +434,12 @@ namespace MPlot
             //   随后预览/删除/改名/导出会把内容写进另一张图。排序只能改 _items 后 RefreshGrid。
             foreach (DataGridViewColumn col in _grid.Columns)
                 col.SortMode = DataGridViewColumnSortMode.NotSortable;
+            // ★ 第四轮：表格列宽随窗口伸缩。旧实现全部固定宽（合计约 1200px），
+            //   窗口最大化后右侧留下大片灰色空区，文件名/导出状态列还被截成「区域…」。
+            //   现在：短列锁死宽度，图名 + 文件名两列 Fill 吃掉剩余宽度，窗口多大表格就多宽。
+            // 不用 AutoSizeColumnsMode.Fill：.NET 4.0 的 DataGridViewColumn 没有 MaximumWidth，
+            // 短列会被 Fill 一起拉宽（序号列也跟着变胖）。改用 FitColumns 手动分配：
+            // 短列保持定宽，图名 + 文件名两列吃掉剩余宽度。
             // 图号/图名列允许编辑（参考插件：这些是可编辑列）
             _grid.Columns["cDn"].ReadOnly = false;
             _grid.Columns["cTitle"].ReadOnly = false;
@@ -476,8 +579,12 @@ namespace MPlot
             return s.Config.Paper.WidthMm * s.Config.Paper.HeightMm;
         }
 
+        /// <summary>第四轮计时：表格全表刷新耗时，供命令行分段输出，不再猜「是不是清单卡」。</summary>
+        public static long LastRefreshMs;
+
         private void RefreshGrid()
         {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             _grid.Rows.Clear();
             for (int i = 0; i < _items.Count; i++)
             {
@@ -536,6 +643,7 @@ namespace MPlot
             UpdateConfirmButton();
             // 清单被删行 / 排序 / 上移下移后，图上的大数字跟着新顺序更新，避免看到的序号与导出顺序不符
             SheetOrderOverlay.RefreshIfVisible(_items);
+            LastRefreshMs = sw.ElapsedMilliseconds;
         }
 
         /// <summary>算出导出前检查会报错的行号集合（不含输出目录检查：只看单张图纸自身问题）。</summary>
@@ -1249,8 +1357,22 @@ namespace MPlot
                 if (r != DialogResult.Yes) return;
             }
             try { _grid.EndEdit(); } catch { }
+            if (!DocOk()) return;
             ReselectRequested = true;
             Confirmed = false;
+            SheetOrderOverlay.Clear();
+            AcadUtil.ClearHighlight();
+            // 非模态：外层命令早已返回，交给回调重新走一轮「选择 → 扫描 → 清单」。
+            if (ReselectHandler != null) { ReselectHandler(this); return; }
+            Close();
+        }
+
+        /// <summary>取消按钮：非模态时也要清图上标记与高亮。</summary>
+        private void CancelForm()
+        {
+            if (!DocOk()) return;
+            Confirmed = false;
+            if (CancelHandler != null) { CancelHandler(this); return; }
             Close();
         }
 
@@ -1373,17 +1495,25 @@ namespace MPlot
         /// </summary>
         private void LocateFields()
         {
+            if (!DocOk()) return;
             if (AcadUtil.Ed == null) { Ui.Warn("没有打开的图纸"); return; }
+            if (_items.Count == 0) { Ui.Warn("清单是空的，没有可校准的图纸"); return; }
+            // ★ 第四轮：不再因为「没选中 / 多选」弹窗打断。清单默认已选中第一行；
+            //   这里再兜一次底：当前行优先，其次第一行，多选只用其中第一行。
             List<int> idx = SelectedIndices();
-            if (idx.Count != 1)
+            int row;
+            if (idx.Count > 0) row = idx[0];
+            else if (_grid.CurrentRow != null && _grid.CurrentRow.Index >= 0
+                     && _grid.CurrentRow.Index < _items.Count) row = _grid.CurrentRow.Index;
+            else row = 0;
+            if (_grid.Rows.Count > row && !_grid.Rows[row].Selected)
             {
-                Ui.Warn(idx.Count == 0 ? "请先选中要校准的那一行" : "请只选中 1 行（图名/图号读错的那行），再点本按钮");
-                return;
+                _grid.ClearSelection();
+                _grid.Rows[row].Selected = true;
             }
             try { _grid.EndEdit(); } catch { }
             for (int i = 0; i < _items.Count; i++) SyncRow(i);
 
-            int row = idx[0];
             SheetItem s = _items[row];
             if (s.BlockId.IsNull)
             {
@@ -1838,11 +1968,15 @@ namespace MPlot
                       + "请先在导出前检查里改成「覆盖」或「另存为」，或补填文件名后再导出。");
                 return;
             }
+            if (!DocOk()) return;
             RenumberIndex();   // 序号必须与导出顺序一致
             if (!RunPreflightFlow()) return; // 用户选择回清单修改，或检查未通过
             Confirmed = true;
             // 红框/大数字只是核对用的辅助标记，确认导出后先擦掉，绝不让它混进 PDF
             SheetOrderOverlay.Clear();
+            AcadUtil.ClearHighlight();
+            // 非模态：外层命令早已返回，导出改在回调里做；模态路径行为不变。
+            if (ConfirmHandler != null) { ConfirmHandler(this); return; }
             Close();
         }
 

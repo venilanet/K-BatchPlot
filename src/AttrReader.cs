@@ -732,6 +732,10 @@ namespace MPlot
         private static ObjectId _textCacheSpace = ObjectId.Null;
         private static bool _textCacheArmed;
         private const int MaxCacheTexts = 10000;
+        // ★ 第四轮：框选后只建「框内文字缓存」，不再全图遍历。
+        //   无框选 / 缓存未武装时仍是全图范围（MinValue..MaxValue），行为向后兼容。
+        private static double _cacheX0 = double.MinValue, _cacheY0 = double.MinValue;
+        private static double _cacheX1 = double.MaxValue, _cacheY1 = double.MaxValue;
 
         /// <summary>当前读值所在的空间（ObjectId.Null = 不限空间，扫模型 + 全部布局）。</summary>
         private static ObjectId _scanSpaceId = ObjectId.Null;
@@ -745,13 +749,37 @@ namespace MPlot
             _scanSpaceId = spaceId;
         }
 
-        /// <summary>为本次扫描武装全图文字缓存（只武装、不建；第一次读值时按需建）。</summary>
-        public static void BeginTextCache(Database db)
+        /// <summary>
+        /// 为本次扫描武装文字缓存（只武装、不建；第一次读值时按需建）。
+        /// regions 非空时只读这些范围（各范围并集 + 5% 余量）里的文字 —— 框选 8 张图不必扫全图几万行文字。
+        /// </summary>
+        public static void BeginTextCache(Database db, IList<Extents2d> regions = null)
         {
             _textCache = null;
             _textCacheDb = db;
             _textCacheSpace = ObjectId.Null;
             _textCacheArmed = db != null;
+            _cacheX0 = double.MinValue; _cacheY0 = double.MinValue;
+            _cacheX1 = double.MaxValue; _cacheY1 = double.MaxValue;
+            if (regions != null && regions.Count > 0)
+            {
+                double x0 = double.MaxValue, y0 = double.MaxValue;
+                double x1 = double.MinValue, y1 = double.MinValue;
+                foreach (Extents2d r in regions)
+                {
+                    if (r == null) continue;
+                    x0 = Math.Min(x0, Math.Min(r.MinPoint.X, r.MaxPoint.X));
+                    x1 = Math.Max(x1, Math.Max(r.MinPoint.X, r.MaxPoint.X));
+                    y0 = Math.Min(y0, Math.Min(r.MinPoint.Y, r.MaxPoint.Y));
+                    y1 = Math.Max(y1, Math.Max(r.MinPoint.Y, r.MaxPoint.Y));
+                }
+                if (x1 > x0 && y1 > y0)
+                {
+                    double pad = Math.Max(x1 - x0, y1 - y0) * 0.05;
+                    _cacheX0 = x0 - pad; _cacheY0 = y0 - pad;
+                    _cacheX1 = x1 + pad; _cacheY1 = y1 + pad;
+                }
+            }
         }
 
         /// <summary>解除全图文字缓存武装并丢弃缓存，同时复位空间限定。</summary>
@@ -782,7 +810,7 @@ namespace MPlot
                     if (_textCache == null || _textCacheSpace != _scanSpaceId)
                     {
                         _textCache = ScanTextsCore(_textCacheDb, _scanSpaceId,
-                            double.MinValue, double.MinValue, double.MaxValue, double.MaxValue, MaxCacheTexts);
+                            _cacheX0, _cacheY0, _cacheX1, _cacheY1, MaxCacheTexts);
                         _textCacheSpace = _scanSpaceId;
                     }
                     List<Tuple<string, Point3d>> hit = new List<Tuple<string, Point3d>>();

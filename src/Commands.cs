@@ -65,6 +65,12 @@ namespace MPlot
                         // ★ 切文档 = 上一张图的临时编号必须作废（Transient 标记是按文档记的）
                         SheetOrderOverlay.Clear();
                         AcadUtil.ClearHighlight();
+                        // ★ 第四轮：非模态清单留在别的图纸上会导出错图，切走即失效关窗。
+                        if (Commands.HasModelessBatch && !Commands.BatchDocValid())
+                        {
+                            Commands.CloseBatchForm();
+                            try { AcadUtil.Say("已切换图纸，原来的批打清单已自动关闭，请在新图纸上重新点「批打 PDF」。"); } catch { }
+                        }
                         if (!MenuBuilder.IsMenuCreated && !MenuBuilder.Uninstalled) MenuBuilder.EnsureMenu();
                     }
                     catch { }
@@ -127,6 +133,101 @@ namespace MPlot
             }
             catch (Exception ex) { Logger.Verbose("ShowModalDialog 不可用，改用 WinForms：" + ex.Message); }
             f.ShowDialog();
+        }
+
+        // ---------------------------------------------------------------- 非模态清单（第四轮）
+        // 用户要求：清单打开后 CAD 能自由缩放平移、窗口能拖动/最小化，且不关清单。
+        // AutoCAD 2014 提供 Application.ShowModelessDialog；反射调用，缺失时退回 Form.Show。
+        private static FrameBatchForm _modelessBatch;
+        private static Autodesk.AutoCAD.ApplicationServices.Document _batchDoc;
+
+        public static void ShowModelessForm(Form f)
+        {
+            f.StartPosition = FormStartPosition.CenterScreen;
+            try
+            {
+                MethodInfo m = typeof(AcApp).GetMethod("ShowModelessDialog",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Form) }, null);
+                if (m != null) { m.Invoke(null, new object[] { f }); return; }
+            }
+            catch (Exception ex) { Logger.Verbose("ShowModelessDialog 不可用，改用 WinForms：" + ex.Message); }
+            f.Show();
+        }
+
+        /// <summary>清单对应的图纸是否仍是当前图纸（切图/关图后清单必须失效）。</summary>
+        internal static bool HasModelessBatch { get { return _modelessBatch != null; } }
+
+        internal static bool BatchDocValid()
+        {
+            if (_batchDoc == null) return false;
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Document cur =
+                    AcCore.DocumentManager.MdiActiveDocument;
+                return cur != null && cur == _batchDoc;
+            }
+            catch { return false; }
+        }
+
+        internal static void CloseBatchForm()
+        {
+            FrameBatchForm f = _modelessBatch;
+            _modelessBatch = null;
+            try { if (f != null) f.Close(); } catch { }
+            try { SheetOrderOverlay.Clear(); } catch { }
+            try { AcadUtil.ClearHighlight(); } catch { }
+        }
+
+        /// <summary>
+        /// 非模态清单点「导出 PDF」后的真正执行体。
+        /// 注意：Editor.GetPoint（目录表格插入点）必须在 DocumentLock 之外调用；
+        /// 真正改图/出图的批次才放进 using(DocumentLock)；进度窗与结果窗在锁外显示。
+        /// </summary>
+        private static void DoModelessConfirm(FrameBatchForm form, List<SheetItem> confirmed)
+        {
+            try
+            {
+                if (!BatchDocValid())
+                {
+                    Ui.Warn("这张清单对应的图纸已关闭或切换，请重新点「批打 PDF」。");
+                    CloseBatchForm();
+                    return;
+                }
+                form.SetBusy(true);
+                ApplyMergeOptions(form.MergePdf, form.MergedFileName);
+                bool tableCancelled = false;
+                Point3d? pt = null;
+                try { pt = AskTablePoint(out tableCancelled); }
+                catch (Exception exPoint)
+                {
+                    // 非模态窗口回调里 Editor.GetPoint 在部分 CAD 版本会报 eInvalidContext。
+                    // 这里不让它打断整批导出：退回原点并说清楚，用户可在设置里关掉「询问插入点」。
+                    Logger.Warn("非模态下取目录表格插入点失败，改用原点：" + exPoint.Message);
+                    AcadUtil.Say("无法在浮动清单里取表格插入点，已用原点 (0,0)；要指定位置请在打印设置里关掉「询问插入点」。");
+                    pt = Point3d.Origin;
+                }
+                if (tableCancelled)
+                {
+                    AcadUtil.Say("已按 Esc 取消，本次未导出任何图纸。");
+                    return;
+                }
+                Autodesk.AutoCAD.ApplicationServices.Document doc = _batchDoc;
+                RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
+                {
+                    using (doc.LockDocument())
+                        return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("非模态清单导出失败", ex);
+                MessageBox.Show("导出失败：" + ex.Message, "K-批量打印", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                try { form.SetBusy(false); } catch { }
+                CloseBatchForm();
+            }
         }
 
         /// <summary>
@@ -606,6 +707,9 @@ namespace MPlot
         private static void RunFrameScanAndConfirmOnce(FrameLibrary lib, bool askRegions, out bool reselect)
         {
             reselect = false;
+            // ★ 第四轮：分段计时。用户问「框选后卡是选择慢还是扫描慢」——不再猜，命令行直接给毫秒数。
+            System.Diagnostics.Stopwatch swAll = System.Diagnostics.Stopwatch.StartNew();
+            long selectMs = 0;
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
             SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
             List<Extents2d> regions = new List<Extents2d>();
@@ -620,6 +724,8 @@ namespace MPlot
                 // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
                 if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
             }
+            selectMs = swAll.ElapsedMilliseconds;
+            AcadUtil.Say("[计时] 选择/框选 " + selectMs.ToString() + " ms（" + regions.Count + " 个范围）。");
             // 框完先按框选顺序盖红框+数字，扫描时也能看到自己圈了哪些；扫描完再按打印顺序重编号。
             if (regions != null && regions.Count > 0) SheetOrderOverlay.ShowRects(regions);
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
@@ -631,10 +737,13 @@ namespace MPlot
                 AcadUtil.Say("正在扫描图框…");
                 System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
                 ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds);
-                AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
+                AcadUtil.Say("[计时] 扫描图框 + 读图号图名 " + sw.ElapsedMilliseconds.ToString()
+                    + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
                 // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
+                System.Diagnostics.Stopwatch swDraw = System.Diagnostics.Stopwatch.StartNew();
                 SheetOrderOverlay.Show(scan.Sheets);
-                AcadUtil.Say("图上已标出 " + scan.Sheets.Count + " 个顺序编号；没编号的图框=本次没选中。");
+                AcadUtil.Say("[计时] 画红框+序号 " + swDraw.ElapsedMilliseconds.ToString() + " ms；"
+                    + "图上已标出 " + scan.Sheets.Count + " 个顺序编号，没编号的图框=本次没选中。");
                 // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
                 try
                 {
@@ -691,46 +800,48 @@ namespace MPlot
                 }
                 catch (Exception ex) { Logger.Verbose("导出前预检失败（不影响批打）：" + ex.Message); }
 
-                List<SheetItem> confirmed;
-                using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
+                // ★ 第四轮：清单改非模态。命令在这里返回，CAD 立刻恢复可用；
+                //   窗口自身靠回调完成导出 / 重选 / 取消，关窗与异常路径统一清标记。
+                FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib);
+                _modelessBatch = ff;
+                _batchDoc = acDoc;
+                ff.DocumentGuard = delegate { return BatchDocValid(); };
+                ff.ConfirmHandler = delegate(FrameBatchForm form)
                 {
-                    ShowForm(ff);
-                    // ★ 第二轮：清单里点「重新框选」= 回图上重框，旧编号先清，不丢已录数据、不让用户取消重来。
-                    if (ff.ReselectRequested)
-                    {
-                        reselect = true;
-                        SheetOrderOverlay.Clear();
-                        AcadUtil.ClearHighlight();
-                        return;
-                    }
-                    if (!ff.Confirmed)
-                    {
-                        // ★ 取消清单 = 取消本轮：编号与高亮必须一起清掉（审计 P0-4 / P2）。
-                        SheetOrderOverlay.Clear();
-                        AcadUtil.ClearHighlight();
-                        return;
-                    }
-                    confirmed = ff.Items;
-                    ApplyMergeOptions(ff.MergePdf, ff.MergedFileName);
-                }
-
-                bool tableCancelled;
-                Point3d? pt = AskTablePoint(out tableCancelled);
-                if (tableCancelled)
+                    List<SheetItem> picked = new List<SheetItem>(form.Items);
+                    DoModelessConfirm(form, picked);
+                };
+                ff.ReselectHandler = delegate(FrameBatchForm form)
                 {
-                    AcadUtil.Say("已按 Esc 取消，本次未导出任何图纸。");
-                    return;
-                }
-                RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
+                    CloseBatchForm();
+                    RunFrameScanAndConfirm(lib, true);
+                };
+                ff.CancelHandler = delegate(FrameBatchForm form)
                 {
-                    return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
-                });
+                    AcadUtil.Say("已取消，未导出任何图纸。");
+                    CloseBatchForm();
+                };
+                ff.ClosedHandler = delegate(FrameBatchForm form)
+                {
+                    if (_modelessBatch == form) _modelessBatch = null;
+                };
+                System.Diagnostics.Stopwatch swForm = System.Diagnostics.Stopwatch.StartNew();
+                ShowModelessForm(ff);
+                AcadUtil.Say("[计时] 清单打开 " + swForm.ElapsedMilliseconds.ToString()
+                    + " ms（含表格刷新 " + FrameBatchForm.LastRefreshMs.ToString() + " ms）；全流程合计 "
+                    + swAll.ElapsedMilliseconds.ToString() + " ms。清单可拖动/最小化，CAD 里可自由缩放平移看图。");
+                // 非模态路径不在 finally 里清标记——标记要留到用户确认/取消时才清。
+                return;
             }
             finally
             {
-                // ★ 无论确认导出、取消还是抛异常，标记都不能留在图上（审计 P0-4）。
-                SheetOrderOverlay.Clear();
-                AcadUtil.ClearHighlight();
+                // 只有模态路径（异常、上方提前 return）才在这里兜底清理；
+                // 非模态已把 _modelessBatch 设好，标记交给 CloseBatchForm 处理。
+                if (_modelessBatch == null)
+                {
+                    SheetOrderOverlay.Clear();
+                    AcadUtil.ClearHighlight();
+                }
             }
         }
 
@@ -756,6 +867,36 @@ namespace MPlot
             if (scan.UnmatchedBlockNames.Count > 0)
                 msg += "\r\n\r\n未录入的图框块：" + string.Join("、", scan.UnmatchedBlockNames.ToArray());
             MessageBox.Show(msg, "生成图纸目录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        // ================================================================ 2b 图框库（第四轮：菜单常驻入口）
+        /// <summary>
+        /// 只打开图框库管理窗：录入/修改/增删/导入导出图框，不启动批打。
+        /// 用户从菜单进来看得见「图框库」这个功能；要批打时从库窗里点「开始批打 PDF」，
+        /// 或直接用菜单「批打 PDF」。
+        /// </summary>
+        [CommandMethod("MP_LIBRARY")]
+        public static void OpenLibrary()
+        {
+            try
+            {
+                FrameLibrary lib = FrameLibrary.Load();
+                using (FrameLibraryForm f = new FrameLibraryForm(lib))
+                {
+                    ShowForm(f);
+                    // 只在用户点了库窗里的「开始批打 / 生成目录 / 手动框选」时继续，否则仅保存改动。
+                    bool startBatch = f.StartBatchRequested, catalogOnly = f.CatalogOnlyRequested;
+                    bool manualPick = f.ManualPickRequested;
+                    lib = f.Library;
+                    if (manualPick) { RunManualPick("批打到文件 · 手动框选"); return; }
+                    if (!startBatch && !catalogOnly) return;
+                    lib.Renumber();
+                    lib.Save();
+                    if (catalogOnly) { GenerateCatalogOnly(lib); return; }
+                    RunFrameScanAndConfirm(lib, true);
+                }
+            }
+            catch (Exception ex) { Logger.Error("图框库窗口失败", ex); MessageBox.Show("图框库打开失败：" + ex.Message); }
         }
 
         // ================================================================ 3 打印设置

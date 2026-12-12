@@ -35,6 +35,8 @@ namespace MPlot
 
         public static readonly MenuItemDef[] Items = {
             new MenuItemDef("批打 PDF",   "MP_BATCH"),
+            // ★ 第四轮：图框库原来只藏在清单右键里，用户以为没有这个功能。菜单给常驻入口。
+            new MenuItemDef("图框库",     "MP_LIBRARY"),
             new MenuItemDef("打印设置",   "MP_PRINTSET"),
             new MenuItemDef("一键卸载…",  "MP_UNINSTALL")
         };

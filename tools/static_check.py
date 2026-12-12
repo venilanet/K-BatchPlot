@@ -403,7 +403,7 @@ def check_win7():
 #   旧的「批打到文件 (通用型) / (图框型)」两个入口会让第一次用的人先做选择题，
 #   与「最简单、最直观」的最高原则冲突；这两个命令仍保留，只是不占菜单位。
 MENU_EXPECT = [
-    "批打 PDF", "打印设置", "一键卸载…",
+    "批打 PDF", "图框库", "打印设置", "一键卸载…",
 ]
 # 用户明确不要的入口：既不能出现在菜单，也不能注册成 CAD 命令
 MENU_REMOVED = [
@@ -1426,10 +1426,11 @@ def check_round12():
     if not ov:
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
-    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "ColorIndex = 1")):
-        checks.append("图面编号用 AutoCAD 2014 真实 API 画红框+居中大数字")
+    # ★ 第四轮：数字改为左上角、缩小、用 MText 颜色格式码强制红（真机 ColorIndex 被样式覆盖成白色）
+    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleLeft", "C1;", "minSide * 0.13")):
+        checks.append("图面编号用真实 CAD 实体画红框 + 左上角小红数字（{\C1;} 强制红色，不遮挡图面）")
     else:
-        issues.append("第十二轮回退：图面编号未用真实 CAD 实体绘制（Polyline/MText/居中/红色缺一）")
+        issues.append("第十二轮回退：图面编号缺红框/红色数字/左上角定位中的任一项")
     if "IsPlottable = false" in ov or "AddTransient" in ov:
         checks.append("编号不混进 PDF（Transient 不写库，或专用图层设为不打印）")
     else:
@@ -2023,8 +2024,9 @@ def check_round19():
         checks.append("MP_BATCH 不进图框库窗口：图框库只从清单高级或设置进入")
     else:
         issues.append("第十九轮回退：主按钮又开始先弹图框库窗口")
-    if "RunFrameScanAndConfirmOnce" in commands and "ReselectRequested" in commands:
-        checks.append("清单「重新框选」可回图上重框，不用取消重来")
+    if "RunFrameScanAndConfirmOnce" in commands and "ReselectHandler" in commands \
+       and "RunFrameScanAndConfirm(lib, true)" in commands:
+        checks.append("清单「重新框选」可回图上重框（非模态回调路径亦保留回路）")
     else:
         issues.append("第十九轮回退：没有「重新框选」回路，用户框错只能取消重来")
 
@@ -2057,7 +2059,7 @@ def check_round19():
         checks.append("清单已无高级折叠面板（第三轮按原版布局重做，工具改走右键菜单）")
     else:
         issues.append("第十九轮回退：高级折叠面板又回来了")
-    if "收起高级" in forms and "Width = 580, Visible = true" in forms:
+    if "收起高级" in forms and "Width = 720, Visible = true" in forms:
         checks.append("打印设置高级默认展开")
     else:
         issues.append("第十九轮回退：打印设置高级又默认折叠")
@@ -2487,6 +2489,105 @@ def check_round23():
     return checks, issues
 
 
+def check_round24():
+    """第四轮：红数字 / 非模态 / 定位直达 / 图框库入口 / 布局 / 分段计时。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    def _rd(rel):
+        # 注意：本脚本没有全局 import io，用内置 open（第二十三轮踩过同样的坑）
+        p = rel if _os.path.isabs(rel) else _os.path.join(_src, rel)
+        try:
+            return open(p, encoding="utf-8-sig").read()
+        except Exception:
+            return ""
+    ov = _rd("SheetOrderOverlay.cs")
+    commands = _rd("Commands.cs")
+    fbform = _rd("UI/FrameBatchForm.cs")
+    forms = _rd("UI/Forms.cs")
+    mb = _rd("MenuBuilder.cs")
+    libform = _rd("UI/FrameLibraryForm.cs")
+    scanner = _rd("FrameScanner.cs")
+    attr = _rd("AttrReader.cs")
+
+    if "C1;" in ov and "minSide * 0.13" in ov and "AttachmentPoint.MiddleLeft" in ov:
+        checks.append("序号用 MText 颜色格式码强制红色、缩到 13% 并移到左上角（不遮挡图面）")
+    else:
+        issues.append("第二十四轮回退：序号又变白字或恢复居中大字遮挡图纸")
+
+    if "ShowModelessForm" in commands and "ShowModalDialog" in commands:
+        checks.append("清单走非模态（ShowModelessDialog），其它窗仍走模态，互不干扰")
+    else:
+        issues.append("第二十四轮回退：清单又变回模态，CAD 不能缩放平移看图")
+
+    if all(k in commands for k in ("ConfirmHandler", "ReselectHandler", "CancelHandler", "ClosedHandler")):
+        checks.append("非模态四回调齐全：确认导出 / 重框 / 取消 / 关窗释放")
+    else:
+        issues.append("第二十四轮回退：非模态回调缺项，导不出或关窗后残留引用")
+
+    if "HasModelessBatch" in commands and "BatchDocValid()" in commands and "已切换图纸" in commands:
+        checks.append("切图/关图会让非模态清单失效并自动关窗，不会导出错图")
+    else:
+        issues.append("第二十四轮回退：非模态清单没有图纸失效保护")
+
+    if "using (doc.LockDocument())" in commands and "SetBusy(true)" in commands:
+        checks.append("导出期间锁文档并禁用按钮，防非模态重入")
+    else:
+        issues.append("第二十四轮回退：非模态导出没有 DocumentLock / 按钮禁用")
+
+    if "_grid.Rows[0].Selected = true" in fbform and "请先选中要校准的那一行" not in fbform:
+        checks.append("清单默认选中首行；定位图号图号不再弹「请先选中」打断")
+    else:
+        issues.append("第二十四轮回退：定位校准又要求先选行，用户点不进去")
+
+    if "LocateFieldsWithMinimize" in fbform and "FormWindowState.Minimized" in fbform:
+        checks.append("定位校准时清单自动最小化，结束后恢复，CAD 图面可操作")
+    else:
+        issues.append("第二十四轮回退：定位时清单仍挡住 CAD 图面")
+
+    if 'new MenuItemDef("图框库",' in mb and '[CommandMethod("MP_LIBRARY")]' in commands:
+        checks.append("菜单常驻「图框库」入口 + MP_LIBRARY 命令已注册")
+    else:
+        issues.append("第二十四轮回退：图框库又只藏在清单右键里")
+
+    if "图号/图名范围" in libform and "ShowRecordedRanges" in libform:
+        checks.append("图框库列表显示范围录入状态，且可在图上标出已录范围")
+    else:
+        issues.append("第二十四轮回退：图框库看不出哪些图框已录图号图名范围")
+
+    if "private void FitColumns()" in fbform and '_grid.Columns["cTitle"].Width = title' in fbform:
+        checks.append("表格列宽随窗口伸缩，图名/文件名吸收剩余宽度，无灰色空区")
+    else:
+        issues.append("第二十四轮回退：表格又用固定列宽，右半窗灰色空区重现")
+
+    if "if (w > 0) b.Width = w;" in forms and "b.AutoSize = true" in forms:
+        checks.append("按钮支持按文字自动宽度（传 0），不再截断「定位图名/图号」")
+    else:
+        issues.append("第二十四轮回退：按钮又全部固定宽，125% 缩放下文字被截断")
+
+    if "const int lw = 160" in forms and "Width = 720, Visible = true" in forms:
+        checks.append("打印设置标签列宽统一、面板随窗口伸缩，不再出现「PDF 打印机/」截断")
+    else:
+        issues.append("第二十四轮回退：打印设置标签宽度又各自估，长标签被截断")
+
+    if "[计时] 选择/框选" in commands and "LastPhaseTimings" in commands and "FrameBatchForm.LastRefreshMs" in commands:
+        checks.append("命令行输出五段计时（选择/扫描/读值/画框/清单），卡在哪一段有数字")
+    else:
+        issues.append("第二十四轮回退：分段计时被删，用户只能猜哪里卡")
+
+    if "BeginTextCache(db, regions)" in scanner and "_cacheX0" in attr:
+        checks.append("框选后文字缓存只建框内范围，不再为每张图全图遍历文字")
+    else:
+        issues.append("第二十四轮回退：文字缓存又恢复全图遍历")
+
+    if "defCache.Count.ToString()" in scanner:
+        checks.append("块定义包围盒缓存命中数写进计时输出，可核对是否同块名只算一次")
+    else:
+        issues.append("第二十四轮回退：块包围盒缓存不再可核对")
+
+    return checks, issues
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -2785,7 +2886,14 @@ def main():
     for i in r23_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or st_issues)
+    print("\n--- 第二十四轮防回退自检（第四轮真机：红字/非模态/定位/图框库/布局/计时）---")
+    r24_checks, r24_issues = check_round24()
+    for c in r24_checks:
+        print("  " + c)
+    for i in r24_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

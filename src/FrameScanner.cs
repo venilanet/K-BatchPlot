@@ -423,7 +423,8 @@ namespace MPlot
         {
             ScanResult res = new ScanResult();
             if (db == null || lib == null) return res;
-            AttrReader.BeginTextCache(db);
+            // ★ 第四轮：框选后只建框内文字缓存，不再为每个图框全图遍历文字。
+            AttrReader.BeginTextCache(db, regions);
             try { return ScanCore(db, lib, cfg, regions, exactIds); }
             finally { AttrReader.EndTextCache(); }
         }
@@ -434,9 +435,17 @@ namespace MPlot
             return exactIds != null && !id.IsNull && exactIds.Contains(id);
         }
 
+        /// <summary>第四轮：给命令行计时输出用的两段细分（找图框 / 读图号图名）。只读统计，不影响结果。</summary>
+        public static string LastPhaseTimings = "";
+
         private static ScanResult ScanCore(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions,
                                            HashSet<ObjectId> exactIds)
         {
+            System.Diagnostics.Stopwatch swFind = System.Diagnostics.Stopwatch.StartNew();
+            System.Diagnostics.Stopwatch swRead = new System.Diagnostics.Stopwatch();
+            long findMs = 0;
+            bool findMarked = false;
+            LastPhaseTimings = "";
             ScanResult res = new ScanResult();
 
             double mmPerUnit = AcadUtil.MmPerUnit(db);
@@ -590,7 +599,11 @@ namespace MPlot
                         // ★ P0-6：文字只在本图框所在空间里读（模型/布局分开），
                         //   否则模型图框会读到布局里同坐标的无关文字，图号张冠李戴。
                         AttrReader.SetScanSpace(btr.ObjectId);
+                        // ★ 第四轮计时：第一次读值标志「找图框」段结束；读值计时可重复 Start/Stop 累加。
+                        if (!findMarked) { findMs = swFind.ElapsedMilliseconds; findMarked = true; }
+                        swRead.Start();
                         SheetMeta meta = AttrReader.Read(br, tr, fc, wcs, cfg.TitleBarTextFallback);
+                        swRead.Stop();
                         // 区域/锚点细化（与点选图框共用，见 ApplyRegionAnchor）：按每张图框的
                         // 块局部坐标 + BlockTransform 换算出 WCS 区域读当前图的文字。
                         ApplyRegionAnchor(fc, geom, meta, dnAnchorManual, ttAnchorManual);
@@ -669,6 +682,10 @@ namespace MPlot
             }
 
             res.UnmatchedBlockNames = unmatched.OrderBy(x => x).ToList();
+            if (!findMarked) findMs = swFind.ElapsedMilliseconds;
+            LastPhaseTimings = "其中：找图框 " + findMs.ToString() + " ms，读图号图名 "
+                + swRead.ElapsedMilliseconds.ToString() + " ms（块包围盒按定义缓存，命中 "
+                + defCache.Count.ToString() + " 种）";
             if (abnormalBlocks.Count > 0)
                 res.Warnings.Add("有 " + abnormalBlocks.Count + " 种图框的外框异常（动态块隐藏状态/代理对象），"
                     + "外框可能失真，请核对：" + string.Join("、", abnormalBlocks.Take(8).ToArray())

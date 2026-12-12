@@ -59,6 +59,7 @@ namespace MPlot
             Controls.Add(top);
             BuildButtons();
             FillGrid();
+            FormClosing += delegate { try { SheetOrderOverlay.Clear(); } catch { } };
         }
 
         // ================================================================ 表格
@@ -85,6 +86,8 @@ namespace MPlot
             AddCol("图号 (A)", 120, false);
             AddCol("版次 (B)", 110, false);
             AddCol("图名 (C)", 120, false);   // 补的一列
+            // ★ 第四轮：已录/未录范围状态可见，不用点进去才知道录没录。
+            AddCol("图号/图名范围", 130, true);
         }
 
         private void AddCol(string header, int width, bool readOnly)
@@ -100,10 +103,22 @@ namespace MPlot
             _grid.Rows.Clear();
             foreach (FrameEntry f in _lib.Frames)
             {
+                string rangeState = "";
+                if (f.HasDnAnchor || f.HasTtAnchor)
+                {
+                    rangeState = (f.HasDnAnchor ? "已录图号" : "图号未录")
+                        + " / " + (f.HasTtAnchor ? "已录图名" : "图名未录");
+                }
+                else
+                {
+                    // 没录校准区域时，按 Tag 读值也算「可用」，只是精度低一档。
+                    rangeState = (!string.IsNullOrEmpty(f.TagDrawNo) || !string.IsNullOrEmpty(f.TagTitle))
+                        ? "按属性 Tag 读" : "未录（需定位）";
+                }
                 int i = _grid.Rows.Add(
                     f.Seq, f.BlockName ?? "", f.Paper == null ? "" : f.Paper.ToString(),
                     f.Priority, f.Deleted, f.NameTemplate ?? "",
-                    f.TagDrawNo ?? "", f.TagRev ?? "", f.TagTitle ?? "");
+                    f.TagDrawNo ?? "", f.TagRev ?? "", f.TagTitle ?? "", rangeState);
                 _grid.Rows[i].Tag = f;
             }
         }
@@ -164,7 +179,16 @@ namespace MPlot
                 Text = "一行 = 一种图框块。纸张双击单元格可改（支持 A0~A4、加长规格、自定义宽高）。\r\n"
                      + "「删除」列勾选后，点【确定/开始批打】会彻底从库中移除、不再显示（不可恢复）；取消勾选则不删。"
             };
+            FlowLayoutPanel tools = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom, Height = 38, FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false, Padding = new Padding(0, 2, 0, 0)
+            };
+            tools.Controls.Add(Ui.B("在图上标出已录范围", delegate { ShowRecordedRanges(); }, 0));
+            tools.Controls.Add(Ui.B("清掉标记", delegate { SheetOrderOverlay.Clear(); }, 0));
+            tools.Controls.Add(Ui.L("红框 = 已录图号/图名范围的图框，数字是库内顺序（不是打印顺序）", 0, 620));
             host.Controls.Add(_grid);
+            host.Controls.Add(tools);
             host.Controls.Add(hint);
             tp.Controls.Add(host);
             _tabs.TabPages.Add(tp);
@@ -195,6 +219,47 @@ namespace MPlot
             p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在「打印设置」里。", 0, 1000));
             tp.Controls.Add(p);
             _tabs.TabPages.Add(tp);
+        }
+
+        /// <summary>
+        /// 第四轮：把「已录图号/图名范围」的图框在图上临时标出来，用户不用逐个点开才知道录没录。
+        /// 只读块参照位置，不改图、不写库；关窗/下次框选自动清除。
+        /// </summary>
+        private void ShowRecordedRanges()
+        {
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
+                if (doc == null || doc.Database == null) { Ui.Warn("请先打开一张 DWG"); return; }
+                SyncFromGrid();
+                List<Extents2d> rects = new List<Extents2d>();
+                using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    BlockTable bt = tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead) as BlockTable;
+                    if (bt == null || !bt.Has(BlockTableRecord.ModelSpace)) return;
+                    BlockTableRecord btr = tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead)
+                        as BlockTableRecord;
+                    if (btr == null) return;
+                    foreach (ObjectId id in btr)
+                    {
+                        BlockReference br = tr.GetObject(id, OpenMode.ForRead) as BlockReference;
+                        if (br == null) continue;
+                        string name = AcadUtil.EffectiveBlockName(br, tr) ?? "";
+                        FrameEntry f = _lib.Frames.FirstOrDefault(x => !x.Deleted
+                            && string.Equals(x.BlockName, name, StringComparison.OrdinalIgnoreCase));
+                        if (f == null || (!f.HasDnAnchor && !f.HasTtAnchor)) continue;
+                        Extents3d? ex = AcadUtil.TryExtents(br);
+                        if (!ex.HasValue) continue;
+                        rects.Add(new Extents2d(ex.Value.MinPoint.X, ex.Value.MinPoint.Y,
+                                                ex.Value.MaxPoint.X, ex.Value.MaxPoint.Y));
+                    }
+                    tr.Commit();
+                }
+                SheetOrderOverlay.ShowRects(rects);
+                AcadUtil.Say("图上红框 = 已录图号/图名范围的图框（共 " + rects.Count
+                    + " 种块）；红框数字是图框库顺序，不是打印顺序。关掉本窗后标记自动清除。");
+            }
+            catch (Exception ex) { Logger.Warn("标出已录范围失败：" + ex.Message); }
         }
 
         private void PreviewAll()

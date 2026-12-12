@@ -58,9 +58,17 @@ namespace MPlot
             };
             return n;
         }
+        /// <summary>
+        /// 按钮。★ 第四轮：w &lt;= 0 时按文字自动宽度 —— 固定宽度在 125% DPI 下会把
+        /// 「定位图名/图号」「回图上看编号」截成半个词（真机截图反馈）。
+        /// 凡是需要完整文字的按钮一律传 0，不再手工估宽度。
+        /// </summary>
         public static Button B(string text, EventHandler click, int w = 100)
         {
-            Button b = new Button { Text = text, Width = w, Height = 30, Font = Font9 };
+            Button b = new Button { Text = text, Height = 30, Font = Font9,
+                Padding = new Padding(6, 0, 6, 0) };
+            if (w > 0) b.Width = w;
+            else { b.AutoSize = true; b.AutoSizeMode = AutoSizeMode.GrowAndShrink; b.MinimumSize = new Size(40, 30); }
             if (click != null) b.Click += click;
             return b;
         }
@@ -516,7 +524,10 @@ namespace MPlot
         public SettingsForm()
         {
             Text = "打印设置"; Font = Ui.Font9; StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(660, 720); MinimizeBox = false;
+            ClientSize = new Size(760, 720); MinimizeBox = false;
+            // ★ 第四轮：标签列宽统一按最长标签定（160px），不再让每一行各自估宽。
+            //   旧版 110/120px 在真机 125% 缩放下把「PDF 打印机/」「打印偏移 X/」「项目前缀 P」截断。
+            const int lw = 160;
             GlobalConfig c = GlobalConfig.Current;
 
             // ---- 日常控件 ----
@@ -580,9 +591,9 @@ namespace MPlot
 
             // ---- 日常区：第一次用的人只看这一段 ----
             p.Controls.Add(Ui.L("── 日常（这三项基本够用）──"));
-            p.Controls.Add(Ui.Row(Ui.L("输出位置", 110), _out, Ui.B("浏览", delegate { BrowseFolder(_out); }, 70)));
+            p.Controls.Add(Ui.Row(Ui.L("输出位置", lw), _out, Ui.B("浏览", delegate { BrowseFolder(_out); }, 70)));
             p.Controls.Add(Ui.L("留空 = 当前 DWG 同目录下的「PDF输出」文件夹", 0, 600));
-            p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", 110), _margin, _marginWarn));
+            p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", lw), _margin, _marginWarn));
             p.Controls.Add(Ui.L("纸张默认跟图框：A1 图框就打 A1，这里不用设。留白靠比例缩小实现，图框外框绝不外扩。", 0, 600));
             p.Controls.Add(Ui.Row(_merge, Ui.L("合集文件名"), _merged));
             p.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf", 0, 600));
@@ -593,35 +604,35 @@ namespace MPlot
             Panel adv = new Panel
             {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Width = 580, Visible = true, Padding = new Padding(0, 4, 0, 0)
+                Width = 720, Visible = true, Padding = new Padding(0, 4, 0, 0)
             };
             FlowLayoutPanel af = new FlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown, AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 580
+                AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 708
             };
             af.Controls.Add(Ui.L("── 打印参数 ──"));
-            af.Controls.Add(Ui.Row(Ui.L("PDF 打印机(PC3)", 120), _dev));
-            af.Controls.Add(Ui.Row(Ui.L("打印样式 CTB", 120), _ctb));
-            af.Controls.Add(Ui.Row(Ui.L("颜色输出", 120), _colorMode, Ui.L("快捷预设，选完可直接改 CTB")));
+            af.Controls.Add(Ui.Row(Ui.L("PDF 打印机(PC3)", lw), _dev));
+            af.Controls.Add(Ui.Row(Ui.L("打印样式 CTB", lw), _ctb));
+            af.Controls.Add(Ui.Row(Ui.L("颜色输出", lw), _colorMode, Ui.L("快捷预设，选完可直接改 CTB")));
             af.Controls.Add(Ui.Row(_styles, _lw, _center));
-            af.Controls.Add(Ui.Row(Ui.L("打印偏移 X/Y (mm)", 120), _ox, _oy, Ui.L("居中时偏移不生效，已自动禁用")));
-            af.Controls.Add(Ui.Row(Ui.L("出图比例", 120), _scale));
-            af.Controls.Add(Ui.Row(Ui.L("自定义比例", 120), Ui.L("分子"), _num, Ui.L("分母"), _den));
+            af.Controls.Add(Ui.Row(Ui.L("打印偏移 X/Y (mm)", lw), _ox, _oy, Ui.L("居中时偏移不生效，已自动禁用")));
+            af.Controls.Add(Ui.Row(Ui.L("出图比例", lw), _scale));
+            af.Controls.Add(Ui.Row(Ui.L("自定义比例", lw), Ui.L("分子"), _num, Ui.L("分母"), _den));
             af.Controls.Add(Ui.Row(_rot));
             af.Controls.Add(Ui.L("── 输出与合并 ──"));
             af.Controls.Add(Ui.Row(_overwrite, _bg));
-            af.Controls.Add(Ui.Row(Ui.L("Ghostscript", 110), _gs, Ui.B("浏览", delegate { BrowseExe(_gs); }, 70),
+            af.Controls.Add(Ui.Row(Ui.L("Ghostscript", lw), _gs, Ui.B("浏览", delegate { BrowseExe(_gs); }, 70),
                                   Ui.B("自动探测", delegate { DetectGs(); }, 90)));
-            af.Controls.Add(Ui.Row(Ui.L("合并通道", 110), _mergeMode));
+            af.Controls.Add(Ui.Row(Ui.L("合并通道", lw), _mergeMode));
             af.Controls.Add(Ui.Row(_keep));
             af.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。", 0, 560));
             af.Controls.Add(Ui.L("── 图纸目录 ──"));
-            af.Controls.Add(Ui.Row(Ui.L("排序方式", 110), _sort, _desc));
+            af.Controls.Add(Ui.Row(Ui.L("排序方式", lw), _sort, _desc));
             af.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
             af.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
             af.Controls.Add(Ui.L("── 命名 ──"));
-            af.Controls.Add(Ui.Row(Ui.L("项目前缀 P", 110), _prefix, Ui.L("日期格式 D"), _date));
+            af.Controls.Add(Ui.Row(Ui.L("项目前缀 P", lw), _prefix, Ui.L("日期格式 D"), _date));
             af.Controls.Add(Ui.L("── 辅助 ──"));
             af.Controls.Add(Ui.Row(
                 Ui.B("辅助功能…", delegate { using (ToolsForm t = new ToolsForm()) t.ShowDialog(this); }, 120),
@@ -640,6 +651,17 @@ namespace MPlot
             b.Controls.Add(Ui.B("保存", delegate { Save(); }));
             b.Controls.Add(Ui.B("取消", delegate { Close(); }));
             Controls.Add(p); Controls.Add(b);
+            // 用户拉宽/缩窄窗口时两栏内容跟着变，右侧不再留固定 580px 的灰色空区。
+            Resize += delegate
+            {
+                try
+                {
+                    int w = Math.Max(600, ClientSize.Width - 40);
+                    adv.Width = w;
+                    af.Width = w - 12;
+                }
+                catch { }
+            };
         }
 
         /// <summary>留白软上限提示：超过 20mm 图纸会明显缩小，提醒但不禁止。</summary>
