@@ -181,9 +181,9 @@ namespace MPlot
             TabPage tp = new TabPage("目录 / 输出 / 合并设置") { Padding = new Padding(10) };
 
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true };
-            p.Controls.Add(Ui.L("排序、输出目录、图纸目录（CSV / DWG 表格）、PDF 合并、命名前缀这些全局设置，"));
-            p.Controls.Add(Ui.L("统一在「打印设置」里改（日常三项在最上面，其余在「高级」里），这里不重复维护。"));
-            p.Controls.Add(Ui.L("点下面的按钮直接打开设置窗口（改完立即生效，图框库本身不受影响）。"));
+            p.Controls.Add(Ui.L("排序、输出目录、图纸目录（CSV / DWG 表格）、PDF 合并、命名前缀这些全局设置，", 0, 1000));
+            p.Controls.Add(Ui.L("统一在「打印设置」里改（日常三项在最上面，其余在「高级」里），这里不重复维护。", 0, 1000));
+            p.Controls.Add(Ui.L("点下面的按钮直接打开设置窗口（改完立即生效，图框库本身不受影响）。", 0, 1000));
             p.Controls.Add(Ui.Row(
                 Ui.B("打开「打印设置」", delegate
                 {
@@ -191,8 +191,8 @@ namespace MPlot
                         s.ShowDialog(this);
                 }, 150)));
             p.Controls.Add(Ui.L(""));
-            p.Controls.Add(Ui.L("说明：图框信息录入页只管「哪一种图框、什么纸张、怎么命名」；"));
-            p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在「打印设置」里。"));
+            p.Controls.Add(Ui.L("说明：图框信息录入页只管「哪一种图框、什么纸张、怎么命名」；", 0, 1000));
+            p.Controls.Add(Ui.L("其余所有全局行为（输出位置、合并、目录、打印参数）都在「打印设置」里。", 0, 1000));
             tp.Controls.Add(p);
             _tabs.TabPages.Add(tp);
         }
@@ -241,17 +241,17 @@ namespace MPlot
 
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true };
             p.Controls.Add(Ui.L("── 项目 / 命名 ──"));
-            p.Controls.Add(Ui.L("项目名称在窗口顶部填写（与整个图框库一起导出导入）"));
+            p.Controls.Add(Ui.L("项目名称在窗口顶部填写（与整个图框库一起导出导入）", 0, 1000));
             p.Controls.Add(Ui.Row(Ui.L("项目前缀 P", 110), _prefix, Ui.L("日期格式 D"), _date));
             p.Controls.Add(Ui.L("── 文件命名符号映射（可增删改）──"));
             p.Controls.Add(_tokenGrid);
-            p.Controls.Add(Ui.L("模板按 _ 分段，整段等于某符号就替换成对应字段；空值整段丢弃，不留空下划线。"));
-            p.Controls.Add(Ui.L("也支持花括号写法，例如 {A}-{C}({B})、{P}_{N}_{C}。"));
+            p.Controls.Add(Ui.L("模板按 _ 分段，整段等于某符号就替换成对应字段；空值整段丢弃，不留空下划线。", 0, 1000));
+            p.Controls.Add(Ui.L("也支持花括号写法，例如 {A}-{C}({B})、{P}_{N}_{C}。", 0, 1000));
             p.Controls.Add(Ui.L("── 扫描 / 识别 ──"));
             p.Controls.Add(Ui.Row(_scanPs, _scanXref));
             p.Controls.Add(Ui.Row(_rectFallback, _textFallback));
             p.Controls.Add(Ui.Row(Ui.L("图框属性读取", 150), _attrMode));
-            p.Controls.Add(Ui.L("天正动态图框切换可见性后，图面显示的常不是 ATTRIB 存储值；默认读显示文本（动态参数优先、隐藏属性不读、同 Tag 按策略取一条）。切到原始值时，不读动态参数、不过滤隐藏属性。"));
+            p.Controls.Add(Ui.L("天正动态图框切换可见性后，图面显示的常不是 ATTRIB 存储值；默认读显示文本（动态参数优先、隐藏属性不读、同 Tag 按策略取一条）。切到原始值时，不读动态参数、不过滤隐藏属性。", 0, 1000));
             p.Controls.Add(Ui.Row(Ui.L("嵌套图框去重阈值", 150), _iou));
             p.Controls.Add(Ui.Row(Ui.L("四边留白 mm", 150), _margin, Ui.L("纸张不变、内容缩小留白；0=贴边"), _mmPerUnit));
             p.Controls.Add(Ui.Row(_bgPlot));
@@ -261,7 +261,7 @@ namespace MPlot
                 Ui.B("打开配置目录", delegate { try { System.Diagnostics.Process.Start(FrameLibrary.EnsureDir()); } catch { } }, 130),
                 Ui.B("查看日志", delegate { try { if (File.Exists(Logger.SessionFile)) System.Diagnostics.Process.Start(Logger.SessionFile); } catch { } }, 100),
                 Ui.B("重置为默认库", delegate { ResetLibrary(); }, 130)));
-            p.Controls.Add(Ui.L("图框库存 %APPDATA%\\MPlot\\frames.json；【导出设置 / 导入设置】可整包复制到别的项目复用。"));
+            p.Controls.Add(Ui.L("图框库存 %APPDATA%\\MPlot\\frames.json；【导出设置 / 导入设置】可整包复制到别的项目复用。", 0, 1000));
             tp.Controls.Add(p);
             _tabs.TabPages.Add(tp);
         }
@@ -917,7 +917,7 @@ namespace MPlot
                 lb.Items.Add(fe);
             FrameEntry picked = null;
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(10) };
-            p.Controls.Add(Ui.L("选一个已录图框，复制它的全部配置（块名会保留，记得改）："));
+            p.Controls.Add(Ui.L("选一个已录图框，复制它的全部配置（块名会保留，记得改）：", 0, 1000));
             p.Controls.Add(lb);
             FlowLayoutPanel b = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
             b.Controls.Add(Ui.B("取消", delegate { f.Close(); }, 80));

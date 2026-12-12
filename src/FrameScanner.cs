@@ -57,6 +57,12 @@ namespace MPlot
         /// 清单里必须标红提醒（可能误收设备块/家具块），用户删行即可。
         /// </summary>
         public bool UnknownFrame { get; set; }
+        /// <summary>
+        /// ★ 第二轮：这一行的图号/图名是用户在清单里手工改过的。
+        /// 「定位图名/图号」批量重读同块名行时必须跳过这些行，绝不覆盖人工输入。
+        /// </summary>
+        public bool ManualDrawNo { get; set; }
+        public bool ManualTitle { get; set; }
         /// <summary>★ 第三批：通用型的布局标签顺序（Layout.TabOrder），出图顺序按它排而不是按名字。</summary>
         public int LayoutTabOrder { get; set; }
     }

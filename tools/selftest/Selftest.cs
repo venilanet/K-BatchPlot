@@ -35,6 +35,9 @@ namespace MPlot
         public string Error { get; set; }
         /// <summary>★ 第三批：块名不在图框库、靠「像图框」判据自动收进来的行（清单标红）。</summary>
         public bool UnknownFrame { get; set; }
+        /// <summary>★ 第二轮：图号/图名被用户手工改过（批量重读时必须跳过）。</summary>
+        public bool ManualDrawNo { get; set; }
+        public bool ManualTitle { get; set; }
         /// <summary>★ 第三批：通用型布局标签顺序（Layout.TabOrder）。</summary>
         public int LayoutTabOrder { get; set; }
     }

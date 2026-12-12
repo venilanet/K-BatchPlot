@@ -17,10 +17,19 @@ namespace MPlot
     {
         public static readonly Font Font9 = new Font("Microsoft YaHei", 9F);
 
-        public static Label L(string text, int w = 0)
+        /// <summary>
+        /// 文本标签。
+        /// w &gt; 0     = 固定宽度、单行不换行（用于「图号」「纸张」这类短标题）。
+        /// maxWidth &gt; 0 = 自动换行 + 自动撑高，最大宽度卡在 maxWidth（用于长说明）。
+        /// 两者都不给 = 完全 AutoSize，长说明会一路拉成一行、溢出压住下面的控件
+        /// （2026-12-12 第二轮真机反馈的「高级里压字」就是这么来的）。
+        /// 长说明一律走 maxWidth，不要再用「AutoSize 且不设上限」。
+        /// </summary>
+        public static Label L(string text, int w = 0, int maxWidth = 0)
         {
             Label l = new Label { Text = text, AutoSize = w == 0, Font = Font9, Padding = new Padding(0, 6, 4, 0) };
-            if (w > 0) { l.AutoSize = false; l.Width = w; }
+            if (maxWidth > 0) { l.AutoSize = true; l.MaximumSize = new Size(maxWidth, 0); }
+            else if (w > 0) { l.AutoSize = false; l.Width = w; }
             return l;
         }
         public static TextBox T(string value, int w = 160)
@@ -394,7 +403,7 @@ namespace MPlot
         public SettingsForm()
         {
             Text = "打印设置"; Font = Ui.Font9; StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(620, 520); MinimizeBox = false;
+            ClientSize = new Size(660, 720); MinimizeBox = false;
             GlobalConfig c = GlobalConfig.Current;
 
             // ---- 日常控件 ----
@@ -459,18 +468,19 @@ namespace MPlot
             // ---- 日常区：第一次用的人只看这一段 ----
             p.Controls.Add(Ui.L("── 日常（这三项基本够用）──"));
             p.Controls.Add(Ui.Row(Ui.L("输出位置", 110), _out, Ui.B("浏览", delegate { BrowseFolder(_out); }, 70)));
-            p.Controls.Add(Ui.L("留空 = 当前 DWG 同目录下的「PDF输出」文件夹"));
+            p.Controls.Add(Ui.L("留空 = 当前 DWG 同目录下的「PDF输出」文件夹", 0, 600));
             p.Controls.Add(Ui.Row(Ui.L("四边留白 (mm)", 110), _margin, _marginWarn));
-            p.Controls.Add(Ui.L("纸张默认跟图框：A1 图框就打 A1，这里不用设。留白靠比例缩小实现，图框外框绝不外扩。"));
+            p.Controls.Add(Ui.L("纸张默认跟图框：A1 图框就打 A1，这里不用设。留白靠比例缩小实现，图框外框绝不外扩。", 0, 600));
             p.Controls.Add(Ui.Row(_merge, Ui.L("合集文件名"), _merged));
-            p.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf"));
+            p.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf", 0, 600));
 
-            // ---- 高级区：默认折叠 ----
-            Button advBtn = Ui.B("高级…", null, 90);
+            // ---- 高级区：★ 第二轮按用户要求默认展开（原话「高级里面的还是不用隐藏吧」）----
+            //   每次打开都默认展开，用户可手动收起；不记忆上次状态，免得收起后再也找不到。
+            Button advBtn = Ui.B("收起高级", null, 90);
             Panel adv = new Panel
             {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Width = 580, Visible = false, Padding = new Padding(0, 4, 0, 0)
+                Width = 580, Visible = true, Padding = new Padding(0, 4, 0, 0)
             };
             FlowLayoutPanel af = new FlowLayoutPanel
             {
@@ -492,7 +502,7 @@ namespace MPlot
                                   Ui.B("自动探测", delegate { DetectGs(); }, 90)));
             af.Controls.Add(Ui.Row(Ui.L("合并通道", 110), _mergeMode));
             af.Controls.Add(Ui.Row(_keep));
-            af.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。"));
+            af.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。", 0, 560));
             af.Controls.Add(Ui.L("── 图纸目录 ──"));
             af.Controls.Add(Ui.Row(Ui.L("排序方式", 110), _sort, _desc));
             af.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
@@ -508,9 +518,9 @@ namespace MPlot
             advBtn.Click += delegate
             {
                 adv.Visible = !adv.Visible;
-                advBtn.Text = adv.Visible ? "收起高级" : "高级…";
+                advBtn.Text = adv.Visible ? "收起高级" : "展开高级";
             };
-            p.Controls.Add(Ui.Row(advBtn, Ui.L("打印机、CTB、比例、合并通道、目录、命名等不常用设置在这里。", 420)));
+            p.Controls.Add(Ui.Row(advBtn, Ui.L("打印机、CTB、比例、合并通道、目录、命名等不常用设置在这里。", 0, 400)));
             p.Controls.Add(adv);
 
             FlowLayoutPanel b = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6) };
@@ -738,7 +748,7 @@ namespace MPlot
             p.Controls.Add(Ui.Row(
                 Ui.B("刷新设备/纸张缓存", delegate { PaperMatcher.InvalidateCache(); Ui.Info("已刷新"); }, 160),
                 Ui.B("清理临时响应文件", delegate { CleanTemp(); }, 150)));
-            p.Controls.Add(Ui.L("说明：以上操作均为只读取/只生成本地文件，不会删除任何 PDF 或图纸对象。"));
+            p.Controls.Add(Ui.L("说明：以上操作均为只读取/只生成本地文件，不会删除任何 PDF 或图纸对象。", 0, 550));
             p.Controls.Add(_out);
             Controls.Add(p);
         }
@@ -850,8 +860,8 @@ namespace MPlot
             FlowLayoutPanel p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, Padding = new Padding(12) };
             p.Controls.Add(Ui.Row(Ui.L("规格", 70), _preset));
             p.Controls.Add(Ui.Row(Ui.L("宽 mm", 70), _w, Ui.L("高 mm"), _h));
-            p.Controls.Add(Ui.L("加长规格按 GB/T 14689：沿长边按短边 1/4 递增。"));
-            p.Controls.Add(Ui.L("自定义尺寸若在 PC3 里不存在，会选最接近的大一号纸，比例仍按标称尺寸反算。"));
+            p.Controls.Add(Ui.L("加长规格按 GB/T 14689：沿长边按短边 1/4 递增。", 0, 380));
+            p.Controls.Add(Ui.L("自定义尺寸若在 PC3 里不存在，会选最接近的大一号纸，比例仍按标称尺寸反算。", 0, 380));
             FlowLayoutPanel b = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6) };
             b.Controls.Add(Ui.B("确定", delegate { Accept(); }));
             b.Controls.Add(Ui.B("取消", delegate { Close(); }));
@@ -937,7 +947,7 @@ namespace MPlot
 
             FlowLayoutPanel p = new FlowLayoutPanel
             { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(10) };
-            p.Controls.Add(Ui.L("① 选纸张（默认 A3）与比例后，点【在图上框选范围】。可连续框多个，每个回车确认一个，全部框完再按回车结束；框完会显示红框+顺序数字，点【图面编号】可回图上核对。"));
+            p.Controls.Add(Ui.L("① 选纸张（默认 A3）与比例后，点【在图上框选范围】。可连续框多个，每个回车确认一个，全部框完再按回车结束；框完会显示红框+顺序数字，点【图面编号】可回图上核对。", 0, 820));
             p.Controls.Add(Ui.Row(Ui.L("纸张", 60), _paper, Ui.L("宽mm"), _w, Ui.L("高mm"), _h,
                                   Ui.L("比例"), Ui.L(ScaleLabel(), 220)));
             p.Controls.Add(Ui.Row(Ui.B("在图上框选范围（可连续）", delegate { PickRanges(); }, 220),

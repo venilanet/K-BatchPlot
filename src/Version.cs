@@ -9,8 +9,8 @@ namespace MPlot
     /// </summary>
     public static class AppVersion
     {
-        /// <summary>语义化版本号：三批审计改造（不再打错图 / 不再丢文件 / 简单易用）完成后升到 3.0.0。</summary>
-        public const string Version = "3.0.0";
+        /// <summary>语义化版本号：3.0.0 = 三批审计改造；3.1.0 = 第二轮真机反馈（先框选 / 即时红框 / 预览入口 / 定位校准）。</summary>
+        public const string Version = "3.1.0";
 
         /// <summary>发布日期（发布前手动更新）。</summary>
         public const string BuildDate = "2026-12-12";

@@ -13,6 +13,9 @@ using Extents2d = Autodesk.AutoCAD.DatabaseServices.Extents2d;
 // 会和 WinForms 的 FlowDirection 冲突（CS0104；2026-11-19 真机编译已踩过一次）。
 // 需要的类型用别名逐个引（Extents2d / ObjectId）。
 using ObjectId = Autodesk.AutoCAD.DatabaseServices.ObjectId;
+using Transaction = Autodesk.AutoCAD.DatabaseServices.Transaction;
+using BlockReference = Autodesk.AutoCAD.DatabaseServices.BlockReference;
+using OpenMode = Autodesk.AutoCAD.DatabaseServices.OpenMode;
 using AcCore = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace MPlot
@@ -44,8 +47,13 @@ namespace MPlot
         private readonly CheckBox _mergePdf;
         private readonly TextBox _mergedName;
         private HashSet<int> _errorRows = new HashSet<int>();
+        // ★ 第二轮：预览生成期间拒绝重入（生成时禁用按钮 + 标志位，绝不 DoEvents 重入）。
+        private bool _previewing;
+        private readonly List<string> _previewTemp = new List<string>();
 
         public bool Confirmed { get; private set;}
+        /// <summary>★ 第二轮：用户在清单里点了「重新框选」——外层要关掉本轮、回图上重框再扫，不用取消重来。</summary>
+        public bool ReselectRequested { get; private set; }
         public List<SheetItem> Items { get { return _items;}}
         /// <summary>本页勾选的合并开关与合集文件名（已做文件名清洗，直接写回配置即可）。</summary>
         public bool MergePdf { get { return _mergePdf != null && _mergePdf.Checked; } }
@@ -67,7 +75,7 @@ namespace MPlot
 
             // ★ 第三批：日常只留一句话。原来的两大段说明把第一次用的人淹没了，
             //   而且大部分在讲「高级」里才有的功能。详细说明挪到「高级」面板展开后可见。
-            _hint = Ui.L("图上已标出红框与顺序号，没编号的图框=本次没选中。核对无误点右下角「导出 PDF」；点行内「预览」看效果，Delete 删行，上移/下移改顺序。其余工具都在「高级」里。", 0);
+            _hint = Ui.L("图上已标出红框与顺序号，没编号的图框=本次没选中。核对无误点右下角「导出 PDF」；「预览选中 / 预览全部」看打印效果，「回图上看编号」回图上核对，「定位图名/图号」校准读错的行，Delete 删行，上移/下移改顺序，框错了点「重新框选」。", 0);
             // ★ 提示文字很长：必须让它按宽度自动换行并自动撑高。
             //   旧代码用固定宽度 900 + AutoSize=false，Label 高度只有一行，第二行文字直接压在下面
             //   那一排按钮上（2026-12-12 真机截图反馈的「压字」）。
@@ -150,25 +158,26 @@ namespace MPlot
             };
             top.Controls.Add(_hint);
 
-            // ★ 第三批：日常只露「预览 / 删行 / 改顺序 / 导出」（预览与删行在行内，上移下移在下面这一行），
-            //   筛选、排序、批量纸张、比例、命名、定位、点选、重排、统计、CSV、编号、管理图框库
-            //   全部收进默认折叠的「高级」面板——第一次用的人不该先面对 17 个按钮。
+            // ★ 第二轮：用户明确「高级里面的还是不用隐藏吧」——默认展开，按钮初始就是「收起高级」。
+            //   每次打开都默认展开（不记上次状态，避免有人收起后再也找不到），用户可手动收起。
             Button advBtn = null;
             Panel adv = new Panel
             {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Width = 1090, Visible = false, Padding = new Padding(0, 4, 0, 0)
+                Width = 1090, Visible = true, Padding = new Padding(0, 4, 0, 0)
             };
             FlowLayoutPanel advFlow = new FlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown, AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 1090
             };
-            advFlow.Controls.Add(Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」会按这行的纸张/比例打一份临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红；块名不在图框库、靠「像图框」自动收进来的行会标橙色并写明来源，误收的删掉即可。", 0));
+            // ★ 长说明必须限宽换行：旧代码 Ui.L(长文, 0) = AutoSize 且无上限，整段拉成一行溢出，
+            //   压住下面「筛选/排序」那一排控件（真机截图反馈的「高级里压字」）。走 maxWidth 自动换行撑高。
+            advFlow.Controls.Add(Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」或顶部「预览全部」会按这行的纸张/比例打临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红；块名不在图框库、靠「像图框」自动收进来的行会标橙色并写明来源，误收的删掉即可。", 0, 1060));
             advFlow.Controls.Add(Ui.Row(
             Ui.L("筛选", 40), _filter,
             Ui.L("排序", 40), _sort,
-            Ui.L("「异常图纸」= 导出前检查会报错的行（文件名/窗口/尺寸/纸张/比例问题）", 420)));
+            Ui.L("「异常图纸」= 导出前检查会报错的行（文件名/窗口/尺寸/纸张/比例问题）", 0, 620)));
             advFlow.Controls.Add(Ui.Row(
             Ui.L("批量设置纸张", 96), _paper,
             Ui.L("比例分母(0=自动)", 120), _den,
@@ -183,24 +192,30 @@ namespace MPlot
             Ui.B("清空清单", delegate { ClearList();}, 96),
             Ui.B("纸张统计", delegate { ShowStat();}, 96),
             Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
-            Ui.B("图面编号", delegate { ShowOrderMarks();}, 96),
             Ui.B("清编号", delegate { SheetOrderOverlay.Clear();}, 76),
             Ui.B("管理图框库", delegate { ManageLibrary();}, 110),
-            Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改。", 300)));
+            Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改。「回图上看编号」「定位图名/图号」已移到上面日常行。", 0, 1000)));
             adv.Controls.Add(advFlow);
 
-            advBtn = Ui.B("高级…", null, 90);
+            advBtn = Ui.B("收起高级", null, 90);
             advBtn.Click += delegate
             {
                 adv.Visible = !adv.Visible;
-                advBtn.Text = adv.Visible ? "收起高级" : "高级…";
+                advBtn.Text = adv.Visible ? "收起高级" : "展开高级";
             };
-            // 日常行：只放「改顺序」和「高级」开关。
+            // ★ 第二轮：日常行按用户实际用法排 ——
+            //   预览（选中/全部）、回图上看编号、定位图名图号、重新框选，全部放在这一行，
+            //   不再藏进折叠的高级里（用户原话：打印预览找不到了、不知道选了哪些、指南入口太远）。
             top.Controls.Add(Ui.Row(
-            Ui.B("上移", delegate { MoveRow(-1);}, 70),
-            Ui.B("下移", delegate { MoveRow(1);}, 70),
+            Ui.B("上移", delegate { MoveRow(-1);}, 64),
+            Ui.B("下移", delegate { MoveRow(1);}, 64),
+            Ui.B("预览选中", delegate { PreviewSelected();}, 92),
+            Ui.B("预览全部", delegate { PreviewAll();}, 92),
+            Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 118),
+            Ui.B("定位图名/图号", delegate { LocateFields();}, 126),
+            Ui.B("重新框选", delegate { Reselect();}, 92),
             advBtn,
-            Ui.L("选中多行再点上移/下移可整批移动。", 320)));
+            Ui.L("选中多行再点上移/下移可整批移动。", 220)));
             top.Controls.Add(adv);
 
             _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
@@ -245,6 +260,12 @@ namespace MPlot
             {
                 try { SheetOrderOverlay.Clear(); } catch { }
                 try { AcadUtil.ClearHighlight(); } catch { }
+                // ★ 第二轮：预览临时文件关清单即清理（正被阅读器占用时删不掉就留着，不报错）。
+                foreach (string p in _previewTemp)
+                {
+                    try { if (File.Exists(p)) File.Delete(p); } catch { }
+                }
+                _previewTemp.Clear();
             };
             RefreshGrid();
         }
@@ -307,6 +328,21 @@ namespace MPlot
             _grid.Columns["cPaper"].ReadOnly = false;
             _grid.Columns["cDen"].ReadOnly = false;
             _grid.Columns["cFile"].ReadOnly = false;
+        }
+
+        /// <summary>
+        /// 把 MetaSource 长串压成 2-4 个字，塞进「状态」列（列宽只有 76）。
+        /// 顺序有意义：先认最可靠、最能说明「这行值是怎么来的」的那一种。
+        /// </summary>
+        private static string ShortSource(string metaSource)
+        {
+            string m = metaSource ?? "";
+            if (m.IndexOf("区域校准") >= 0) return "区域校准";
+            if (m.IndexOf("标题栏") >= 0) return "标题栏";
+            if (m.IndexOf("动态") >= 0) return "动态值";
+            if (m.IndexOf("属性") >= 0) return "属性";
+            if (m.IndexOf("自动") >= 0) return "自动识别";
+            return "";
         }
 
         /// <summary>纸张列显示实际尺寸：预设只显示名称，自定义显示「自定义 宽×高mm」。</summary>
@@ -439,7 +475,10 @@ namespace MPlot
                 PaperPresetName(s),
                 ScaleText(s),
                 string.IsNullOrEmpty(s.FileStem)? "": Naming.FullFileName(s),
-                SheetStatusNames.Text(s.Status),
+                // ★ 第二轮：未导出时状态列显示「图号图名是从哪来的」（属性/标题栏/区域校准…），
+                //   用户一眼知道哪几行是猜的、该点「定位图名/图号」；导出后照常显示成功/失败。
+                (s.Status == SheetStatus.Pending && ShortSource(s.MetaSource).Length > 0)
+                    ? ShortSource(s.MetaSource) : SheetStatusNames.Text(s.Status),
                 OrientText(s),
                 "删");
                 DataGridViewRow row = _grid.Rows[ri];
@@ -458,6 +497,20 @@ namespace MPlot
                 {
                     row.DefaultCellStyle.BackColor = Color.FromArgb(255, 244, 214);
                     row.Cells[C_NO].ToolTipText = "块名不在图框库，按实测尺寸自动识别（" + (s.MetaSource ?? "") + "）";
+                }
+                // ★ 第二轮：图号可能是猜的 —— 图号为空、或取值来自标题栏文字/自动识别。
+                //   把「图号」格标出来并给提示，用户就知道该选中这一行点「定位图名/图号」校准。
+                string mSrc = s.MetaSource ?? "";
+                bool guessedDn = string.IsNullOrEmpty((s.DrawNo ?? "").Trim())
+                              || mSrc.IndexOf("标题栏") >= 0
+                              || mSrc.IndexOf("自动") >= 0;
+                row.Cells[C_STATUS].ToolTipText = mSrc.Length == 0 ? "没读到来源" : "图号/图名来源：" + mSrc;
+                if (guessedDn && !s.ManualDrawNo)
+                {
+                    row.Cells[C_DN].Style.BackColor = Color.FromArgb(255, 235, 235);
+                    row.Cells[C_DN].ToolTipText = "图号是猜的或没读到（来源："
+                        + (mSrc.Length == 0 ? "未读到" : mSrc)
+                        + "）。选中这一行 → 点顶部「定位图名/图号」框一下即可校准。";
                 }
             }
             ComputeErrorRows();
@@ -650,6 +703,21 @@ namespace MPlot
         private void OnCellEndEdit(DataGridViewCellEventArgs e)
         {
             if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
+            // ★ 第二轮：记住「这一行的图号/图名是人工改的」，供「定位图名/图号」批量重读时跳过。
+            //   必须在 SyncRow（把格子值写回对象）之前比较，否则永远相等、记不下来。
+            if (e.ColumnIndex == C_DN || e.ColumnIndex == C_TITLE)
+            {
+                SheetItem s0 = _items[e.RowIndex];
+                string now = Cell(_grid.Rows[e.RowIndex], e.ColumnIndex);
+                if (e.ColumnIndex == C_DN)
+                {
+                    if (!string.Equals(now, s0.DrawNo ?? "", StringComparison.Ordinal)) s0.ManualDrawNo = true;
+                }
+                else
+                {
+                    if (!string.Equals(now, s0.Title ?? "", StringComparison.Ordinal)) s0.ManualTitle = true;
+                }
+            }
             SyncRow(e.RowIndex);
             if (e.ColumnIndex == C_DEN) SyncScaleCell(e.RowIndex);
         }
@@ -1053,6 +1121,355 @@ namespace MPlot
                 AcadUtil.Say("预览 PDF 已打开：" + caption + "（临时文件，不影响正式导出）");
             }
             RefreshGrid();
+        }
+
+        // ================================================================ 第二轮：重新框选 / 预览 / 定位校准
+        /// <summary>
+        /// 「重新框选」：关掉清单回图上重框，外层会再跑一轮框选+扫描。
+        /// 不丢图框库、不丢设置；清单里的本次改动会重建（先问一句）。
+        /// </summary>
+        private void Reselect()
+        {
+            if (_items.Count > 0)
+            {
+                DialogResult r = MessageBox.Show(
+                    "重新框选会按新范围重新扫描，当前清单（" + _items.Count + " 张）里改过的图号/纸张/删行会重建。\r\n\r\n继续吗？",
+                    "重新框选", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) return;
+            }
+            try { _grid.EndEdit(); } catch { }
+            ReselectRequested = true;
+            Confirmed = false;
+            Close();
+        }
+
+        /// <summary>预览选中：把选中的行（可多选）按各自纸张/比例出临时 PDF，合成一本打开。</summary>
+        private void PreviewSelected()
+        {
+            List<int> idx = SelectedIndices();
+            if (idx.Count == 0) { Ui.Warn("请先选中要预览的行（按住 Ctrl 可多选）"); return; }
+            PreviewMany(idx, "预览选中");
+        }
+
+        /// <summary>预览全部：按清单顺序把全部图纸出成一本临时 PDF 打开翻看。</summary>
+        private void PreviewAll()
+        {
+            if (_items.Count == 0) { Ui.Warn("清单为空，没有可预览的图纸"); return; }
+            List<int> all = new List<int>();
+            for (int i = 0; i < _items.Count; i++) all.Add(i);
+            PreviewMany(all, "预览全部");
+        }
+
+        /// <summary>
+        /// 逐张出临时 PDF 再合成一本打开。
+        /// ★ 与正式导出共用 BatchEngine.BuildSinglePreviewRequest + Plotter.RenderPreviewPdf，
+        ///   纸张/比例/留白/方向/样式完全同一套，预览所见 = 导出所得。
+        /// ★ 纸张边就是 PDF 页边：图框是否布满、边线有没有被裁、留白多少，直接看页面即可。
+        /// ★ 某张失败不静默跳过：逐张列明「第几张 图号 图名：原因」，成功的照常出。
+        /// ★ 生成期间不 DoEvents（不给重入机会），只刷新统计文字提示进度。
+        /// </summary>
+        private void PreviewMany(List<int> rows, string title)
+        {
+            if (_previewing) return;
+            if (AcadUtil.Ed == null) { Ui.Warn("没有打开的图纸"); return; }
+            _previewing = true;
+            string oldStat = _stat.Text;
+            try
+            {
+                try { _grid.EndEdit(); } catch { }
+                for (int i = 0; i < _items.Count; i++) SyncRow(i);
+
+                List<string> pdfs = new List<string>();
+                List<string> failed = new List<string>();
+                Cursor = Cursors.WaitCursor;
+                for (int k = 0; k < rows.Count; k++)
+                {
+                    int i = rows[k];
+                    if (i < 0 || i >= _items.Count) continue;
+                    SheetItem s = _items[i];
+                    _stat.Text = title + "：正在生成第 " + (k + 1) + " / " + rows.Count + " 张…";
+                    try { _stat.Refresh(); } catch { }
+                    string err = "", pdf = "";
+                    try
+                    {
+                        PlotRequest req = BatchEngine.BuildSinglePreviewRequest(s, _cfg);
+                        if (req == null) err = "打印请求为空";
+                        else pdf = Plotter.RenderPreviewPdf(req, out err);
+                    }
+                    catch (Exception ex) { err = ex.Message; }
+                    if (string.IsNullOrEmpty(pdf))
+                        failed.Add("第 " + (i + 1) + " 张 " + ((s.DrawNo ?? "") + " " + (s.Title ?? "")).Trim() + "：" + err);
+                    else { pdfs.Add(pdf); _previewTemp.Add(pdf); }
+                }
+                _stat.Text = title + "：已生成 " + pdfs.Count + " 张" + (failed.Count > 0 ? "，失败 " + failed.Count + " 张" : "") + "…";
+                try { _stat.Refresh(); } catch { }
+
+                if (pdfs.Count == 0)
+                {
+                    Ui.Warn(title + " 全部失败，没有可打开的文件。\r\n\r\n" + string.Join("\r\n", failed.ToArray()));
+                    return;
+                }
+
+                string openPath = pdfs[0];
+                if (pdfs.Count > 1)
+                {
+                    string dir = Path.Combine(Path.GetTempPath(), "MPlotPrintPreview");
+                    try { Directory.CreateDirectory(dir); } catch { }
+                    string merged = Path.Combine(dir, "preview_" + DateTime.Now.ToString("yyyyMMdd_HHmmss")
+                        + "_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".pdf");
+                    string merr = "";
+                    bool ok = false;
+                    try { ok = BuiltInPdfMerge.Merge(pdfs, merged, out merr); }
+                    catch (Exception ex) { merr = ex.Message; }
+                    if (ok && File.Exists(merged)) { openPath = merged; _previewTemp.Add(merged); }
+                    else
+                    {
+                        Ui.Warn("预览合成一本失败，先打开第一张。\r\n原因：" + merr
+                            + "\r\n\r\n各张临时 PDF 都已生成，位置：\r\n" + Path.GetDirectoryName(pdfs[0]));
+                    }
+                }
+
+                string openErr = "";
+                if (!Plotter.OpenWithDefaultApp(openPath, out openErr))
+                    Ui.Warn("预览 PDF 已生成，但没能自动打开：\r\n" + openErr + "\r\n\r\n文件位置：\r\n" + openPath);
+                else
+                    AcadUtil.Say(title + "：已生成 " + pdfs.Count + " 张" + (pdfs.Count > 1 ? "（合成一本）" : "") + "，已打开。临时文件，不影响正式导出。");
+
+                if (failed.Count > 0)
+                    MessageBox.Show("以下 " + failed.Count + " 张预览失败（其余 " + pdfs.Count + " 张已生成）：\r\n\r\n"
+                                    + string.Join("\r\n", failed.ToArray()),
+                                    title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                _previewing = false;
+                Cursor = Cursors.Default;
+                _stat.Text = oldStat;
+                UpdateStat();
+            }
+        }
+
+        /// <summary>
+        /// 「定位图名/图号」——图名或图号读错时的直达校准（第二轮新增）。
+        ///
+        /// 为什么需要：自动识别进来的图框，图号/图名常常是按 Tag 猜的，猜错只能手改文字，
+        /// 或者进「管理图框库」重录再全图重扫（那还会覆盖手工修改）。这里给一条最短路径：
+        ///   选中读错的那行 → 点本按钮 → 回图上先框「图号」范围、再框「图名」范围
+        ///   → 读到的文字当场给你确认（不对可重框）→ 存成该块名的区域与锚点
+        ///   → 只重读清单里同块名的行，不重扫全图、不丢删行/排序/纸张修改。
+        /// 坐标按块局部包围盒归一化（P0-6 逆变换），旋转/镜像图框同样正确。未知块会新建库条目入库。
+        /// 手工改过图号/图名的行不覆盖，并报「跳过几行」。
+        /// </summary>
+        private void LocateFields()
+        {
+            if (AcadUtil.Ed == null) { Ui.Warn("没有打开的图纸"); return; }
+            List<int> idx = SelectedIndices();
+            if (idx.Count != 1)
+            {
+                Ui.Warn(idx.Count == 0 ? "请先选中要校准的那一行" : "请只选中 1 行（图名/图号读错的那行），再点本按钮");
+                return;
+            }
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+
+            int row = idx[0];
+            SheetItem s = _items[row];
+            if (s.BlockId.IsNull)
+            {
+                Ui.Warn("这一行不是图框块（矩形兜底或手动框选进来的），没有块可以定位。\r\n请直接双击「图号」「图名」单元格改文字。");
+                return;
+            }
+            var doc = AcCore.DocumentManager.MdiActiveDocument;
+            if (doc == null) { Ui.Warn("没有打开的图纸"); return; }
+
+            FrameScanner.FrameGeom geom = null;
+            ObjectId ownerBtr = ObjectId.Null;
+            string blockName = s.BlockName ?? "";
+            using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+            {
+                try
+                {
+                    BlockReference br = tr.GetObject(s.BlockId, OpenMode.ForRead) as BlockReference;
+                    if (br != null)
+                    {
+                        geom = FrameScanner.BuildGeom(br, tr, s.WindowWcs);
+                        ownerBtr = br.OwnerId;
+                    }
+                }
+                catch (Exception ex) { Logger.Warn("定位图名/图号：读取图框块失败 " + ex.Message); }
+                tr.Commit();
+            }
+            if (geom == null) { Ui.Warn("读不到这个图框块，无法校准"); return; }
+
+            double dnx0 = 0, dny0 = 0, dnx1 = 0, dny1 = 0;
+            double ttx0 = 0, tty0 = 0, ttx1 = 0, tty1 = 0;
+            bool hasDn = false, hasTt = false;
+            string dnText = "", ttText = "";
+
+            using (Ui.StartInteraction(this))
+            {
+                AcadUtil.ZoomToRect(ExpandRect(s.WindowWcs, 0.08));
+                AcadUtil.Say("校准「" + ((s.DrawNo ?? "") + " " + (s.Title ?? "")).Trim() + "」：\r\n"
+                    + "  ① 先框「图号」所在范围  ② 再框「图名」所在范围\r\n"
+                    + "  每步 Esc = 跳过该项，回车 = 不用框选直接结束");
+
+                // ① 图号（最多重框 5 次，避免死循环）
+                for (int attempt = 0; attempt < 5 && !hasDn; attempt++)
+                {
+                    AcadUtil.PickRegionsResult r = AcadUtil.PickRegionsWcsEx(
+                        "框选【图号】所在范围（Esc=跳过图号）: ", "", false);
+                    if (r.Cancelled || r.Regions.Count == 0) break;
+                    Extents2d rect = ClampRect(r.Regions[0], s.WindowWcs);
+                    if (!TryToLocalNorm(geom, rect, out dnx0, out dny0, out dnx1, out dny1))
+                    { Ui.Warn("这个范围换算不到图框内（可能框到图框外面了），请重框"); continue; }
+                    AttrReader.SetScanSpace(ownerBtr);
+                    string v = AttrReader.ReadRegionValue(rect, "drawno");
+                    AttrReader.SetScanSpace(ObjectId.Null);
+                    if (ConfirmRead("图号", v)) { hasDn = true; dnText = v; }
+                }
+
+                // ② 图名
+                for (int attempt = 0; attempt < 5 && !hasTt; attempt++)
+                {
+                    AcadUtil.PickRegionsResult r = AcadUtil.PickRegionsWcsEx(
+                        "框选【图名】所在范围（Esc=跳过图名）: ", "", false);
+                    if (r.Cancelled || r.Regions.Count == 0) break;
+                    Extents2d rect = ClampRect(r.Regions[0], s.WindowWcs);
+                    if (!TryToLocalNorm(geom, rect, out ttx0, out tty0, out ttx1, out tty1))
+                    { Ui.Warn("这个范围换算不到图框内（可能框到图框外面了），请重框"); continue; }
+                    AttrReader.SetScanSpace(ownerBtr);
+                    string v = AttrReader.ReadRegionValue(rect, "title");
+                    AttrReader.SetScanSpace(ObjectId.Null);
+                    if (ConfirmRead("图名", v)) { hasTt = true; ttText = v; }
+                }
+            }
+            AttrReader.SetScanSpace(ObjectId.Null);
+
+            if (!hasDn && !hasTt)
+            {
+                AcadUtil.Say("没有框选任何范围，本次未改动图框库。");
+                return;
+            }
+
+            // ---- 写回图框库（未知块新建条目入库） ----
+            FrameEntry entry = FrameScanner.FindConfig(_lib, blockName);
+            bool created = false;
+            if (entry == null)
+            {
+                entry = new FrameEntry
+                {
+                    BlockName = blockName,
+                    NameTemplate = Naming.DefaultTemplate,
+                    Priority = _lib.Frames.Count + 1
+                };
+                entry.Paper = (s.Config != null && s.Config.Paper != null) ? s.Config.Paper.Clone() : new PaperSpec();
+                _lib.Frames.Add(entry);
+                created = true;
+            }
+            // 归一化坐标一律写新语义（块局部包围盒），旋转/镜像图框才正确。
+            entry.AnchorSpace = 1;
+            if (hasDn)
+            {
+                entry.DnX0 = dnx0; entry.DnY0 = dny0; entry.DnX1 = dnx1; entry.DnY1 = dny1;
+                entry.DnAnchorX = (dnx0 + dnx1) / 2; entry.DnAnchorY = (dny0 + dny1) / 2;
+                entry.DnSample = dnText; entry.ReadDrawNo = true;
+            }
+            if (hasTt)
+            {
+                entry.TtX0 = ttx0; entry.TtY0 = tty0; entry.TtX1 = ttx1; entry.TtY1 = tty1;
+                entry.TtAnchorX = (ttx0 + ttx1) / 2; entry.TtAnchorY = (tty0 + tty1) / 2;
+                entry.TtSample = ttText; entry.ReadTitle = true;
+            }
+            try { _lib.Save(); }
+            catch (Exception ex) { Ui.Warn("图框库保存失败，本次校准只在本次生效：\r\n" + ex.Message); }
+
+            // ---- 只重读清单里同块名的行（不重扫全图，不动删行/排序/纸张） ----
+            int updated = 0, skippedManual = 0, skippedOther = 0;
+            using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+            {
+                try
+                {
+                    for (int i = 0; i < _items.Count; i++)
+                    {
+                        SheetItem it = _items[i];
+                        if (!string.Equals(it.BlockName ?? "", blockName, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (it.BlockId.IsNull) { skippedOther++; continue; }
+                        if (it.ManualDrawNo || it.ManualTitle) { skippedManual++; continue; }
+                        try
+                        {
+                            BlockReference br = tr.GetObject(it.BlockId, OpenMode.ForRead) as BlockReference;
+                            if (br == null) { skippedOther++; continue; }
+                            AttrReader.SetScanSpace(br.OwnerId);
+                            SheetMeta meta = AttrReader.Read(br, tr, entry, it.WindowWcs, true);
+                            it.DrawNo = meta.DrawNo ?? "";
+                            it.Title = meta.Title ?? "";
+                            it.Rev = meta.Rev ?? "";
+                            it.Config = entry.Clone();
+                            it.MetaSource = "区域校准";
+                            it.PosAutoDetected = false;
+                            it.FileStem = Naming.BuildFileName(it, _cfg, i + 1);
+                            updated++;
+                        }
+                        catch (Exception ex) { Logger.Warn("重读第 " + (i + 1) + " 行失败：" + ex.Message); skippedOther++; }
+                    }
+                }
+                finally
+                {
+                    AttrReader.SetScanSpace(ObjectId.Null);
+                    tr.Commit();
+                }
+            }
+            RefreshGrid();
+
+            string msg = "已按框选位置校准块「" + blockName + "」：" + (hasDn ? "图号 " + (string.IsNullOrEmpty(dnText) ? "（空）" : dnText) + "  " : "")
+                       + (hasTt ? "图名 " + (string.IsNullOrEmpty(ttText) ? "（空）" : ttText) : "")
+                       + "\r\n\r\n同块名共更新 " + updated + " 行"
+                       + (skippedManual > 0 ? "，跳过 " + skippedManual + " 行（手工改过图号/图名，不覆盖）" : "")
+                       + (skippedOther > 0 ? "，跳过 " + skippedOther + " 行（非图框块/读取失败）" : "")
+                       + (created ? "\r\n这个块名原来不在图框库，已新建条目保存。" : "\r\n图框库条目已更新。");
+            Ui.Info(msg);
+        }
+
+        /// <summary>把 WCS 矩形换算成块局部归一化矩形；任一角点换算失败返回 false。</summary>
+        private static bool TryToLocalNorm(FrameScanner.FrameGeom geom, Extents2d rect,
+                                           out double x0, out double y0, out double x1, out double y1)
+        {
+            x0 = y0 = x1 = y1 = 0;
+            double ax, ay, bx, by;
+            if (!geom.WcsToLocalNorm(new Point3d(rect.MinPoint.X, rect.MinPoint.Y, 0), out ax, out ay)) return false;
+            if (!geom.WcsToLocalNorm(new Point3d(rect.MaxPoint.X, rect.MaxPoint.Y, 0), out bx, out by)) return false;
+            x0 = Math.Min(ax, bx); x1 = Math.Max(ax, bx);
+            y0 = Math.Min(ay, by); y1 = Math.Max(ay, by);
+            return (x1 - x0) > 1e-6 && (y1 - y0) > 1e-6;
+        }
+
+        /// <summary>把框选矩形裁到图框范围内（用户框大了一点也不至于存出 0~1 以外的坐标）。</summary>
+        private static Extents2d ClampRect(Extents2d r, Extents2d frame)
+        {
+            double x0 = Math.Max(Math.Min(r.MinPoint.X, r.MaxPoint.X), Math.Min(frame.MinPoint.X, frame.MaxPoint.X));
+            double x1 = Math.Min(Math.Max(r.MinPoint.X, r.MaxPoint.X), Math.Max(frame.MinPoint.X, frame.MaxPoint.X));
+            double y0 = Math.Max(Math.Min(r.MinPoint.Y, r.MaxPoint.Y), Math.Min(frame.MinPoint.Y, frame.MaxPoint.Y));
+            double y1 = Math.Min(Math.Max(r.MinPoint.Y, r.MaxPoint.Y), Math.Max(frame.MinPoint.Y, frame.MaxPoint.Y));
+            if (x1 <= x0) { x1 = x0 + 1e-6; }
+            if (y1 <= y0) { y1 = y0 + 1e-6; }
+            return new Extents2d(x0, y0, x1, y1);
+        }
+
+        private static Extents2d ExpandRect(Extents2d r, double ratio)
+        {
+            double w = Math.Abs(r.MaxPoint.X - r.MinPoint.X), h = Math.Abs(r.MaxPoint.Y - r.MinPoint.Y);
+            double mx = w * ratio, my = h * ratio;
+            return new Extents2d(Math.Min(r.MinPoint.X, r.MaxPoint.X) - mx, Math.Min(r.MinPoint.Y, r.MaxPoint.Y) - my,
+                                 Math.Max(r.MinPoint.X, r.MaxPoint.X) + mx, Math.Max(r.MinPoint.Y, r.MaxPoint.Y) + my);
+        }
+
+        /// <summary>读完文字当场让用户确认：不对就重框，绝不闷头存错值。</summary>
+        private static bool ConfirmRead(string what, string value)
+        {
+            string v = string.IsNullOrEmpty(value) ? "（没读到文字）" : value;
+            return MessageBox.Show("框选范围内读到的" + what + "是：\r\n\r\n        " + v
+                                   + "\r\n\r\n对吗？\r\n「是」= 保存并继续    「否」= 重新框选",
+                                   "确认" + what, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
         }
 
         /// <summary>

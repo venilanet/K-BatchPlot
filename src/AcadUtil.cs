@@ -633,8 +633,15 @@ namespace MPlot
         ///   · 第二角点 Esc        → Cancelled：整批取消（与第一角点 Esc 一致）
         /// 旧实现把第一角点的 Esc 和 Enter 都当「结束」，Esc 后会静默全图扫描，
         /// 用户以为取消了、结果整张图被打出来——必须改。
+        ///
+        /// ★ 2026-12-12 第二轮（用户反馈「框选之后不知道已经选了哪些」）：
+        ///   新增 onRegionAdded 回调 —— 每成功框完一个范围（或按 U 撤销一个）立刻回调，
+        ///   调用方据此重画红框+序号，做到「框一个见一个」，而不是全部框完才显示。
+        ///   回调参数是当前全部已框范围（每次都是完整快照，调用方不用自己累加）。
+        ///   新增 U 关键字撤销上一个范围：框错了不用推翻重来。
         /// </summary>
-        public static PickRegionsResult PickRegionsWcsEx(string firstPrompt, string nextPrompt, bool allowMany)
+        public static PickRegionsResult PickRegionsWcsEx(string firstPrompt, string nextPrompt, bool allowMany,
+                                                         Action<List<Extents2d>> onRegionAdded = null)
         {
             PickRegionsResult res = new PickRegionsResult();
             Editor ed = Ed;
@@ -643,10 +650,22 @@ namespace MPlot
             {
                 PromptPointOptions ppo = new PromptPointOptions("\n" + (res.Regions.Count == 0 ? firstPrompt : nextPrompt));
                 ppo.AllowNone = true;
+                // 有已框范围时才提示 U；没有时也给，按了就是空操作（不报错、不打断框选）。
+                ppo.Keywords.Add("U", "U", "U=撤销上一个范围");
                 PromptPointResult p1 = ed.GetPoint(ppo);
                 // Esc（Cancel）= 整批取消；Enter（None）= 结束；Error 同样按取消处理，不猜。
                 if (p1.Status == PromptStatus.Cancel || p1.Status == PromptStatus.Error)
                 { res.Status = PickRegionsStatus.Cancelled; res.Regions.Clear(); return res; }
+                // U = 撤销上一个范围：只回退列表，不结束框选。
+                if (p1.Status == PromptStatus.Keyword)
+                {
+                    if (string.Equals(p1.StringResult, "U", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (res.Regions.Count > 0) res.Regions.RemoveAt(res.Regions.Count - 1);
+                        if (onRegionAdded != null) onRegionAdded(res.Regions);
+                    }
+                    continue;
+                }
                 if (p1.Status != PromptStatus.OK)
                 {
                     res.Status = res.Regions.Count == 0 ? PickRegionsStatus.EmptyFullScan : PickRegionsStatus.Completed;
@@ -660,7 +679,12 @@ namespace MPlot
                 Point3d a = UcsToWcs(p1.Value), b = UcsToWcs(p2.Value);
                 double x0 = Math.Min(a.X, b.X), x1 = Math.Max(a.X, b.X);
                 double y0 = Math.Min(a.Y, b.Y), y1 = Math.Max(a.Y, b.Y);
-                if (x1 - x0 > 1e-9 && y1 - y0 > 1e-9) res.Regions.Add(new Extents2d(x0, y0, x1, y1));
+                if (x1 - x0 > 1e-9 && y1 - y0 > 1e-9)
+                {
+                    res.Regions.Add(new Extents2d(x0, y0, x1, y1));
+                    // ★ 框完一个立刻回调：用户马上能在图上看到这个范围的红框 + 序号。
+                    if (onRegionAdded != null) onRegionAdded(res.Regions);
+                }
                 if (!allowMany) break;
             }
             res.Status = res.Regions.Count == 0 ? PickRegionsStatus.EmptyFullScan : PickRegionsStatus.Completed;

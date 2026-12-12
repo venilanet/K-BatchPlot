@@ -240,11 +240,15 @@ namespace MPlot
 
         // ================================================================ 0 批打 PDF（★唯一需要记住的入口）
         /// <summary>
-        /// ★ 第三批主按钮：三步出图 —— 点「批打 PDF」→ 看确认清单 → 点「导出 PDF」。
-        /// 不进图框库窗口、不问框选、不弹方式选择：直接扫描当前图纸全部图框
-        /// （含未录入图框库的常见图框，见 AutoRecognizeUnknownFrames），
-        /// 图上标红框 + 顺序号，停在确认清单等用户看一眼再导出。
-        /// 想只打一部分：在清单里删行，或用「点选图框」追加。
+        /// ★ 主按钮（2026-12-12 第二轮按用户习惯返工）：
+        ///   点「批打 PDF」→ **先框选范围**（可连续框多个，每框完一个立刻画红框+序号，U 撤销上一个）
+        ///   → 回车后只扫描框内图框 → 确认清单 → 导出。
+        ///   直接回车不框选 = 扫描全图（保留，但必须是用户主动回车，不能点一下菜单就自动全图）。
+        ///
+        /// 为什么要框选：用户原话「不能先框选需要打的图……而不是一点击就自动扫描图框」。
+        /// 第三批把主按钮做成「一点全图」是错的；能框选的 MP_FRAME 又被降级成隐藏命令、
+        /// 还要先过图框库窗口，用户在菜单里根本找不到框选入口。
+        ///   现在主按钮就是框选路径，图框库只从清单「高级 → 管理图框库」或设置进入。
         /// </summary>
         [CommandMethod("MP_BATCH")]
         public static void Batch()
@@ -252,7 +256,7 @@ namespace MPlot
             try
             {
                 FrameLibrary lib = FrameLibrary.Load();
-                RunFrameScanAndConfirm(lib, false);
+                RunFrameScanAndConfirm(lib, true);
             }
             catch (Exception ex) { Logger.Error("批打 PDF 失败", ex); MessageBox.Show("批打 PDF 失败：" + ex.Message); }
         }
@@ -291,9 +295,11 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 图框型：让用户框选要打印的图框范围（可连续框多个）。
-        /// ★ Esc = 整批取消（返回 null，调用方必须直接退出，绝不能偷偷全图扫描）；
+        /// 主按钮 / 图框型共用：让用户框选要打印的图框范围（可连续框多个）。
+        /// ★ Esc = 整批取消（返回 cancelled=true，调用方必须直接退出，绝不能偷偷全图扫描）；
         ///   回车 = 结束；一个都没框就回车 = 不框选、扫描全图（返回空列表）。
+        /// ★ 第二轮：每框完一个范围立刻回调画红框+序号（onRegionAdded），
+        ///   用户能看见自己圈了哪些；U 键撤销上一个。
         /// 人类习惯全插件统一：Enter 确认/结束，Esc 取消。
         /// </summary>
         private static List<Extents2d> PickFrameRegions(out bool cancelled)
@@ -302,19 +308,28 @@ namespace MPlot
             List<Extents2d> regions = new List<Extents2d>();
             try
             {
-                AcadUtil.Say("图框型：框选要打印的图框范围\n"
-                    + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
-                    + "  · 框完一个可继续框下一个，框完立刻显示红色顺序编号\n"
-                    + "  · 扫描后按打印顺序重新编号；没编号的图框就是漏选\n"
+                AcadUtil.Say("框选要打印的范围\n"
+                    + "  · 依次点「第一角点 → 第二角点」框一个范围，可连续框多个\n"
+                    + "  · 每框完一个立刻画出红框 + 序号，能看见自己圈了哪些\n"
+                    + "  · 框错了输 U 回车，撤销上一个范围\n"
                     + "  · 全部框完按回车；直接回车 = 不框选、扫描全图\n"
                     + "  · 按 Esc = 取消本次批打（不会偷偷改成全图扫描）");
                 AcadUtil.PickRegionsResult got = AcadUtil.PickRegionsWcsEx(
-                    "框选图框范围 · 第一角点（回车=扫描全图，Esc=取消）: ",
-                    "框选下一范围 · 第一角点（回车结束，Esc=取消）: ", true);
+                    "框选范围 · 第一角点（回车=全图，U=撤销上一个，Esc=取消）: ",
+                    "框选下一范围 · 第一角点（回车结束，U=撤销上一个，Esc=取消）: ",
+                    true,
+                    delegate(List<Extents2d> now)
+                    {
+                        // 每次都按「当前全部已框范围」重画，撤销后旧框自然消失。
+                        // quiet=true：框选过程中画的是「范围」，不刷「打印顺序编号」的提示，免得误导。
+                        try { if (now != null && now.Count > 0) SheetOrderOverlay.ShowRects(now, true); else SheetOrderOverlay.Clear(); }
+                        catch (Exception ex) { Logger.Verbose("框选高亮重画失败：" + ex.Message); }
+                    });
                 if (got == null) { cancelled = true; return regions; }
                 if (got.Cancelled)
                 {
                     cancelled = true;
+                    SheetOrderOverlay.Clear();
                     AcadUtil.Say("已按 Esc 取消本次批打，未扫描、未导出任何图纸。");
                     return new List<Extents2d>();
                 }
@@ -365,13 +380,33 @@ namespace MPlot
             catch (Exception ex) { Logger.Error("图框型批打失败", ex); MessageBox.Show("图框型批打失败：" + ex.Message); }
         }
 
-        /// <summary>图框型核心后半段：框选范围 → 扫描 → 可编辑清单确认 → 打印。库已就绪时直接调用。</summary>
-        /// <param name="askRegions">
-        /// true = 先让用户框选范围（MP_FRAME 校准入口）；false = 直接扫描全图
-        /// （★ 第三批主按钮「批打 PDF」：点下去就出清单，不框选、不进图框库窗口）。
-        /// </param>
+        /// <summary>
+        /// 图框型主流程。askRegions=true 时先框选；清单里点「重新框选」会回到图上重框，
+        /// 不用取消重来（第二轮用户要求）。循环出口只有两个：导出完成 / 用户取消。
+        /// </summary>
         private static void RunFrameScanAndConfirm(FrameLibrary lib, bool askRegions)
         {
+            while (true)
+            {
+                bool reselect;
+                RunFrameScanAndConfirmOnce(lib, askRegions, out reselect);
+                if (!reselect) return;
+                // 用户点了「重新框选」：回图上重框，旧编号已在里面清掉。
+                askRegions = true;
+            }
+        }
+
+        /// <summary>
+        /// 图框型核心后半段：框选范围 → 扫描 → 可编辑清单确认 → 打印。库已就绪时直接调用。
+        /// </summary>
+        /// <param name="askRegions">
+        /// true = 先让用户框选范围（菜单「批打 PDF」与 MP_FRAME 都走这条）；
+        /// false = 直接扫描全图（只给内部/兼容用）。
+        /// </param>
+        /// <param name="reselect">true = 用户在清单里点了「重新框选」，外层要再跑一轮。</param>
+        private static void RunFrameScanAndConfirmOnce(FrameLibrary lib, bool askRegions, out bool reselect)
+        {
+            reselect = false;
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
             SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
             List<Extents2d> regions = new List<Extents2d>();
@@ -419,6 +454,14 @@ namespace MPlot
                 using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
                 {
                     ShowForm(ff);
+                    // ★ 第二轮：清单里点「重新框选」= 回图上重框，旧编号先清，不丢已录数据、不让用户取消重来。
+                    if (ff.ReselectRequested)
+                    {
+                        reselect = true;
+                        SheetOrderOverlay.Clear();
+                        AcadUtil.ClearHighlight();
+                        return;
+                    }
                     if (!ff.Confirmed)
                     {
                         // ★ 取消清单 = 取消本轮：编号与高亮必须一起清掉（审计 P0-4 / P2）。

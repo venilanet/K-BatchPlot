@@ -104,7 +104,11 @@ namespace MPlot
         }
 
         /// <summary>核心：把一组 WCS 矩形画成红框 + 居中大数字（Transient，不写数据库）。</summary>
-        public static void ShowRects(IList<Extents2d> rects)
+        /// <param name="quiet">
+        /// true = 不往命令行刷「已在图上标出 N 个打印顺序编号」。
+        /// 框选过程中每框完一个就重画一次，那时画的是「框选范围」而不是图框，说成「打印顺序编号」会误导。
+        /// </param>
+        public static void ShowRects(IList<Extents2d> rects, bool quiet = false)
         {
             Clear();
             if (rects == null || rects.Count == 0) return;
@@ -155,6 +159,7 @@ namespace MPlot
                 }
                 _visible = _marks.Count > 0;
                 try { AcCore.UpdateScreen(); } catch { }
+                if (quiet) return;
                 if (drawn > 0)
                     AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号（临时显示，不写入图纸）；没有编号的图框就是本次没选中。");
                 else

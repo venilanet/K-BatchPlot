@@ -1444,8 +1444,11 @@ def check_round12():
         checks.append("每轮开始先清旧编号（手动/图框两条入口都清）")
     else:
         issues.append("第十二轮回退：旧编号没在入口清掉，会和新编号混在一起")
-    if all(k in form for k in ('Ui.B("图面编号"', 'Ui.B("清编号"', "private void ShowOrderMarks()",
-                              "SheetOrderOverlay.Clear();")):
+    # 2026-12-12 第二轮：按钮文案由「图面编号」改为「回图上看编号」并挪到日常行（用户要求更显眼），
+    # 规则按「任一种文案都算有入口」判定，其余要求不变。
+    if all(k in form for k in ('Ui.B("清编号"', "private void ShowOrderMarks()",
+                              "SheetOrderOverlay.Clear();")) \
+       and ('Ui.B("回图上看编号"' in form or 'Ui.B("图面编号"' in form):
         checks.append("图框型清单可随时回图上看/清编号，确认导出前自动清")
     else:
         issues.append("第十二轮回退：图框型清单缺图面编号按钮或确认前没清编号")
@@ -1453,7 +1456,8 @@ def check_round12():
         checks.append("清单删行/排序/移动后，图面数字按新顺序刷新")
     else:
         issues.append("第十二轮回退：清单顺序变了图面数字没跟着变，会按旧序号漏打")
-    if all(k in forms for k in ('Ui.B("图面编号"', "SheetOrderOverlay.ShowManual(_items)", "private void ShowOrderMarks()")):
+    if all(k in forms for k in ("SheetOrderOverlay.ShowManual(_items)", "private void ShowOrderMarks()")) \
+       and ('Ui.B("回图上看编号"' in forms or 'Ui.B("图面编号"' in forms):
         checks.append("通用手动框选也显示红框+顺序数字，可回图上核对")
     else:
         issues.append("第十二轮回退：手动框选没有图面编号")
@@ -1890,8 +1894,11 @@ def check_round18():
     pkg = read("Bundle/MPlot.bundle/PackageContents.xml")
 
     # ---- ① 主按钮三步流程 ----
-    if '[CommandMethod("MP_BATCH")]' in commands and "RunFrameScanAndConfirm(lib, false)" in commands:
-        checks.append("主按钮：MP_BATCH 直接扫描全图 → 确认清单 → 导出（不进图框库窗口、不问框选）")
+    # ★ 2026-12-12 第二轮按用户原话返工：主按钮必须先框选，不能点一下就自动扫描全图。
+    if '[CommandMethod("MP_BATCH")]' in commands and "RunFrameScanAndConfirm(lib, true)" in commands:
+        checks.append("主按钮：MP_BATCH 先框选范围 → 只扫描框内图框 → 确认清单 → 导出（直接回车才全图）")
+    elif "RunFrameScanAndConfirm(lib, false)" in commands:
+        issues.append("第二轮回退：主按钮又变回「点一下就自动扫描全图」，用户没法先框选要打的图")
     else:
         issues.append("第十八轮回退：主按钮 MP_BATCH 没了，或又回到「先进图框库窗口」的老流程")
 
@@ -1902,10 +1909,12 @@ def check_round18():
         issues.append("第十八轮回退：菜单又变回四项（或没有把 MP_BATCH 放第一位）")
 
     # ---- ③ 清单只露日常操作 ----
-    if "高级…" in fbform and "Visible = false" in fbform:
-        checks.append("清单：批量/筛选/排序/编号/管理图框库全部收进默认折叠的「高级」面板")
+    # ★ 第二轮：用户要求高级不要隐藏 → 默认展开（Visible = true，按钮初始「收起高级」）；
+    #   但同时不许把 17 个按钮全堆回顶部：批量/筛选/排序/管理图框库仍留在高级区。
+    if "收起高级" in fbform and "Visible = true" in fbform and "advFlow" in fbform:
+        checks.append("清单：高级默认展开（可手动收起），批量/筛选/排序/管理图框库仍在高级区")
     else:
-        issues.append("第十八轮回退：清单顶部又堆回 17 个按钮")
+        issues.append("第二轮回退：清单高级又默认折叠（用户明确要求不要隐藏）")
     if '"导出 PDF ("' in fbform:
         checks.append("清单：确认按钮直接写「导出 PDF (N 张)」")
     else:
@@ -1936,7 +1945,7 @@ def check_round18():
         issues.append("第十八轮回退：点选未知块又回到「纸张留空、比例算不出、预检报错」")
 
     # ---- ⑤ 设置收敛一处 + 删死开关 ----
-    if "class MiscSettingsForm" not in forms and "高级…" in forms:
+    if "class MiscSettingsForm" not in forms and ("收起高级" in forms or "高级…" in forms):
         checks.append("设置只在一处改：「其余设置」窗已并入「打印设置」的高级折叠区")
     else:
         issues.append("第十八轮回退：又出现第二个设置窗口，或设置窗没有高级折叠区")
@@ -1960,14 +1969,148 @@ def check_round18():
         issues.append("第十八轮回退：通用型又按布局名排序")
 
     # ---- ⑦ 单一版本号 ----
-    if 'Version = "3.0.0"' in version and 'AssemblyVersion("3.0.0.0")' in asm and 'AppVersion="3.0.0"' in pkg:
-        checks.append("单一版本号：AppVersion 3.0.0 = 程序集 3.0.0.0 = PackageContents 3.0.0")
+    # ★ 不写死具体版本，只校验三处一致：否则每次升版号都要改规则（规则自己的可维护性）。
+    v_src = re.search(r'Version\s*=\s*"(\d+\.\d+\.\d+)"', version)
+    v_asm = re.search(r'AssemblyVersion\("(\d+\.\d+\.\d+)', asm)
+    v_pkg = re.search(r'AppVersion="(\d+\.\d+\.\d+)"', pkg)
+    if v_src and v_asm and v_pkg and v_src.group(1) == v_asm.group(1) == v_pkg.group(1):
+        checks.append("单一版本号：AppVersion %s = 程序集 %s = PackageContents %s" % (v_src.group(1), v_asm.group(1), v_pkg.group(1)))
     else:
-        issues.append("第十八轮回退：版本号又各处不一致（AppVersion / 程序集 / PackageContents）")
+        issues.append("第十八轮回退：版本号又各处不一致（AppVersion=%s / 程序集=%s / PackageContents=%s）"
+                      % (v_pkg.group(1) if v_pkg else "?", v_asm.group(1) if v_asm else "?",
+                         v_src.group(1) if v_src else "?"))
     if "AppVersion.Full" in commands:
         checks.append("启动提示与日志读 AppVersion，不再写死 v1.0.0")
     else:
         issues.append("第十八轮回退：启动日志又写死版本号")
+    return checks, issues
+
+
+def check_round19():
+    """2026-12-12 第二轮用户反馈（真机试用后）：先框选 / 框选即时红框 / 高级不隐藏 / 预览恢复显眼入口 /
+    选中图框定位图名图号。逐条防回退，grep 级别。"""
+    checks, issues = [], []
+    commands = read("src/Commands.cs")
+    acad = read("src/AcadUtil.cs")
+    overlay = read("src/SheetOrderOverlay.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    scanner = read("src/FrameScanner.cs")
+
+    # ---- ① 主按钮先框选，且能重新框选 ----
+    # ★ 必须只看 MP_BATCH 方法体：MP_FRAME 里本来就有 RunFrameScanAndConfirm(lib, true)，
+    #   全文 grep 会把「图框型校准入口」误当成「主按钮已改」（旧版反向验证就误判通过了）。
+    batch_body = ""
+    m = re.search(r'\[CommandMethod\("MP_BATCH"\)\](.*?)\n        \}\n', commands, re.S)
+    if m:
+        batch_body = m.group(1)
+    if "RunFrameScanAndConfirm(lib, true)" in batch_body:
+        checks.append("主按钮先框选：MP_BATCH → 框选范围 → 只扫框内 → 确认清单（直接回车才全图）")
+    else:
+        issues.append("第十九轮回退：主按钮又变回点击即全图扫描")
+    if "FrameLibraryForm" not in batch_body and "RunFrameScanAndConfirm" in batch_body:
+        checks.append("MP_BATCH 不进图框库窗口：图框库只从清单高级或设置进入")
+    else:
+        issues.append("第十九轮回退：主按钮又开始先弹图框库窗口")
+    if "RunFrameScanAndConfirmOnce" in commands and "ReselectRequested" in commands:
+        checks.append("清单「重新框选」可回图上重框，不用取消重来")
+    else:
+        issues.append("第十九轮回退：没有「重新框选」回路，用户框错只能取消重来")
+
+    # ---- ② 框选即时红框 + U 撤销 ----
+    if "Action<List<Extents2d>> onRegionAdded" in acad:
+        checks.append("框选回调：PickRegionsWcsEx 支持 onRegionAdded，每框完一个立刻通知")
+    else:
+        issues.append("第十九轮回退：框选又没有即时回调，全部框完才显示标记")
+    if "onRegionAdded(res.Regions)" in acad:
+        checks.append("框选回调按「当前全部已框范围」快照重画（撤销后旧框自动消失）")
+    else:
+        issues.append("第十九轮回退：回调没传完整范围快照")
+    if 'Keywords.Add("U"' in acad and "PromptStatus.Keyword" in acad:
+        checks.append("框选支持 U 撤销上一个范围")
+    else:
+        issues.append("第十九轮回退：框错无法撤销，只能推翻重来")
+    if "SheetOrderOverlay.ShowRects(now" in commands:
+        checks.append("命令层把框选回调接到图面重画（红框 + 序号），不再是框完才画")
+    else:
+        issues.append("第十九轮回退：命令层没接框选回调，框选过程仍无任何标记")
+    if "public static void ShowRects" in overlay:
+        checks.append("图面标记仍走 Transient（不写图纸数据库）")
+    else:
+        issues.append("第十九轮回退：图面标记不再走 Transient")
+
+    # ---- ③ 高级默认展开 + 长标签限宽换行 ----
+    # ★ 精确到高级面板自己的声明：全文 grep "Visible = true" 会被别的控件命中（旧版就这样误判通过）。
+    if "收起高级" in fbform and "Width = 1090, Visible = true" in fbform:
+        checks.append("清单高级默认展开（用户明确要求不隐藏），可手动收起")
+    else:
+        issues.append("第十九轮回退：清单高级又默认折叠")
+    if "收起高级" in forms and "Width = 580, Visible = true" in forms:
+        checks.append("打印设置高级默认展开")
+    else:
+        issues.append("第十九轮回退：打印设置高级又默认折叠")
+    if "int maxWidth = 0" in forms and "l.MaximumSize = new Size(maxWidth, 0)" in forms:
+        checks.append("Ui.L 支持 maxWidth：长标签自动换行撑高，不再拉成一行压住下面控件")
+    else:
+        issues.append("第十九轮回退：Ui.L 又没有限宽参数，长说明还会压字")
+    if "0, 1060))" in fbform and "0, 620))" in fbform:
+        checks.append("清单高级里的长说明已限宽（1060 / 620），不再溢出压字")
+    else:
+        issues.append("第十九轮回退：清单高级长说明又用无上限 AutoSize（压字）")
+
+    # ---- ④ 预览恢复显眼入口 ----
+    if "预览选中" in fbform and "预览全部" in fbform:
+        checks.append("日常行有「预览选中」「预览全部」两个显眼入口（行内预览仍保留）")
+    else:
+        issues.append("第十九轮回退：预览又只剩行内小按钮")
+    if "BatchEngine.BuildSinglePreviewRequest" in fbform and "Plotter.RenderPreviewPdf" in fbform:
+        checks.append("预览与导出共用同一请求构造 + 同一渲染链路（预览所见 = 导出所得）")
+    else:
+        issues.append("第十九轮回退：预览不再走真实导出链路")
+    if "BuiltInPdfMerge.Merge" in fbform and "failed.Add" in fbform:
+        checks.append("预览全部按清单顺序合成一本，失败逐张列明不静默跳过")
+    else:
+        issues.append("第十九轮回退：多张预览没有合集，或失败静默跳过")
+    if "if (_previewing) return;" in fbform:
+        checks.append("预览生成期间拒绝重入（不 DoEvents，不给二次确认机会）")
+    else:
+        issues.append("第十九轮回退：预览生成中可重入（P0-14 重入问题复活）")
+
+    # ---- ⑤ 选中图框定位图名/图号（校准直达） ----
+    if "定位图名/图号" in fbform and "private void LocateFields()" in fbform:
+        checks.append("日常行有「定位图名/图号」直达校准入口")
+    else:
+        issues.append("第十九轮回退：没有定位图名图号的入口，用户只能手改或进图框库重录")
+    if "WcsToLocalNorm" in fbform and "TryToLocalNorm" in fbform and "entry.AnchorSpace = 1" in fbform:
+        checks.append("校准按块局部归一化坐标存（AnchorSpace=1），旋转/镜像图框同样正确")
+    else:
+        issues.append("第十九轮回退：校准坐标没走块局部逆变换（旋转图框会存错位置）")
+    if "ManualDrawNo" in fbform and "ManualTitle" in fbform and "skippedManual" in fbform:
+        checks.append("只重读同块名行，手工改过的行不覆盖并报「跳过几行」")
+    else:
+        issues.append("第十九轮回退：批量重读会覆盖手工改过的图号/图名")
+    if "StringComparison.OrdinalIgnoreCase" in fbform and "it.BlockName" in fbform:
+        checks.append("重读范围限定为同块名，不全图重扫、不丢删行/排序/纸张修改")
+    else:
+        issues.append("第十九轮回退：校准后又变成全图重扫")
+    if "ManualDrawNo" in scanner and "ManualTitle" in scanner:
+        checks.append("SheetItem 记录「图号/图名被人工改过」，供批量重读跳过")
+    else:
+        issues.append("第十九轮回退：清单没有记录人工修改标记")
+    if "ConfirmRead" in fbform:
+        checks.append("读完文字当场确认（不对可重框），不闷头存错值")
+    else:
+        issues.append("第十九轮回退：读完直接存，读错了用户也不知道")
+    if "ShortSource" in fbform:
+        checks.append("状态列写明图号/图名来源（属性/标题栏/区域校准），猜的行一眼可见")
+    else:
+        issues.append("第十九轮回退：状态列看不到来源，不知道该校准哪行")
+
+    # ---- ⑥ 前两批硬约束不得回退 ----
+    if "PromptStatus.Cancel" in acad and "EmptyFullScan" in acad:
+        checks.append("Esc = 取消、回车 = 结束/全图 的语义保持不变")
+    else:
+        issues.append("第十九轮回退：Esc/Enter 语义被改动")
     return checks, issues
 
 
@@ -2234,7 +2377,14 @@ def main():
     for i in r18_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or st_issues)
+    print("\n--- 第十九轮防回退自检（第二轮真机反馈：先框选 / 即时红框 / 高级不隐藏 / 预览入口 / 定位校准）---")
+    r19_checks, r19_issues = check_round19()
+    for c in r19_checks:
+        print("  " + c)
+    for i in r19_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
