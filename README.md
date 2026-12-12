@@ -11,6 +11,8 @@
 > - 零 NuGet / 零联网 / 零 Visual Studio 依赖，用系统自带 `csc.exe` 现场编译。
 > - 下方「这台机器」章节是作者开发机的实测环境记录，换机安装请看「换一台电脑装：三步」。
 
+> **想直接下载测试（不想自己编译）**：去 [Releases 最新版](https://github.com/venilanet/K-BatchPlot/releases/latest) 下载 `K-BatchPlot-installer-20261212.zip`，解压后右键 `install_fixed.bat` → 以管理员身份运行，重启天正即可。仓库根目录 `部署-管理员运行/` 里是同一套安装文件（Code → Download ZIP 也会带上）。
+
 ---
 
 ## 0. 装完就能用
