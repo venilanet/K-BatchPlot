@@ -144,7 +144,52 @@ namespace MPlot
 
             sb.AppendLine("· 图框库、设置与日志（%APPDATA%\\MPlot）已保留，重装后可继续用。");
             sb.AppendLine("· 本次 CAD 会话里命令仍可用，关闭 CAD 后彻底生效。");
+
+            // ★ P0-2：与 tools/uninstall.ps1 口径统一——本命令只停「当前加载的这一份」，
+            //   另一处若还有同名 bundle 必须明确告知，不能让用户以为插件已全部卸掉。
+            try
+            {
+                string other = FindOtherBundleDir(bundleDir);
+                if (!string.IsNullOrEmpty(other))
+                {
+                    sb.AppendLine("· 注意：另一处还装着一份 K-批量打印，本次没有动它：");
+                    sb.AppendLine("  " + other);
+                    sb.AppendLine("  两份命令相同（MP_FRAME / MP_GENERAL），同时启用会互相抢；");
+                    sb.AppendLine("  建议只保留一份（卸载.bat 会列出两处供你选择停哪一份）。");
+                }
+            }
+            catch { }
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// 找另一处仍在启用的同名 MPlot.bundle（不含本次要停的那份）。
+        /// 只做只读检查，不改名、不删除——停哪一份由用户决定（P0-2）。
+        /// </summary>
+        private static string FindOtherBundleDir(string currentBundleDir)
+        {
+            try
+            {
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string app = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string[] roots = new string[]
+                {
+                    string.IsNullOrEmpty(pf) ? "" : Path.Combine(Path.Combine(pf, "Autodesk"), "ApplicationPlugins"),
+                    string.IsNullOrEmpty(app) ? "" : Path.Combine(Path.Combine(app, "Autodesk"), "ApplicationPlugins")
+                };
+                string cur = (currentBundleDir ?? "").TrimEnd('\\');
+                foreach (string r in roots)
+                {
+                    if (string.IsNullOrEmpty(r)) continue;
+                    string cand = Path.Combine(r, "MPlot.bundle");
+                    if (!Directory.Exists(cand)) continue;
+                    if (!string.IsNullOrEmpty(cur) &&
+                        string.Equals(cand.TrimEnd('\\'), cur, StringComparison.OrdinalIgnoreCase)) continue;
+                    return cand;
+                }
+            }
+            catch { }
+            return "";
         }
 
         /// <summary>提权重试改名：把 move 命令写进 %TEMP% 的临时 bat，用 runas 提权跑一次。

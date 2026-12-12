@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -403,6 +403,82 @@ namespace MPlot
         }
     }
 
+    // ================================================================ 原子落盘（P0-3）
+    /// <summary>
+    /// 配置 / 图框库的落盘与坏文件隔离工具（P0-3）。
+    /// 旧实现直接 File.WriteAllText 截断重写：写一半断电、记事本存成 ANSI、
+    /// 两个 CAD 同时保存，都会让配置/图框库静默变成默认值，下次保存再把原文件覆盖掉。
+    /// </summary>
+    internal static class ConfigStore
+    {
+        /// <summary>
+        /// 原子写文件：先写同目录临时文件，成功后替换目标，并保留一份 .bak。
+        /// ① 写临时文件再替换（File.Replace 有旧文件时原子替换并自动生成备份）；
+        /// ② 首次写入（无旧文件）用 Move 落地；
+        /// ③ 无论哪条路径都额外留一份 .bak，坏文件还能人工救。
+        /// </summary>
+        internal static void AtomicWriteAllText(string path, string content)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentNullException("path");
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                File.WriteAllText(tmp, content, new UTF8Encoding(false));
+                // 写完先确认落盘完整（0 字节视为失败，绝不拿去替换好文件）
+                FileInfo fi = new FileInfo(tmp);
+                if (!fi.Exists || fi.Length == 0) throw new IOException("临时文件写入后为空，已放弃替换");
+
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        // File.Replace：原子替换 + 自动把旧文件留成 .bak
+                        File.Replace(tmp, path, path + ".bak", true);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        // 跨卷/权限等场景 Replace 失败：退回「先备份再 Move」，仍不直接截断原文件
+                        Logger.Verbose("File.Replace 失败，改用备份 + Move：" + ex.Message);
+                        try { File.Copy(path, path + ".bak", true); } catch { }
+                        File.Delete(path);
+                        File.Move(tmp, path);
+                        return;
+                    }
+                }
+                File.Move(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// 读取失败时把坏文件改名保留（frames.json → frames.json.corrupt-时间戳），
+        /// 绝不让后续 Save 用默认值把它覆盖掉（P0-3）。
+        /// </summary>
+        internal static string QuarantineCorrupt(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return "";
+                string dst = path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                File.Move(path, dst);
+                Logger.Warn("已把损坏的文件改名保留：" + dst);
+                return dst;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("损坏文件改名保留失败：" + ex.Message);
+                return "";
+            }
+        }
+    }
+
     // ================================================================ 图框库
     public sealed class FrameLibrary
     {
@@ -424,106 +500,124 @@ namespace MPlot
             return StoreDir;
         }
 
-        public static FrameLibrary Load()
+    public static FrameLibrary Load()
+    {
+        LastLoadError = "";
+        try
         {
-            try
+            if (File.Exists(DefaultPath))
             {
-                if (File.Exists(DefaultPath))
+                string json = File.ReadAllText(DefaultPath, Encoding.UTF8);
+                FrameLibrary lib = MiniJson.ToObject<FrameLibrary>(json);
+                if (lib != null && lib.Frames != null)
                 {
-                    string json = File.ReadAllText(DefaultPath, Encoding.UTF8);
-                    FrameLibrary lib = MiniJson.ToObject<FrameLibrary>(json);
-                    if (lib != null && lib.Frames != null)
+                    for (int i = 0; i < lib.Frames.Count; i++)
                     {
-                        for (int i = 0; i < lib.Frames.Count; i++)
-                        {
-                            if (lib.Frames[i].Paper == null) lib.Frames[i].Paper = PaperPresets.Get("A1");
-                            // 存量升级：空模板或老默认 A_C_B → 新默认（图号_图名_图框大小）；用户自定义模板原样保留
-                            string t = lib.Frames[i].NameTemplate;
-                            if (string.IsNullOrWhiteSpace(t) || t == "A_C_B" || t == "A_C_T")
-                                lib.Frames[i].NameTemplate = Naming.DefaultTemplate;
-                        }
-                        return lib;
+                        if (lib.Frames[i].Paper == null) lib.Frames[i].Paper = PaperPresets.Get("A1");
+                        // 存量升级：空模板或老默认 A_C_B → 新默认（图号_图名_图框大小）；用户自定义模板原样保留
+                        string t = lib.Frames[i].NameTemplate;
+                        if (string.IsNullOrWhiteSpace(t) || t == "A_C_B" || t == "A_C_T")
+                            lib.Frames[i].NameTemplate = Naming.DefaultTemplate;
                     }
+                    return lib;
                 }
+                // ★ P0-3：文件在但解析不出结构 = 坏文件。旧实现只写日志回落默认库，
+                //   下一次 Save 就把用户的图框库彻底覆盖掉。现在改名保留并弹窗告知。
+                string kept = ConfigStore.QuarantineCorrupt(DefaultPath);
+                LastLoadError = "图框库文件已损坏，无法读取。已改名保留为："
+                    + (string.IsNullOrEmpty(kept) ? DefaultPath : kept)
+                    + "\r\n本次使用默认图框库；请检查该文件或从 .bak 恢复。";
+                Logger.Warn(LastLoadError);
             }
-            catch (Exception ex) { Logger.Warn("图框库读取失败，已回落默认库：" + ex.Message); }
-            return CreateDefault();
         }
-
-        public void Save()
+        catch (Exception ex)
         {
-            EnsureDir();
-            Renumber();
-            File.WriteAllText(DefaultPath, MiniJson.Stringify(this), new UTF8Encoding(false));
+            string kept = ConfigStore.QuarantineCorrupt(DefaultPath);
+            LastLoadError = "图框库读取失败：" + ex.Message
+                + (string.IsNullOrEmpty(kept) ? "" : "\r\n原文件已改名保留为：" + kept)
+                + "\r\n本次使用默认图框库。";
+            Logger.Warn("图框库读取失败，已回落默认库：" + ex.Message);
         }
-
-        /// <summary>导出整套项目图框库配置（含版本、项目名、全部条目），供项目复用。</summary>
-        public void ExportTo(string path)
-        {
-            File.WriteAllText(path, MiniJson.Stringify(this), new UTF8Encoding(false));
-        }
-
-        /// <summary>导入；mode=replace 覆盖 / merge 按块名合并（同块名以导入文件为准）。</summary>
-        public static FrameLibrary ImportFrom(string path, FrameLibrary current, bool merge)
-        {
-            FrameLibrary incoming = MiniJson.ToObject<FrameLibrary>(File.ReadAllText(path, Encoding.UTF8));
-            if (incoming == null || incoming.Frames == null) throw new InvalidDataException("不是有效的图框库文件");
-            foreach (FrameEntry f in incoming.Frames) if (f.Paper == null) f.Paper = PaperPresets.Get("A1");
-            if (!merge) { incoming.Save(); return incoming; }
-
-            FrameLibrary result = current ?? new FrameLibrary();
-            result.ProjectName = incoming.ProjectName;
-            foreach (FrameEntry f in incoming.Frames)
-            {
-                FrameEntry old = result.Frames.FirstOrDefault(x => string.Equals(x.BlockName, f.BlockName, StringComparison.OrdinalIgnoreCase));
-                if (old == null) result.Frames.Add(f);
-                else
-                {
-                    int seq = old.Seq;
-                    int idx = result.Frames.IndexOf(old);
-                    result.Frames[idx] = f;
-                    result.Frames[idx].Seq = seq;
-                }
-            }
-            result.Save();
-            return result;
-        }
-
-        public void Renumber()
-        {
-            for (int i = 0; i < Frames.Count; i++) Frames[i].Seq = i + 1;
-        }
-
-        public IEnumerable<FrameEntry> Active { get { return Frames.Where(f => !f.Deleted && !string.IsNullOrWhiteSpace(f.BlockName)); } }
-
-        /// <summary>首次运行的示例库：天正 / 常见设计院图框块名，用户可直接改或删。</summary>
-        public static FrameLibrary CreateDefault()
-        {
-            FrameLibrary lib = new FrameLibrary { ProjectName = "默认项目" };
-            string[] demo = { "A1图框", "A2图框", "A3图框", "TK_A1", "TK_A2", "图框_A1", "TCH_TITLE_A1" };
-            int i = 0;
-            foreach (string n in demo)
-            {
-                string sz = n.Contains("A2") ? "A2" : (n.Contains("A3") ? "A3" : "A1");
-                lib.Frames.Add(new FrameEntry
-                {
-                    Seq = ++i,
-                    BlockName = n,
-                    Paper = PaperPresets.Get(sz),
-                    Priority = 10 + i,
-                    NameTemplate = Naming.DefaultTemplate,
-                    TagDrawNo = "图号",
-                    TagTitle = "图名",
-                    TagRev = "版次",
-                    Note = "示例条目，按你的图框实际块名修改"
-                });
-            }
-            return lib;
-        }
+        return CreateDefault();
     }
 
-    // ================================================================ 全局配置
-    /// <summary>打印设置 / 其余设置 两个面板共用的持久化配置。</summary>
+    /// <summary>★ P0-3：最近一次 Load 失败的原因（供 UI 弹窗告知用户）；成功时为空串。</summary>
+    public static string LastLoadError { get; private set; }
+
+    public void Save()
+    {
+        EnsureDir();
+        Renumber();
+        ConfigStore.AtomicWriteAllText(DefaultPath, MiniJson.Stringify(this));
+    }
+
+    /// <summary>导出整套项目图框库配置（含版本、项目名、全部条目），供项目复用。</summary>
+    public void ExportTo(string path)
+    {
+        File.WriteAllText(path, MiniJson.Stringify(this), new UTF8Encoding(false));
+    }
+
+    /// <summary>导入；mode=replace 覆盖 / merge 按块名合并（同块名以导入文件为准）。</summary>
+    public static FrameLibrary ImportFrom(string path, FrameLibrary current, bool merge)
+    {
+        FrameLibrary incoming = MiniJson.ToObject<FrameLibrary>(File.ReadAllText(path, Encoding.UTF8));
+        if (incoming == null || incoming.Frames == null) throw new InvalidDataException("不是有效的图框库文件");
+        foreach (FrameEntry f in incoming.Frames) if (f.Paper == null) f.Paper = PaperPresets.Get("A1");
+        if (!merge) { incoming.Save(); return incoming; }
+
+        FrameLibrary result = current ?? new FrameLibrary();
+        result.ProjectName = incoming.ProjectName;
+        foreach (FrameEntry f in incoming.Frames)
+        {
+            FrameEntry old = result.Frames.FirstOrDefault(x => string.Equals(x.BlockName, f.BlockName, StringComparison.OrdinalIgnoreCase));
+            if (old == null) result.Frames.Add(f);
+            else
+            {
+                int seq = old.Seq;
+                int idx = result.Frames.IndexOf(old);
+                result.Frames[idx] = f;
+                result.Frames[idx].Seq = seq;
+            }
+        }
+        result.Save();
+        return result;
+    }
+
+    public void Renumber()
+    {
+        for (int i = 0; i < Frames.Count; i++) Frames[i].Seq = i + 1;
+    }
+
+    public IEnumerable<FrameEntry> Active { get { return Frames.Where(f => !f.Deleted && !string.IsNullOrWhiteSpace(f.BlockName)); } }
+
+    /// <summary>首次运行的示例库：天正 / 常见设计院图框块名，用户可直接改或删。</summary>
+    public static FrameLibrary CreateDefault()
+    {
+        FrameLibrary lib = new FrameLibrary { ProjectName = "默认项目" };
+        string[] demo = { "A1图框", "A2图框", "A3图框", "TK_A1", "TK_A2", "图框_A1", "TCH_TITLE_A1" };
+        int i = 0;
+        foreach (string n in demo)
+        {
+            string sz = n.Contains("A2") ? "A2" : (n.Contains("A3") ? "A3" : "A1");
+            lib.Frames.Add(new FrameEntry
+            {
+                Seq = ++i,
+                BlockName = n,
+                Paper = PaperPresets.Get(sz),
+                Priority = 10 + i,
+                NameTemplate = Naming.DefaultTemplate,
+                TagDrawNo = "图号",
+                TagTitle = "图名",
+                TagRev = "版次",
+                Note = "示例条目，按你的图框实际块名修改"
+            });
+        }
+        return lib;
+    }
+}
+
+// ================================================================ 全局配置
+/// <summary>打印设置 / 其余设置 两个面板共用的持久化配置。</summary>
     public sealed class GlobalConfig
     {
         // ---- 打印设置 ----
@@ -601,14 +695,27 @@ namespace MPlot
         {
             GlobalConfig c = new GlobalConfig();
             c.SetDefaults();
+            LastLoadError = "";
             try
             {
                 if (File.Exists(ConfigPath)) MiniJson.Populate(File.ReadAllText(ConfigPath, Encoding.UTF8), c);
             }
-            catch (Exception ex) { Logger.Warn("配置读取失败，使用默认值：" + ex.Message); }
+            catch (Exception ex)
+            {
+                // ★ P0-3：配置损坏时旧实现只写日志回落默认，下次 Save 直接覆盖原文件。
+                // 现在把坏文件改名保留，并留下原因供 UI 弹窗告知。
+                string kept = ConfigStore.QuarantineCorrupt(ConfigPath);
+                LastLoadError = "打印设置文件已损坏，无法读取：" + ex.Message
+                    + (string.IsNullOrEmpty(kept) ? "" : "\r\n原文件已改名保留为：" + kept)
+                    + "\r\n本次使用默认设置。";
+                Logger.Warn("配置读取失败，使用默认值：" + ex.Message);
+            }
             MigrateConfig(c);
             return c;
         }
+
+        /// <summary>★ P0-3：最近一次 Load 失败的原因（供 UI 弹窗告知用户）；成功时为空串。</summary>
+        public static string LastLoadError { get; private set; }
 
         /// <summary>一次性配置迁移。旧版本默认「打印前预览」开，导致批量导出每张先渲染一遍预览、整批工作量翻倍；
         /// 这里把旧配置残留的 PreviewBeforePrint=true 重置为关（用户若确实需要，在设置里重新勾选即可）。</summary>
@@ -628,7 +735,7 @@ namespace MPlot
         public void Save()
         {
             FrameLibrary.EnsureDir();
-            File.WriteAllText(ConfigPath, MiniJson.Stringify(this), new UTF8Encoding(false));
+            ConfigStore.AtomicWriteAllText(ConfigPath, MiniJson.Stringify(this));
         }
 
         private void SetDefaults()

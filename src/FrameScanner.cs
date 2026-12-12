@@ -38,6 +38,13 @@ namespace MPlot
         public SheetStatus Status { get; set; }
         /// <summary>目标 PDF 已存在时用户明确选了「覆盖」才为 true；默认 false，绝不悄悄覆盖。</summary>
         public bool AllowOverwrite { get; set; }
+        /// <summary>
+        /// ★ P0-13：用户做「跳过/覆盖」决定时对应的目标 PDF 路径（不含扩展名的完整路径）。
+        /// 旧实现只写 AllowOverwrite / Status=Skipped 就再也不复位：回清单改文件名或改纸张后，
+        /// 仍静默跳过或仍无条件覆盖另一个既有文件。现在决定绑定当时的目标路径，
+        /// 路径一变就清除决定，由下一次预检重新询问。
+        /// </summary>
+        public string DecisionTarget { get; set; }
         /// <summary>本次任务里本张图纸的临时 PDF 路径（任务临时目录内），成功后才移到最终文件名。</summary>
         public string TempPdfPath { get; set; }
         public Point3d Center { get; set; }

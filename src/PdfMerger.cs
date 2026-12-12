@@ -28,15 +28,27 @@ namespace MPlot
                 .Where(f => !string.IsNullOrEmpty(f) && File.Exists(f) && new FileInfo(f).Length > 0)
                 .ToList();
             if (valid.Count == 0) { error = "没有可合并的 PDF"; return false; }
-            if (valid.Count == 1)
+            // ★ P0-11：调用方已校验「应合并张数 = 实际存在非空数」；
+            //   这里再兜一层：有效数少于传入数就明说丢了哪些，绝不静默少页还报成功。
+            int expected = files == null ? 0 : files.Count;
+            if (valid.Count != expected)
             {
-                try { File.Copy(valid[0], outputPath, true); channel = "单页直接复制"; return true; }
-                catch (Exception ex) { error = "单页复制失败：" + ex.Message; return false; }
+                List<string> lost = (files ?? new List<string>())
+                    .Where(f => string.IsNullOrEmpty(f) || !File.Exists(f) || new FileInfo(f).Length == 0)
+                    .Select(f => string.IsNullOrEmpty(f) ? "(空路径)" : Path.GetFileName(f)).ToList();
+                error = "应合并 " + expected + " 张，实际可用 " + valid.Count + " 张；缺失："
+                      + string.Join("、", lost.Take(10).ToArray()) + (lost.Count > 10 ? " …" : "");
+                Logger.Warn("PDF 合并已取消（防缺页合集）：" + error);
+                return false;
             }
 
             string dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
+            // ★ P0-12：先写同目录临时文件，校验通过才原子替换最终名。
+            //   旧实现直接往最终名写，失败只删 0 字节半成品——非空残缺合集会留在原名下，
+            //   重合并生成 (2)，用户极易误交损坏文件；而且失败时旧的好合集也没了。
+            string tmpOut = outputPath + ".merging-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
             bool gsFirst = cfg.MergeMode == MergeMode.GhostscriptFirst;
             List<string> errors = new List<string>();
             string[] order = gsFirst ? new[] { "gs", "builtin" } : new[] { "builtin", "gs" };
@@ -45,26 +57,149 @@ namespace MPlot
                 if (cfg.MergeMode == MergeMode.GhostscriptOnly && c == "builtin") continue;
                 string e;
                 bool ok = c == "gs"
-                    ? MergeWithGhostscript(valid, outputPath, cfg, out e)
-                    : MergeWithBuiltInOrPdfSharp(valid, outputPath, out e, out channel);
+                    ? MergeWithGhostscript(valid, tmpOut, cfg, out e)
+                    : MergeWithBuiltInOrPdfSharp(valid, tmpOut, out e, out channel);
                 if (ok)
                 {
-                    // 校验产物不是 0 字节
-                    if (File.Exists(outputPath) && new FileInfo(outputPath).Length > 0)
+                    // 校验产物：非空 + 头尾完整 + 页数与应合并数一致
+                    string verr;
+                    if (ValidateMerged(tmpOut, valid.Count, out verr))
                     {
                         if (c == "gs") channel = "Ghostscript";
                         else if (string.IsNullOrEmpty(channel)) channel = "内置合并";
-                        return true;
+                        string rerr;
+                        if (AtomicReplace(tmpOut, outputPath, out rerr))
+                        {
+                            Logger.Info("合并产物已校验并归位：" + outputPath);
+                            return true;
+                        }
+                        e = "归位失败：" + rerr;
                     }
-                    e = "合并产物为空文件";
+                    else
+                    {
+                        e = "合并产物校验未通过：" + verr;
+                    }
                 }
                 channel = "";
                 errors.Add((c == "gs" ? "Ghostscript" : "内置合并") + "：" + e);
-                TryDeletePartial(outputPath);
+                TryDeletePartial(tmpOut);
             }
+            // 失败：临时文件已清，最终名保持原样（旧的完好合集还在）
+            try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
             error = string.Join(" | ", errors.ToArray());
-            Logger.Warn("PDF 合并失败（单页文件已保留）：" + error);
+            Logger.Warn("PDF 合并失败（单页文件与已有合集均已保留）：" + error);
             return false;
+        }
+
+        /// <summary>
+        /// 校验合并产物（P0-12）：非空 + PDF 头 + 尾部 EOF + 页数与应合并数一致。
+        /// 页数取 /Type /Page 出现次数（不含 /Pages）；数不准时只要求头尾完整，不因误判拦下好文件。
+        /// </summary>
+        private static bool ValidateMerged(string path, int expectedPages, out string error)
+        {
+            error = "";
+            try
+            {
+                if (!File.Exists(path)) { error = "产物不存在"; return false; }
+                FileInfo fi = new FileInfo(path);
+                if (fi.Length <= 0) { error = "产物为空文件"; return false; }
+                if (fi.Length < 100) { error = "产物过小（" + fi.Length + " 字节），不像有效 PDF"; return false; }
+
+                byte[] head = new byte[8];
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int n = fs.Read(head, 0, head.Length);
+                    string hs = System.Text.Encoding.ASCII.GetString(head, 0, Math.Max(0, n));
+                    if (!hs.StartsWith("%PDF-", StringComparison.OrdinalIgnoreCase))
+                    { error = "文件头不是 %PDF-"; return false; }
+
+                    int tailLen = (int)Math.Min(2048, fs.Length);
+                    byte[] tail = new byte[tailLen];
+                    fs.Seek(-tailLen, SeekOrigin.End);
+                    int tn = fs.Read(tail, 0, tailLen);
+                    string ts = System.Text.Encoding.ASCII.GetString(tail, 0, Math.Max(0, tn));
+                    if (ts.IndexOf("%%EOF", StringComparison.Ordinal) < 0)
+                    { error = "文件尾缺少 %%EOF（PDF 未写完整）"; return false; }
+                }
+
+                // 页数核对：数 /Type /Page（排除 /Pages）
+                if (expectedPages > 0)
+                {
+                    int pages = CountPages(path);
+                    if (pages > 0 && pages != expectedPages)
+                    {
+                        error = "页数不符：应 " + expectedPages + " 页，实际 " + pages + " 页";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex) { error = "校验异常：" + ex.Message; return false; }
+        }
+
+        /// <summary>数 PDF 里的 /Type /Page 对象数（排除 /Pages）；数不出来返回 0（不拦）。</summary>
+        private static int CountPages(string path)
+        {
+            try
+            {
+                string s = File.ReadAllText(path, System.Text.Encoding.ASCII);
+                int cnt = 0;
+                int i = 0;
+                while (true)
+                {
+                    i = s.IndexOf("/Type", i, StringComparison.Ordinal);
+                    if (i < 0) break;
+                    int j = i + 5;
+                    while (j < s.Length && (s[j] == ' ' || s[j] == '\r' || s[j] == '\n' || s[j] == '\t')) j++;
+                    if (j < s.Length && s[j] == '/')
+                    {
+                        int k = j + 1;
+                        while (k < s.Length && char.IsLetter(s[k])) k++;
+                        string nm = s.Substring(j + 1, Math.Max(0, k - j - 1));
+                        if (string.Equals(nm, "Page", StringComparison.Ordinal)) cnt++;
+                    }
+                    i += 5;
+                }
+                return cnt;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>
+        /// 原子归位（P0-12）：成功前绝不删旧文件。
+        /// 优先 File.Replace（原子 + 自动留 .bak）；不可用时退回「先备份旧文件再 Move」。
+        /// 失败时旧文件保持原样，并给出可恢复路径。
+        /// </summary>
+        private static bool AtomicReplace(string tmp, string final, out string error)
+        {
+            error = "";
+            try
+            {
+                if (File.Exists(final))
+                {
+                    try
+                    {
+                        File.Replace(tmp, final, final + ".bak", true);
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Verbose("File.Replace 失败，改用备份 + Move：" + ex.Message);
+                        try { File.Copy(final, final + ".bak", true); } catch { }
+                        File.Delete(final);
+                        File.Move(tmp, final);
+                        return true;
+                    }
+                }
+                File.Move(tmp, final);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message + "（新合集仍在：" + tmp + "，旧合集未动；可手动把新文件改名为 "
+                      + Path.GetFileName(final) + "）";
+                return false;
+            }
         }
 
         /// <summary>先用零依赖内置合并；遇到不支持的 PDF 结构时，若编译启用了 PdfSharp 再试它。</summary>

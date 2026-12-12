@@ -32,12 +32,19 @@ $files = @(
   (Join-Path $src 'BuiltInPdfMerge.cs')
 )
 foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { Write-Host ('FAIL  缺文件 ' + $f) -ForegroundColor Red; exit 1 } }
-$args = @('/nologo', '/target:exe', '/platform:anycpu', '/utf8output', ('/out:' + $exe)) + $files
-& $csc $args 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
-if (-not (Test-Path -LiteralPath $exe)) { Write-Host 'FAIL  测试程序编译失败' -ForegroundColor Red; exit 1 }
+# ★ 必须先删掉上一轮的 exe：否则编译失败时 Test-Path 仍然为真，
+#   脚本会接着跑旧 exe 并打印 PASS —— 这会让「改了没测」伪装成「实测通过」。
+if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
+$cscArgs = @('/nologo', '/target:exe', '/platform:anycpu', '/utf8output', ('/out:' + $exe)) + $files
+& $csc $cscArgs 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+$cscCode = $LASTEXITCODE
+if ($cscCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
+  Write-Host ('FAIL  测试程序编译失败（csc 退出码 ' + $cscCode + '）—— 已删除旧 exe，绝不用旧程序冒充本轮结果') -ForegroundColor Red
+  exit 1
+}
 Write-Host ('  OK  selftest.exe  ' + (Get-Item -LiteralPath $exe).Length + ' bytes') -ForegroundColor Green
 
-Write-Host '=== [C] 运行 4 组纯逻辑断言 ===' -ForegroundColor Cyan
+Write-Host '=== [C] 运行 5 组纯逻辑断言 ===' -ForegroundColor Cyan
 & $exe $work 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
 $logicCode = $LASTEXITCODE
 

@@ -618,8 +618,13 @@ def check_behavior(raw_map):
         issues.append("设置里仍有已失效的 PreviewBeforePrint 开关（整批预览闸门已撤，会误导用户）")
     if 'PreviewBeforePrint = false' not in models:
         issues.append("PreviewBeforePrint 旧字段默认不为 false，老配置迁移后仍可能触发整批预览")
-    if "class PrintPreviewForm" not in forms or "RenderPreview" not in forms:
-        issues.append("缺打印预览窗口 PrintPreviewForm 或渲染调用")
+    # 2026-12-12 审计 P0-9 / P0-14：整批预览窗与图片预览窗已按审计要求删除，
+    # 清单行预览改为直接出 PDF。旧规则「必须保留 PrintPreviewForm / RenderPreview」已作废，
+    # 改为要求「不得复活旧图片预览链路」。
+    if "class PrintPreviewForm" in forms or "RenderPreview(" in forms:
+        issues.append("已删除的整批预览窗 / 图片预览链路又复活（预览与导出脱节 + DoEvents 重入）")
+    else:
+        checks.append("旧整批预览窗与图片预览链路已删除（预览统一走 PDF，所见即所得）")
     if "PreviewHook" not in batch or "BuildRequest" not in batch:
         issues.append("缺共用打印参数 BuildRequest / 可恢复的预览钩子 PreviewHook")
     if "RenderPreview" not in plotter or "PublishToWeb PNG.pc3" not in plotter:
@@ -1186,10 +1191,11 @@ def check_round9():
         checks.append("单张预览请求入口已加（与导出同一套 BuildRequest）")
     else:
         issues.append("第九轮回退：单张预览请求入口缺失，预览与导出可能不一致")
+    # 2026-12-12 审计 P0-9：单张图片预览窗已删除，改为直接出 PDF 用系统阅读器看。
     if "class SingleSheetPreviewForm" in forms:
-        checks.append("单张预览窗已加（大图查看，关闭删临时 PNG）")
+        issues.append("第九轮回退：已删除的图片预览窗又复活（按宽高比挑介质，预览与导出脱节）")
     else:
-        issues.append("第九轮回退：单张预览窗缺失")
+        checks.append("单张预览改为直接出 PDF（复用真实导出链路，预览所见 = 导出所得）")
     if "PreviewRow(e.RowIndex)" in form and "Plotter.RenderPreview" in form:
         checks.append("点预览按钮渲染该行（RenderPreview，失败直接报原因）")
     else:
@@ -1283,16 +1289,16 @@ def check_round10():
         checks.append("库优先已拿掉（库里记错的纸张不再压过量出来的真实纸张）")
     else:
         issues.append("第十轮回退：GuessScaled 里库优先还在，A1 仍会被认成 A3")
-    # 3. 单张预览可自由缩放/平移
-    if "private void SetZoom" in forms and "private void FitZoom" in forms \
-            and "Canvas_MouseWheel" in forms and "Pic_MouseDown" in forms:
-        checks.append("单张预览可自由缩放（滚轮以鼠标为中心）/ 拖动平移 / 适合窗口")
+    # 3. 单张预览：2026-12-12 审计 P0-9 起改为直接出 PDF，
+    #    不再有「滚轮缩放 / 实际大小」这类图片预览窗交互（由系统 PDF 阅读器负责）。
+    if "class SingleSheetPreviewForm" in forms or "RenderPreview(" in forms:
+        issues.append("第十轮回退：图片预览窗又复活（预览与导出脱节）")
     else:
-        issues.append("第十轮回退：单张预览不能自由放大")
-    if "实际大小 (100%)" in forms and "UpdateZoomLabel" in forms:
-        checks.append("单张预览有实际大小按钮与缩放百分比")
+        checks.append("单张预览走 PDF（不再有第二套介质/比例逻辑与图片预览窗交互）")
+    if "RenderPreviewPdf" in forms or "RenderPreviewPdf" in read("src/UI/FrameBatchForm.cs"):
+        checks.append("单张预览用 PDF 渲染入口（与导出同一套 PlotRequest）")
     else:
-        issues.append("第十轮回退：单张预览缺实际大小/缩放百分比")
+        issues.append("第十轮回退：单张预览缺 PDF 渲染入口")
     # 4. 导出前整批预览闸门撤掉
     if "BatchEngine.PreviewHook = delegate" not in commands:
         checks.append("导出前整批预览闸门已撤（钩子不再注册，导出不再弹整批预览）")
@@ -1302,10 +1308,12 @@ def check_round10():
         checks.append("设置里「打印前先预览」开关已去掉（不再误导）")
     else:
         issues.append("第十轮回退：设置里还有已失效的预览开关")
-    if "class PrintPreviewForm" in forms and "PreviewHook" in read("src/BatchEngine.cs"):
-        checks.append("窗体与钩子机制保留（PrintPreviewForm / PreviewHook，可恢复）")
+    # 2026-12-12 审计 P0-14：整批预览窗已按审计要求删除（DoEvents 重入风险），
+    # PreviewHook 机制保留但保持未注册——不再要求「窗体可恢复」。
+    if "PreviewHook" in read("src/BatchEngine.cs") and "class PrintPreviewForm" not in forms:
+        checks.append("整批预览窗已删除、PreviewHook 机制保留未注册（不再半死不活）")
     else:
-        issues.append("第十轮回退：预览窗体/钩子机制被删光，无法恢复")
+        issues.append("第十轮回退：整批预览窗状态不对（应删除窗体、仅保留未注册的钩子机制）")
     # 5. 改纸张时比例清回自动；顶部比例填 0 一键清回自动
     if "ApplyPaperToSelected" in form and form.count("ScaleDenominator = 0;") >= 4:
         checks.append("改纸张时比例清回自动（批量与单行下拉都清，A0 改 A3 不再只打局部）")
@@ -1664,6 +1672,185 @@ def check_round15():
     return checks, issues
 
 
+def check_round16():
+    """2026-12-12 审计第二批「不再丢文件 / 装得上」：
+    P0-1 单一安装路径（install_fixed.bat 转调 install.ps1）、
+    P0-2 双 bundle 统一策略（安装自动停用另一份 / 卸载列详情让用户选）、
+    P0-3 配置原子保存 + 备份 + 损坏告知、
+    P0-9 预览脱节（旧图片预览链路删除，改为直接出 PDF）、
+    P0-11 合集丢页 / 碰撞越界、P0-12 原子替换、
+    P0-13 跳过/覆盖决定绑定目标路径、P0-14 预览重入（整批预览窗删除）。grep 级别。"""
+    checks, issues = [], []
+    models = read("src/Models.cs")
+    engine = read("src/BatchEngine.cs")
+    merger = read("src/PdfMerger.cs")
+    plotter = read("src/Plotter.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    commands = read("src/Commands.cs")
+    uninstaller = read("src/Uninstaller.cs")
+    scanner = read("src/FrameScanner.cs")
+
+    bat = ""
+    bp = os.path.join(ROOT, "部署-管理员运行", "install_fixed.bat")
+    if os.path.isfile(bp):
+        bat = open(bp, encoding="utf-8-sig", errors="replace").read()
+    inst = read("tools/install.ps1")
+    uni = read("tools/uninstall.ps1")
+
+    # ---- P0-1 单一安装路径 ----
+    if "PrebuiltDll" in inst and "-PrebuiltDll" in bat:
+        checks.append("P0-1：预编译安装转调 tools/install.ps1（复用建 bundle/冲突检查/清标记）")
+    else:
+        issues.append("第十六轮回退：install_fixed.bat 又变回独立安装路径（或 install.ps1 不支持 -PrebuiltDll）")
+    if "ApplicationPlugins\\MPlot.bundle\\Contents" in bat or 'DST=C:\\Program Files' in bat:
+        issues.append("第十六轮回退：install_fixed.bat 又硬编码目标目录（不建 bundle、不查冲突、不清标记）")
+    else:
+        checks.append("P0-1：install_fixed.bat 不再硬编码目标目录")
+
+    # ---- P0-2 双 bundle ----
+    if "Move-Item -LiteralPath $otherBundle" in inst:
+        checks.append("P0-2：安装时自动改名停用另一份 bundle（不再静默并存）")
+    else:
+        issues.append("第十六轮回退：安装时又只警告并允许双份 bundle 并存")
+    if "DllKb" in uni and "$Found[$n - 1].Path" in uni:
+        checks.append("P0-2：卸载枚举两处、显示每份路径/DLL 大小/时间，由用户选停哪一份")
+    else:
+        issues.append("第十六轮回退：卸载又把两个位置无区别一起改名（可能误停另一套 MPlot）")
+    if "FindOtherBundleDir" in uninstaller:
+        checks.append("P0-2：MP_UNINSTALL 明确报告另一份仍在（与卸载脚本口径一致）")
+    else:
+        issues.append("第十六轮回退：MP_UNINSTALL 不再报告另一份 bundle")
+
+    # ---- P0-3 配置原子保存 ----
+    if "AtomicWriteAllText" in models and "QuarantineCorrupt" in models:
+        checks.append("P0-3：配置/图框库原子保存（临时文件 + 替换 + .bak），坏文件改名保留")
+    else:
+        issues.append("第十六轮回退：配置又直接 File.WriteAllText 截断重写（断电/并发即丢数据）")
+    if "LastLoadError" in models and "LastLoadError" in commands:
+        checks.append("P0-3：读取失败弹窗告知用户（不再静默回落默认库）")
+    else:
+        issues.append("第十六轮回退：配置损坏又只写日志静默回落默认")
+    if re.search(r"File\.WriteAllText\(\s*(DefaultPath|ConfigPath)", models):
+        issues.append("第十六轮回退：Save 又直接写 DefaultPath/ConfigPath（未走原子替换）")
+    else:
+        checks.append("P0-3：Save 不再直接截断写目标文件")
+
+    # ---- P0-9 / P0-14 预览 ----
+    if "PrintPreviewForm" not in forms.replace("//", "") or \
+            "public sealed class PrintPreviewForm" not in forms:
+        checks.append("P0-14：整批预览窗（DoEvents 重入风险）已删除，不再半死不活")
+    else:
+        issues.append("第十六轮回退：整批预览窗又回来了（生成期间可点确认/取消/重生成）")
+    # 只看真正的代码声明（注释里回顾旧实现时提到的名字不算）
+    plotter_code = "\n".join(l.split("//")[0] for l in plotter.splitlines())
+    if "public static string RenderPreview(" not in plotter_code and "PickPreviewMedia" not in plotter_code:
+        checks.append("P0-9：旧图片预览链路已删除（不再按宽高比挑介质造成预览与导出脱节）")
+    else:
+        issues.append("第十六轮回退：RenderPreview / PickPreviewMedia 又回来了（预览只比宽高比）")
+    if "IsNonImageDevice" in plotter and "publishtoweb png.pc3" in plotter:
+        checks.append("P0-9：图片设备探测优先键全小写 + 精确匹配 + 排除 PDF/XPS")
+    else:
+        issues.append("第十六轮回退：图片设备探测又用大小写敏感 Contains（优先键永不命中）")
+    if "RenderPreviewPdf" in fbform:
+        checks.append("P0-9：清单行预览直接出 PDF（复用真实导出链路，预览所见 = 导出所得）")
+    else:
+        issues.append("第十六轮回退：清单行预览不再走 PDF 预览")
+
+    # ---- P0-11 合集丢页 / 碰撞越界 ----
+    if "ValidateMerged" in merger and "CountPages" in merger:
+        checks.append("P0-11：合并产物校验页数与头尾（绝不生成缺页合集还报成功）")
+    else:
+        issues.append("第十六轮回退：合并不再校验产物页数（缺页合集照样报成功）")
+    if "missing.Count > 0" in engine and "应合并" in engine:
+        checks.append("P0-11：合并前校验「应合并张数 = 实际存在非空数」，缺失即失败并列明")
+    else:
+        issues.append("第十六轮回退：合并前不再核对单页存在性（静默丢页）")
+    if "IsInsideDir" in engine and "FindMergeCollision" in engine:
+        checks.append("P0-11：合集名越界被拦、与单页/CSV/既有文件碰撞明示")
+    else:
+        issues.append("第十六轮回退：合集名又能写到输出目录外或静默覆盖单页")
+    if "NormalizeMergedFileName(cfg.MergedFileName)" in engine:
+        checks.append("P0-11：合集名使用侧再归一化一次（保存 + 使用双重清洗）")
+    else:
+        issues.append("第十六轮回退：合集名使用侧不再归一化")
+
+    # ---- P0-12 原子替换 ----
+    if "AtomicReplace" in merger and "File.Replace" in merger:
+        checks.append("P0-12：合并产物先落临时文件，校验通过才原子替换最终名（成功前不删旧文件）")
+    else:
+        issues.append("第十六轮回退：合并又直接写最终名（失败留损坏合集、重合并生成 (2)）")
+    if "File.Replace(produced, finalPdf" in engine:
+        checks.append("P0-12：单页归位改为原子替换（不再先删旧文件再 Move）")
+    else:
+        issues.append("第十六轮回退：单页归位又先 File.Delete 再 Move（跨盘/锁定时新旧同时丢）")
+
+    # ---- P0-13 决定残留 ----
+    if "DecisionTarget" in scanner and "InvalidateDecisionIfTargetChanged" in fbform:
+        checks.append("P0-13：跳过/覆盖决定绑定当时目标路径，路径一变即作废重问")
+    else:
+        issues.append("第十六轮回退：跳过/覆盖决定又只写标志不复位（改名后仍静默跳过或覆盖）")
+    if "InvalidateDecisionIfTargetChanged(s)" in fbform and "InvalidateDecisionIfTargetChanged(_items[i])" in fbform:
+        checks.append("P0-13：改名、改纸张、批量重算文件名三条路径都会失效旧决定")
+    else:
+        issues.append("第十六轮回退：有改名路径漏了失效旧决定")
+    return checks, issues
+
+
+def check_round17():
+    """2026-12-12 自测链路防伪（主动发现的验证漏洞，不是审计条目）：
+    第二批给 Models.cs 加 ConfigStore 后调了 Logger.Verbose，而自测工程里的
+    Logger 桩只有 Warn/Info → 测试工程编译失败；但 run.ps1 当时只判断 exe
+    是否存在，旧 exe 还在，于是「编译失败却跑旧程序打印 PASS=39 FAIL=0」，
+    ConfigStore 根本没被测到。本轮把这条链钉死。"""
+    checks, issues = [], []
+    run = read("tools/selftest/run.ps1")
+    st = read("tools/selftest/Selftest.cs")
+
+    # ---- ① 编译前必须删旧 exe ----
+    rm_at = run.find("Remove-Item -LiteralPath $exe")
+    csc_at = run.find("& $csc")
+    if rm_at != -1 and csc_at != -1 and rm_at < csc_at:
+        checks.append("自测防伪：编译前先删旧 exe（编译失败不会拿上一轮程序冒充本轮结果）")
+    else:
+        issues.append("第十七轮回退：run.ps1 又只判断 exe 是否存在（编译失败仍跑旧 exe 报 PASS）")
+
+    # ---- ② 必须检查 csc 退出码 ----
+    if "$cscCode" in run and "$cscCode -ne 0" in run:
+        checks.append("自测防伪：编译失败按 csc 退出码直接 FAIL 退出")
+    else:
+        issues.append("第十七轮回退：run.ps1 不看 csc 退出码")
+
+    # ---- ③ 不得拿 $args 当普通变量（PowerShell 自动变量，会被覆盖）----
+    if re.search(r"^\s*\$args\s*=", run, re.M):
+        issues.append("第十七轮回退：run.ps1 又把参数数组赋给自动变量 $args")
+    else:
+        checks.append("自测防伪：编译参数用独立变量，不覆盖 PowerShell 自动变量 $args")
+
+    # ---- ④ 测试替身必须与生产签名对齐 ----
+    if "public static void Verbose(" in st:
+        checks.append("自测防伪：Logger 桩补齐 Verbose（与 src/Logger.cs 签名对齐）")
+    else:
+        issues.append("第十七轮回退：Logger 桩又缺 Verbose（Models.cs 一调它测试工程就编译失败）")
+
+    # ---- ⑤ 新增的原子写逻辑必须有断言覆盖 ----
+    if "ConfigStore.AtomicWriteAllText" in st and "ConfigStore.QuarantineCorrupt" in st:
+        checks.append("自测覆盖：ConfigStore 原子写 / 坏文件隔离有实测断言")
+    else:
+        issues.append("第十七轮回退：第二批的 ConfigStore 没有自测断言（改了没测）")
+    if "LastLoadError" in st:
+        checks.append("自测覆盖：LastLoadError 暴露性有反射断言（不真调 Load，不动用户真实配置）")
+    else:
+        issues.append("第十七轮回退：LastLoadError 暴露性无断言")
+
+    # ---- ⑥ 编译清单必须包含 Models.cs ----
+    if "Models.cs" in run:
+        checks.append("自测防伪：编译清单含 Models.cs（ConfigStore 改动测得到）")
+    else:
+        issues.append("第十七轮回退：run.ps1 编译清单不含 Models.cs")
+    return checks, issues
+
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -1906,10 +2093,24 @@ def main():
     for i in r15_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or st_issues)
+    print("\n--- 第十六轮防回退自检（审计第二批 P0+P1：不再丢文件 / 装得上）---")
+    r16_checks, r16_issues = check_round16()
+    for c in r16_checks:
+        print("  " + c)
+    for i in r16_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第十七轮防回退自检（自测链路防伪：编译失败不许拿旧 exe 冒充通过）---")
+    r17_checks, r17_issues = check_round17()
+    for c in r17_checks:
+        print("  " + c)
+    for i in r17_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
-    print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助）")
+    print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
     return 0 if ok else 1
 
 

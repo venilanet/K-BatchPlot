@@ -13,7 +13,7 @@
 
   ★ 本文件必须保存为 UTF-8 with BOM，否则 Windows PowerShell 会把中文按 GBK 读。
 #>
-param([string]$AcadDir = '', [switch]$UserInstall, [switch]$CompileOnly)
+param([string]$AcadDir = '', [switch]$UserInstall, [switch]$CompileOnly, [string]$PrebuiltDll = '')
 
 $ErrorActionPreference = 'Continue'
 # Win7 的 PowerShell 2.0 跑在 .NET 2.0 上，控制台按系统 ANSI 代码页输出中文才不乱码。
@@ -367,11 +367,31 @@ $script:SrcDir = $Src
 
 # ------------------------------------------------------------------ 3. 编译
 Say ''
-Say '[3/5] 现场编译 MPlot.dll（不联网、不装任何东西）...'
 $built = $false
 $buildNote = ''
 
-if ($isNet8) {
+# ★ P0-1：预编译 DLL 模式。旧版 install_fixed.bat 是第二条安装路径——硬编码目标目录、
+#   不建 bundle、不写 PackageContents.xml、不查冲突 bundle、不清 uninstalled.flag、不验 DLL，
+#   新用户必失败，卸载过再跑还「成功」但菜单永不出现。现在统一走本脚本：
+#   只把「编译」这一步换成现成 DLL，后面建 bundle / 冲突检查 / 清标记 / SeriesMin 全部复用。
+if ($PrebuiltDll) {
+    Say '[3/5] 使用预编译 DLL（跳过现场编译）...'
+    if (-not (Test-Path -LiteralPath $PrebuiltDll)) { Die ('找不到预编译 DLL：' + $PrebuiltDll) }
+    $prebuilt = (Get-Item -LiteralPath $PrebuiltDll).FullName
+    $preSz = (Get-Item -LiteralPath $prebuilt).Length
+    if ($preSz -lt 20000) { Die ('预编译 DLL 体积异常（' + $preSz + ' 字节），疑似不完整：' + $prebuilt) }
+    try {
+        $outDir0 = Split-Path -Parent $outDll
+        if (-not (Test-Path -LiteralPath $outDir0)) { New-Item -ItemType Directory -Path $outDir0 -Force | Out-Null }
+        Copy-Item -LiteralPath $prebuilt -Destination $outDll -Force
+    } catch { Die ('复制预编译 DLL 失败：' + $_.Exception.Message) }
+    if (-not (Test-Path -LiteralPath $outDll)) { Die '预编译 DLL 复制后找不到目标文件' }
+    $built = $true
+    $buildNote = '预编译 DLL（' + [math]::Round($preSz / 1024, 1) + ' KB，未现场编译）'
+    Say ('   预编译 DLL：' + $prebuilt) 'DarkGray'
+    Say ('   体积：' + $preSz + ' 字节') 'DarkGray'
+}
+elseif ($isNet8) {
     $dn = Get-Command dotnet -ErrorAction SilentlyContinue
     if ($null -eq $dn) {
         Die 'AutoCAD 2025+ 需要 .NET 8 SDK 才能编译插件，本机没有 dotnet。请安装 .NET 8 SDK 后重跑，或改用 AutoCAD 2015-2024。'
@@ -459,9 +479,11 @@ if ($running.Count -gt 0) {
     Say '   ! 检测到 AutoCAD/天正正在运行；旧 DLL 可能被占用，若下面复制失败请先关掉 CAD 再重跑。' 'Yellow'
 }
 
-# H2：另一 ApplicationPlugins 位置若已有同名 MPlot.bundle（另一套 MPlot 或旧版），
-# 与本仓库同名同命令（MP_FRAME/MP_GENERAL），双份加载时哪个生效不可预测。
-# 先发现、先问用户，绝不静默并存。继续安装不会删除它。
+# ★ P0-2：双份 bundle 统一策略 = 「自动改名停用另一份 + 明确报告」。
+#   旧实现只警告并允许并存，两份同名同命令（MP_FRAME/MP_GENERAL）同时加载时哪个生效不可预测；
+#   而卸载脚本又把两个位置无区别一起改名，可能误停另一套 MPlot。
+#   现在安装时：发现另一份 → 列出路径/DLL 大小/时间 → 自动改名停用（不删除，可随时改回）→
+#   继续安装并明确报告停用结果。绝不静默并存。
 $otherBundle = ''
 if ($Target -like ($env:ProgramFiles + '*')) { $otherBundle = Join-Path $UserPlugins 'MPlot.bundle' }
 else { $otherBundle = Join-Path (Join-Path $env:ProgramFiles 'Autodesk\ApplicationPlugins') 'MPlot.bundle' }
@@ -474,11 +496,20 @@ if (Test-Path -LiteralPath $otherBundle) {
         $oi = Get-Item -LiteralPath $otherDll
         Say ('     其中 DLL：' + [math]::Round($oi.Length / 1024, 1) + ' KB，修改时间 ' + $oi.LastWriteTime) 'DarkGray'
     }
-    Say '     它可能是另一套 MPlot（WorkBuddy 版，命令也是 MP_FRAME/MP_GENERAL），' 'Yellow'
-    Say '     与本次安装同名同命令，双份加载时哪个生效不可预测。' 'Yellow'
-    Say '     建议：先确认它是不是你要保留的另一套插件；继续安装不会删除它。' 'Yellow'
-    $ans2 = Read-Host '   是否继续本次安装（Y 继续 / 其他任意键取消）'
+    Say '     它与本次安装同名同命令（MP_FRAME / MP_GENERAL），双份加载时哪个生效不可预测。' 'Yellow'
+    Say '     本次将把它改名停用（不删除任何文件），保证只有一份生效。' 'Yellow'
+    $ans2 = Read-Host '   按 Y 继续（自动停用另一份）/ 其他任意键取消本次安装'
     if ($ans2 -ne 'Y' -and $ans2 -ne 'y') { Die '已取消：另一位置的同名 MPlot.bundle 仍在，请先处理它再重跑安装。' }
+    $otherParent = Split-Path -Parent $otherBundle
+    $otherDisabled = Join-Path $otherParent ('MPlot.bundle.disabled-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    try {
+        Move-Item -LiteralPath $otherBundle -Destination $otherDisabled -ErrorAction Stop
+        Say ('   [OK] 已停用另一份 → ' + $otherDisabled) 'Green'
+        Say '        恢复方法：把该文件夹改回 MPlot.bundle 即可（但不要与本次安装同时启用）。' 'DarkGray'
+    }
+    catch {
+        Die ('停用另一份 MPlot.bundle 失败：' + $_.Exception.Message + '  —— 请手动把它改名或移走后再重跑安装。')
+    }
 }
 
 $parent = Split-Path -Parent $Target

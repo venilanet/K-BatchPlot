@@ -26,16 +26,31 @@ namespace MPlot
             try
             {
                 FrameLibrary.EnsureDir();
+                // ★ P0-3：文件存在但损坏时，Load 会把坏文件改名保留并给出原因，
+                //   这里必须弹窗告知——旧实现静默回落默认库，用户下次保存就把原数据覆盖没了。
                 if (!File.Exists(FrameLibrary.DefaultPath)) FrameLibrary.CreateDefault().Save();
                 if (!File.Exists(GlobalConfig.ConfigPath)) GlobalConfig.Current.Save();
+                string loadErr = "";
+                try { FrameLibrary lib0 = FrameLibrary.Load(); loadErr = FrameLibrary.LastLoadError ?? ""; } catch { }
+                if (string.IsNullOrEmpty(loadErr))
+                {
+                    try { GlobalConfig cfg0 = GlobalConfig.Load(); loadErr = GlobalConfig.LastLoadError ?? ""; } catch { }
+                }
+                if (!string.IsNullOrEmpty(loadErr))
+                {
+                    Logger.Warn("配置/图框库损坏提示：" + loadErr);
+                    try { Ui.Warn(loadErr); } catch { }
+                }
 
                 AcadUtil.EnsureMenuBarVisible();
                 bool menu = MenuBuilder.EnsureMenu();
 
                 // 导出前整批预览闸门已撤（2026-11-19）：清单里每行点「预览」已能逐张核对，
-                // 导出前再整批渲染是多余的，还拖时间。BatchEngine.PreviewHook 保持未注册
-                // （null），导出跳过整批预览、预检通过后直接出图。PrintPreviewForm 与
-                // PreviewHook 机制保留，想恢复整批预览时重新注册钩子即可。
+                // 导出前再整批渲染是多余的，还拖时间。
+                // ★ 2026-12-12 审计 P0-9 / P0-14：整批预览窗与图片预览窗已彻底删除
+                //   （旧预览用图片介质、只比宽高比，与导出必然可能脱节；生成期间还能重入点确认）。
+                //   清单行「预览」直接出 PDF（复用真实导出链路），预览所见 = 导出所得。
+                //   BatchEngine.PreviewHook 机制保留但保持未注册，不再有可达的旧预览路径。
 
                 // 有些单位用精简 CUI / 权限受限，Initialize 阶段 COM 菜单接口还没就绪，
                 // 首次创建会失败。切图纸时重试一次；再挂一个 Idle 兜底，保证「装完重启就有菜单」。

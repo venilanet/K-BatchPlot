@@ -54,6 +54,10 @@ namespace MPlot
     {
         public static void Warn(string s) { Console.WriteLine("    [stub-logger] " + s); }
         public static void Info(string s) { }
+        // ★ 生产 Logger.cs 有 Verbose（Logger.cs:40）。Models.cs 的 ConfigStore 会调它，
+        //   桩里缺这个方法会让测试工程编译失败 —— 而 run.ps1 以前只判断 exe 是否存在，
+        //   于是「编译失败却跑旧 exe 报 PASS」。桩必须与生产签名对齐。
+        public static void Verbose(string s) { }
     }
 
     // PaperPresets / PaperSpec 本来就定义在 Models.cs 里（无 CAD 依赖），直接用真实实现。
@@ -266,6 +270,65 @@ namespace MPlot
                       && !PaperPresets.TryParseDisplay("", out ps), "");
             }
             catch (Exception ex) { Check("Preflight helpers 组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            // ------------------------------------------------ 5. ConfigStore 原子落盘（第二批 P0-3）
+            Console.WriteLine("--- 5. ConfigStore ---");
+            try
+            {
+                string csDir = Path.Combine(dir, "cfgstore");
+                if (Directory.Exists(csDir)) Directory.Delete(csDir, true);
+                Directory.CreateDirectory(csDir);
+                string cfg = Path.Combine(csDir, "frames.json");
+
+                // ① 首次写入：无旧文件，走 Move 落地
+                ConfigStore.AtomicWriteAllText(cfg, "{\"v\":1}");
+                Check("原子写：首次写入落地",
+                      File.Exists(cfg) && File.ReadAllText(cfg, Encoding.UTF8) == "{\"v\":1}", "");
+
+                // ② 覆盖写入：旧内容必须留成 .bak，新内容替换成功
+                ConfigStore.AtomicWriteAllText(cfg, "{\"v\":2}");
+                string bak = cfg + ".bak";
+                Check("原子写：覆盖后新内容生效",
+                      File.ReadAllText(cfg, Encoding.UTF8) == "{\"v\":2}", "");
+                Check("原子写：旧内容留成 .bak 可人工救回",
+                      File.Exists(bak) && File.ReadAllText(bak, Encoding.UTF8) == "{\"v\":1}", "");
+
+                // ③ 不得残留临时文件
+                string[] leftovers = Directory.GetFiles(csDir, "*.tmp-*");
+                Check("原子写：成功路径不残留临时文件", leftovers.Length == 0,
+                      "tmp=" + leftovers.Length);
+
+                // ④ 写空内容必须抛异常，且绝不能拿空文件替换掉好文件
+                bool threw = false;
+                try { ConfigStore.AtomicWriteAllText(cfg, ""); }
+                catch (IOException) { threw = true; }
+                Check("原子写：空内容被拒绝",
+                      threw && File.ReadAllText(cfg, Encoding.UTF8) == "{\"v\":2}", "threw=" + threw);
+                Check("原子写：空内容失败后仍不残留临时文件",
+                      Directory.GetFiles(csDir, "*.tmp-*").Length == 0, "");
+
+                // ⑤ 坏文件隔离：原文件改名保留，内容一个字节都不能丢
+                string bad = Path.Combine(csDir, "broken.json");
+                File.WriteAllText(bad, "{这不是合法JSON", new UTF8Encoding(false));
+                string kept = ConfigStore.QuarantineCorrupt(bad);
+                Check("坏文件隔离：返回改名后的路径", !string.IsNullOrEmpty(kept) && kept.Contains(".corrupt-"), kept);
+                Check("坏文件隔离：原路径已移走", !File.Exists(bad), "");
+                Check("坏文件隔离：内容完整保留",
+                      !string.IsNullOrEmpty(kept) && File.Exists(kept)
+                      && File.ReadAllText(kept, Encoding.UTF8) == "{这不是合法JSON", "");
+                Check("坏文件隔离：文件不存在时返回空串",
+                      ConfigStore.QuarantineCorrupt(Path.Combine(csDir, "不存在.json")) == "", "");
+
+                // ⑥ 生产代码必须暴露 LastLoadError 供 UI 弹窗（只做反射存在性检查，
+                //    不真调 Load()，避免动到用户真实 %AppData%\MPlot\frames.json）
+                bool hasLibErr = typeof(FrameLibrary).GetProperty("LastLoadError") != null;
+                bool hasCfgErr = typeof(GlobalConfig).GetProperty("LastLoadError") != null;
+                Check("FrameLibrary / GlobalConfig 都暴露 LastLoadError", hasLibErr && hasCfgErr,
+                      "lib=" + hasLibErr + " cfg=" + hasCfgErr);
+
+                try { Directory.Delete(csDir, true); } catch { }
+            }
+            catch (Exception ex) { Check("ConfigStore 组", false, ex.GetType().Name + ": " + ex.Message); }
 
             Console.WriteLine("RESULT PASS=" + _pass + " FAIL=" + _fail);
             return _fail == 0 ? 0 : 1;

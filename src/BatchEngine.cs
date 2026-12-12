@@ -782,8 +782,24 @@ namespace MPlot
                                 // 临时目录出图时才需要归位；临时目录不可用时的直出模式 produced 已是最终路径
                                 if (!string.Equals(produced, finalPdf, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    if (File.Exists(finalPdf)) File.Delete(finalPdf);  // 已预留名或用户明确覆盖
-                                    File.Move(produced, finalPdf);
+                                    // ★ P0-12：原子替换，成功前绝不删旧文件。
+                                    //   旧实现先 File.Delete(finalPdf) 再 Move——跨盘/杀毒锁定/权限变化时
+                                    //   新旧同时丢，用户上一次的成果也没了。
+                                    if (File.Exists(finalPdf))
+                                    {
+                                        try
+                                        {
+                                            File.Replace(produced, finalPdf, finalPdf + ".bak", true);
+                                        }
+                                        catch (Exception rex)
+                                        {
+                                            Logger.Verbose("File.Replace 失败，改用备份 + Move：" + rex.Message);
+                                            try { File.Copy(finalPdf, finalPdf + ".bak", true); } catch { }
+                                            File.Delete(finalPdf);
+                                            File.Move(produced, finalPdf);
+                                        }
+                                    }
+                                    else File.Move(produced, finalPdf);
                                     produced = finalPdf;
                                 }
                                 s.TempPdfPath = "";
@@ -916,16 +932,94 @@ namespace MPlot
                                      Action<int, int, string> progress, bool confirmCleanup)
         {
             if (progress != null) progress(scope == null ? 0 : scope.Count, scope == null ? 0 : scope.Count, "正在合并 PDF 合集…");
-            string merged = Path.Combine(outDir, string.IsNullOrWhiteSpace(cfg.MergedFileName) ? "图纸合集.pdf" : cfg.MergedFileName);
-            merged = AcadUtil.UniquePath(merged);
-            List<string> files = scope.Where(s => s.Plotted && !string.IsNullOrEmpty(s.PdfPath)).Select(s => s.PdfPath).ToList();
+
+            // ★ P0-11：合集名保存 + 使用双重归一化。旧实现直接拿配置里的字符串拼路径，
+            //   填 ..\..\x.pdf 或绝对路径就能把合集写到输出目录外，还能覆盖单页 PDF。
+            string mergedName = Naming.NormalizeMergedFileName(cfg.MergedFileName);
+            string merged = Path.Combine(outDir, mergedName);
+            // 最终路径必须在输出目录内（防越界）
+            if (!IsInsideDir(merged, outDir))
+            {
+                res.MergeFailed = true;
+                res.MergeError = "合集文件名越出输出目录，已拒绝：" + mergedName;
+                res.MergedPath = "";
+                res.Warnings.Add("PDF 合并已取消：合集文件名「" + mergedName + "」会写到输出目录之外，请改成普通文件名。");
+                Logger.Warn(res.MergeError);
+                return false;
+            }
+
+            List<SheetItem> expect = (scope ?? new List<SheetItem>())
+                .Where(s => s.Plotted && !string.IsNullOrEmpty(s.PdfPath)).ToList();
+
+            // ★ P0-11：合并前校验「应合并张数 = 实际存在且非空的单页数」。
+            //   旧实现不核对，PdfMerger 静默过滤缺失/空文件——只剩一张也复制成「合集」报成功，
+            //   清理单页后重试再合并，合集可能只有几页而目录仍列全量。
+            List<string> missing = new List<string>();
+            List<string> files = new List<string>();
+            foreach (SheetItem s in expect)
+            {
+                string p = s.PdfPath;
+                bool ok = false;
+                try { ok = File.Exists(p) && new FileInfo(p).Length > 0; } catch { }
+                if (ok) files.Add(p);
+                else missing.Add("第 " + s.Index.ToString("00") + " 张 · " + (s.DrawNo ?? s.FileStem ?? "") + "（" + Path.GetFileName(p ?? "") + "）");
+            }
+            if (missing.Count > 0)
+            {
+                res.MergeFailed = true;
+                res.MergeError = "有 " + missing.Count + " 张单页 PDF 缺失或为空，合集已取消（绝不生成缺页合集）";
+                res.MergedPath = "";
+                res.Warnings.Add("PDF 合并已取消：应合并 " + expect.Count + " 张，实际可用 " + files.Count + " 张。缺失："
+                    + string.Join("；", missing.Take(8).ToArray())
+                    + (missing.Count > 8 ? " …等共 " + missing.Count + " 张" : ""));
+                Logger.Warn(res.MergeError + "：" + string.Join("；", missing.ToArray()));
+                return false;
+            }
+            if (files.Count == 0)
+            {
+                res.MergeFailed = true;
+                res.MergeError = "没有可合并的单页 PDF";
+                res.MergedPath = "";
+                res.Warnings.Add("PDF 合并已取消：没有可合并的单页 PDF。");
+                return false;
+            }
+
+            // ★ P0-11：合集名与单页/CSV/既有文件碰撞必须明示，且不允许静默覆盖单页。
+            string collided = FindMergeCollision(merged, files, outDir, cfg);
+            if (!string.IsNullOrEmpty(collided))
+            {
+                if (cfg.OverwriteExisting)
+                {
+                    res.Warnings.Add("合集文件「" + Path.GetFileName(merged) + "」与" + collided
+                        + "同名；当前是「允许覆盖」模式，将覆盖它。");
+                }
+                else
+                {
+                    // 静默改名 (2) 必须明示实际文件名
+                    string alt = AcadUtil.UniquePath(merged);
+                    res.Warnings.Add("合集文件「" + Path.GetFileName(merged) + "」与" + collided
+                        + "同名，已改名为「" + Path.GetFileName(alt) + "」。");
+                    merged = alt;
+                }
+            }
+            else if (!cfg.OverwriteExisting)
+            {
+                string alt = AcadUtil.UniquePath(merged);
+                if (!string.Equals(alt, merged, StringComparison.OrdinalIgnoreCase))
+                {
+                    res.Warnings.Add("输出目录里已存在「" + Path.GetFileName(merged)
+                        + "」，合集已改名为「" + Path.GetFileName(alt) + "」。");
+                    merged = alt;
+                }
+            }
+
             string merr, channel;
             if (PdfMerger.Merge(files, merged, cfg, out merr, out channel))
             {
                 res.MergedPath = merged;
                 res.MergeFailed = false;
                 res.MergeError = "";
-                Logger.Info("合并完成（" + channel + "）：" + merged);
+                Logger.Info("合并完成（" + channel + "）：" + merged + "，共 " + files.Count + " 页");
                 if (!cfg.KeepSinglePdfsAfterMerge && confirmCleanup)
                 {
                     int n = PdfMerger.CleanupSingles(files, merged, outDir);
@@ -939,6 +1033,49 @@ namespace MPlot
             res.Warnings.Add("PDF 合并失败，单页 PDF 已全部保留：" + merr);
             Logger.Warn("PDF 合并失败（单页文件已保留）：" + merr);
             return false;
+        }
+
+        /// <summary>路径是否落在指定目录内（防 ..\ 越界与绝对路径逃逸，P0-11）。</summary>
+        private static bool IsInsideDir(string fullPath, string dir)
+        {
+            try
+            {
+                string a = Path.GetFullPath(fullPath).TrimEnd('\\');
+                string b = Path.GetFullPath(dir).TrimEnd('\\');
+                return a.StartsWith(b + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 合集名是否与本次单页 / 图纸目录 CSV / 结果汇总同名（P0-11 碰撞矩阵）。
+        /// 返回碰撞说明；无碰撞返回空串。
+        /// </summary>
+        private static string FindMergeCollision(string merged, List<string> singles, string outDir, GlobalConfig cfg)
+        {
+            string mName = Path.GetFileName(merged);
+            foreach (string f in singles)
+            {
+                try
+                {
+                    if (string.Equals(Path.GetFileName(f), mName, StringComparison.OrdinalIgnoreCase))
+                        return "本次单页 PDF";
+                }
+                catch { }
+            }
+            try
+            {
+                if (cfg.CatalogCsv)
+                {
+                    string csvName = string.IsNullOrWhiteSpace(cfg.CatalogCsvName) ? "图纸目录.csv" : cfg.CatalogCsvName;
+                    if (string.Equals(Path.GetFileName(csvName), mName, StringComparison.OrdinalIgnoreCase))
+                        return "图纸目录 CSV";
+                }
+            }
+            catch { }
+            if (string.Equals(mName, "批打结果.txt", StringComparison.OrdinalIgnoreCase)) return "批打结果汇总";
+            try { if (File.Exists(merged)) return "输出目录里已存在的同名文件"; } catch { }
+            return "";
         }
 
         /// <summary>

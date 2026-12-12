@@ -504,6 +504,7 @@ namespace MPlot
             if (fileRaw.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
                 fileRaw = fileRaw.Substring(0, fileRaw.Length - 4);
             s.FileStem = fileRaw;
+            InvalidateDecisionIfTargetChanged(s);   // ★ P0-13：改名后旧的跳过/覆盖决定作废
             // 纸张列是下拉框，只给预设名；同一预设不动（自定义的实测尺寸得以保留），
             // 下拉选「自定义」（不带尺寸）时用本行实测尺寸，不重置成 841×594
             string pn = Cell(gr, C_PAPER);
@@ -636,6 +637,7 @@ namespace MPlot
             SyncRow(e.RowIndex);
             SheetItem s = _items[e.RowIndex];
             s.FileStem = Naming.BuildFileName(s, _cfg, e.RowIndex + 1);
+            InvalidateDecisionIfTargetChanged(s);   // ★ P0-13：改纸张导致文件名变，旧决定作废
             int row = e.RowIndex;
             BeginInvoke(new Action(delegate
             {
@@ -744,6 +746,7 @@ namespace MPlot
                 // 文件名里的「图框大小」取自纸张：改纸张必须同步重算文件名，
                 // 否则纸张列变了、文件名还留着旧的 _自定义（2026-11-19 真机反馈）。
                 _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
+                InvalidateDecisionIfTargetChanged(_items[i]);   // ★ P0-13
             }
             RenumberIndex();
             RefreshGrid();
@@ -798,7 +801,10 @@ namespace MPlot
             List<int> idx = TargetIndices();
             if (!ConfirmBatch("按命名规则重算文件名", idx.Count)) return;
             foreach (int i in idx)
+            {
                 _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
+                InvalidateDecisionIfTargetChanged(_items[i]);   // ★ P0-13
+            }
             RefreshGrid();
         }
 
@@ -1295,6 +1301,7 @@ namespace MPlot
                 {
                     ExistingAction act = ShowExistingDialog(exists, outDir);
                     if (act == ExistingAction.Cancel) return false;
+                    _outDirForDecision = outDir;   // ★ P0-13：决定绑定到这个输出目录
                     ApplyExistingChoice(act, exists, outDir);
                     RefreshGrid();
                     continue; // 重新检查（另存为可能产生新重复；跳过后不再检查这些行）
@@ -1423,6 +1430,9 @@ namespace MPlot
             {
                 if (iss.RowIndex < 0 || iss.RowIndex >= _items.Count) continue;
                 SheetItem s = _items[iss.RowIndex];
+                // ★ P0-13：决定绑定当时的目标路径，路径一变就作废重问
+                string target = Path.Combine(outDir, (s.FileStem ?? "").Trim() + ".pdf");
+                s.DecisionTarget = target;
                 if (act == ExistingAction.OverwriteAll) s.AllowOverwrite = true;
                 else if (act == ExistingAction.SkipAll)
                 {
@@ -1432,6 +1442,33 @@ namespace MPlot
             }
             if (act == ExistingAction.SaveAsAll) ApplySaveAs(exists, outDir);
         }
+
+        /// <summary>
+        /// ★ P0-13：目标路径变了（改名 / 改纸张导致文件名变）就清掉之前的「跳过/覆盖」决定，
+        /// 否则会出现「选了全部跳过 → 回清单改新文件名 → 仍不导出且无提示」
+        /// 与「选了全部覆盖 → 改名指向另一个既有文件 → 不再询问直接覆盖」。
+        /// </summary>
+        private void InvalidateDecisionIfTargetChanged(SheetItem s)
+        {
+            if (s == null) return;
+            if (string.IsNullOrEmpty(s.DecisionTarget)) return;
+            string cur = "";
+            try { cur = Path.Combine(_outDirForDecision ?? "", (s.FileStem ?? "").Trim() + ".pdf"); }
+            catch { }
+            if (!string.Equals(cur, s.DecisionTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                s.DecisionTarget = "";
+                s.AllowOverwrite = false;
+                if (s.Status == SheetStatus.Skipped)
+                {
+                    s.Status = SheetStatus.Pending;
+                    s.Error = "";
+                }
+            }
+        }
+
+        /// <summary>做「跳过/覆盖」决定时的输出目录（决定要绑定到这个目录下的目标路径）。</summary>
+        private string _outDirForDecision = "";
 
         /// <summary>全部另存为：每行换一个既不存在于磁盘、也不与清单内其他文件名冲突的新名。</summary>
         private void ApplySaveAs(List<PreflightIssue> exists, string outDir)

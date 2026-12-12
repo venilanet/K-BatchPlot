@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -425,10 +425,16 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 探测本机可用的「图片虚拟打印机」配置名。精简安装的 AutoCAD / 天正常没有
-        /// PublishToWeb PNG.pc3，但 JPG / BMP / TIFF / PNG 里通常至少还有一个。
-        /// 按 PNG → JPG → JPEG → BMP → TIFF 优先级返回第一个真实存在的设备名；全都没有返回空串。
-        /// 结果静态缓存，避免每张预览都枚举一次设备列表。
+        /// 探测本机可用的「图片虚拟打印机」配置名（供手动框选窗的缩略图用）。
+        /// 精简安装的 AutoCAD / 天正常没有 PublishToWeb PNG.pc3，但 JPG / BMP / TIFF / PNG 里通常至少还有一个。
+        ///
+        /// ★ 2026-12-12 审计 P0-9 修正：
+        ///   ① 旧实现把设备名转小写后与含大写的 "publishToweb png" 做大小写敏感 Contains，
+        ///      优先键永不命中，退化成「第一个含 png 子串的设备」——自建 PC3 或物理打印机名里
+        ///      带 PNG/JPG 就会被误选。现在优先键全小写比较。
+        ///   ② 排除 PDF / XPS 设备：它们不是图片设备，误选会渲染失败或出 PDF。
+        ///   ③ 优先精确匹配已知图片设备全名，再退到子串匹配。
+        ///   ④ 结果仍静态缓存（避免每次枚举），但提供 ResetPreviewDevice 供刷新设备列表时重置。
         /// </summary>
         private static string _previewDevice = null;   // null=未探测，""=确实没有
         public static string FindPreviewDevice()
@@ -440,19 +446,31 @@ namespace MPlot
                 List<string> devices = AcadUtil.GetPlotDevices();
                 if (devices != null)
                 {
+                    // 优先键全部小写；每个组先精确匹配（整名相等），再退到子串匹配
                     string[][] groups = {
-                        new[]{ "publishToweb png", "png" },
-                        new[]{ "jpg" },
-                        new[]{ "jpeg" },
-                        new[]{ "bmp" },
-                        new[]{ "tiff", "tif" }
+                        new[]{ "publishtoweb png.pc3", "png" },
+                        new[]{ "publish to web jpg.pc3", "jpg" },
+                        new[]{ "publish to web jpeg.pc3", "jpeg" },
+                        new[]{ "publish to web bmp.pc3", "bmp" },
+                        new[]{ "publish to web tiff.pc3", "tiff", "tif" }
                     };
                     foreach (string[] keys in groups)
                     {
+                        // 第一轮：整名精确等于优先键
                         foreach (string dev in devices)
                         {
                             if (string.IsNullOrEmpty(dev)) continue;
-                            string low = dev.ToLowerInvariant();
+                            string low = dev.Trim().ToLowerInvariant();
+                            if (IsNonImageDevice(low)) continue;
+                            if (low == keys[0]) { found = dev; break; }
+                        }
+                        if (!string.IsNullOrEmpty(found)) break;
+                        // 第二轮：子串匹配（键全小写，避免大小写敏感永不命中）
+                        foreach (string dev in devices)
+                        {
+                            if (string.IsNullOrEmpty(dev)) continue;
+                            string low = dev.Trim().ToLowerInvariant();
+                            if (IsNonImageDevice(low)) continue;
                             bool hit = false;
                             foreach (string k in keys) if (low.Contains(k)) { hit = true; break; }
                             if (hit) { found = dev; break; }
@@ -467,7 +485,14 @@ namespace MPlot
             return found;
         }
 
-        /// <summary>强制重新探测图片打印机（换配置/换图纸后可调用）。</summary>
+        /// <summary>排除非图片设备：PDF / XPS / 绘图仪不能当图片打印机用（P0-9）。</summary>
+        private static bool IsNonImageDevice(string lowerName)
+        {
+            if (string.IsNullOrEmpty(lowerName)) return true;
+            return lowerName.Contains("pdf") || lowerName.Contains("xps") || lowerName.Contains("dwg to");
+        }
+
+        /// <summary>强制重新探测图片打印机（装删 PC3 后调用，避免必须重启 CAD）。</summary>
         public static void ResetPreviewDevice() { _previewDevice = null; }
 
         /// <summary>
@@ -546,198 +571,10 @@ namespace MPlot
             catch (Exception ex) { error = ex.Message; return false; }
         }
 
-        /// <summary>
-        /// 打印前预览：用与真实打印「完全相同」的窗口 / 比例 / 居中 / 旋转 / CTB，
-        /// 只把输出设备换成本机可用的图片打印机，渲染成一张所见即所得的预览图。
-        /// 输出到系统临时目录，绝不覆盖真实 PDF；失败返回空串 + 具体原因（调用方据此逐张记录，
-        /// 不再用一句笼统的「预览失败」带过，更不许静默继续导出）。
-        /// </summary>
-        public static string RenderPreview(PlotRequest realReq)
-        {
-            string ignored;
-            return RenderPreview(realReq, out ignored);
-        }
-
-        public static string RenderPreview(PlotRequest realReq, out string error)
-        {
-            error = "";
-            if (realReq == null) { error = "预览请求为空"; return ""; }
-            PlotEngine pe = null;
-            PlotProgressDialog ppd = null;
-            bool begun = false, docBegun = false, pageBegun = false;
-            try
-            {
-                var doc = AcCore.DocumentManager.MdiActiveDocument;
-                if (doc == null) { error = "没有打开的图纸"; return ""; }
-                Database db = doc.Database;
-
-                // 预览设备先行检查：自动挑本机任一可用的图片打印机（PNG/JPG/BMP/TIFF），
-                // 一个都没有才报具体原因，不再写死 PublishToWeb PNG.pc3。
-                string imgDevice = FindPreviewDevice();
-                if (string.IsNullOrEmpty(imgDevice))
-                { error = "本机没有可用的图片打印机（PNG/JPG/BMP/TIFF 均无），无法生成预览图；出图不受影响"; return ""; }
-
-                string dir = Path.Combine(Path.GetTempPath(), "MPlotPrintPreview");
-                try { Directory.CreateDirectory(dir); }
-                catch { error = "预览临时目录创建失败"; return ""; }
-                string stem = Path.Combine(dir, "preview_" + Guid.NewGuid().ToString("N"));
-
-                ObjectId layoutId = realReq.LayoutId;
-                if (layoutId.IsNull)
-                {
-                    using (Transaction t0 = db.TransactionManager.StartTransaction())
-                    {
-                        BlockTableRecord cur = t0.GetObject(db.CurrentSpaceId, OpenMode.ForRead) as BlockTableRecord;
-                        if (cur != null) layoutId = cur.LayoutId;
-                        t0.Commit();
-                    }
-                }
-                if (layoutId.IsNull) { error = "无法确定要打印的布局"; return ""; }
-
-                using (Transaction tr = db.TransactionManager.StartTransaction())
-                {
-                    Layout lo = tr.GetObject(layoutId, OpenMode.ForRead) as Layout;
-                    if (lo == null) { error = "布局对象无效"; return ""; }
-                    using (PlotSettings ps = new PlotSettings(lo.ModelType))
-                    {
-                        ps.CopyFrom(lo);
-                        PlotSettingsValidator psv = PlotSettingsValidator.Current;
-                        psv.RefreshLists(ps);
-
-                        // 仅换设备与纸张：在探测到的图片设备里挑一张宽高比最接近目标纸张的介质，
-                        // 让预览的横竖、正文占比与最终 PDF 一致。
-                        string pngMedia = PickPreviewMedia(psv, imgDevice, realReq.MediaName);
-                        psv.SetPlotConfigurationName(ps, imgDevice, pngMedia);
-
-                        if (realReq.WindowDcs.HasValue)
-                        {
-                            psv.SetPlotWindowArea(ps, realReq.WindowDcs.Value);
-                            psv.SetPlotType(ps, Autodesk.AutoCAD.DatabaseServices.PlotType.Window);
-                        }
-                        else
-                        {
-                            psv.SetPlotType(ps, Autodesk.AutoCAD.DatabaseServices.PlotType.Layout);
-                        }
-
-                        if (realReq.ScaleMode == ScaleMode.ScaleToFit)
-                        {
-                            psv.SetUseStandardScale(ps, true);
-                            psv.SetStdScaleType(ps, StdScaleType.ScaleToFit);
-                        }
-                        else
-                        {
-                            psv.SetUseStandardScale(ps, false);
-                            double den = realReq.ScaleDenominator <= 0 ? 1 : realReq.ScaleDenominator;
-                            double num = realReq.ScaleNumerator <= 0 ? 1 : realReq.ScaleNumerator;
-                            psv.SetCustomPrintScale(ps, new CustomScale(num, den));
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(realReq.StyleSheet))
-                            TryValidator(psv, "SetCurrentStyleSheet", ps, realReq.StyleSheet);
-                        TrySetProperty(ps, "PlotPlotStyles", realReq.PlotWithPlotStyles);
-                        TrySetProperty(ps, "PrintLineweights", realReq.PlotWithLineweights);
-                        // 与真正出图保持一致：线宽随比例缩放也要同步，否则预览与成品线宽不一致
-                        TrySetProperty(ps, "ScaleLineweights", realReq.ScaleLineweights);
-                        TryValidator(psv, "SetPlotRotation", ps,
-                            EnumVal("PlotRotation", realReq.Rotated90 ? "Degrees090" : "Degrees000"));
-                        // 与真正出图同一个居中入口：回读校验，所见即所得。
-                        if (realReq.Centered) ApplyCentered(ps, psv, true);
-                        else
-                        {
-                            TryValidator(psv, "SetPlotOrigin", ps, new Point2d(realReq.OriginX, realReq.OriginY));
-                            TryValidator(psv, "SetPlotCentered", ps, false);
-                        }
-
-                        PlotInfo pi = new PlotInfo();
-                        pi.Layout = layoutId;
-                        pi.OverrideSettings = ps;
-                        PlotInfoValidator piv = new PlotInfoValidator();
-                        piv.MediaMatchingPolicy = MatchingPolicy.MatchEnabled;
-                        piv.Validate(pi);
-
-                        pe = PlotFactory.CreatePublishEngine();
-                        ppd = new PlotProgressDialog(false, 1, false);
-                        ppd.IsVisible = false;
-                        ppd.LowerPlotProgressRange = 0; ppd.UpperPlotProgressRange = 100; ppd.PlotProgressPos = 0;
-                        ppd.OnBeginPlot();
-                        pe.BeginPlot(ppd, null); begun = true;
-                        pe.BeginDocument(pi, doc.Name, null, 1, true, stem); docBegun = true;
-                        ppd.OnBeginSheet();
-                        pe.BeginPage(new PlotPageInfo(), pi, true, null); pageBegun = true;
-                        pe.BeginGenerateGraphics(null);
-                        pe.EndGenerateGraphics(null);
-                        pe.EndPage(null); pageBegun = false;
-                        ppd.OnEndSheet();
-                        pe.EndDocument(null); docBegun = false;
-                        pe.EndPlot(null); begun = false;
-                    }
-                    tr.Commit();
-                }
-
-                string[] candidates = {
-                    stem + ".png", stem + ".PNG", stem + ".jpg", stem + ".JPG",
-                    stem + ".jpeg", stem + ".bmp", stem + ".BMP", stem + ".tif",
-                    stem + ".tiff", stem
-                };
-                for (int i = 0; i < 25; i++)
-                {
-                    foreach (string f in candidates)
-                    {
-                        if (File.Exists(f))
-                        { try { if (new FileInfo(f).Length > 0) return f; } catch { } }
-                    }
-                    Thread.Sleep(100);
-                }
-                error = "预览图未生成（PNG 设备无输出）";
-                return "";
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                Logger.Verbose("预览渲染失败：" + ex.Message);
-                return "";
-            }
-            finally
-            {
-                if (pe != null)
-                {
-                    try { if (pageBegun) pe.EndPage(null); } catch { }
-                    try { if (docBegun) pe.EndDocument(null); } catch { }
-                    try { if (begun) { if (ppd != null) ppd.OnEndPlot(); pe.EndPlot(null); } } catch { }
-                    try { pe.Dispose(); } catch { }
-                }
-                if (ppd != null) { try { ppd.Dispose(); } catch { } }
-            }
-        }
-
-        /// <summary>在指定图片设备里挑一张宽高比最接近目标纸张的介质；挑不到返回 null（用默认）。</summary>
-        private static string PickPreviewMedia(PlotSettingsValidator psv, string imgDevice, string pdfMedia)
-        {
-            try
-            {
-                MediaInfo target = PaperMatcher.ParseMedia(pdfMedia);
-                using (PlotSettings tmp = new PlotSettings(true))
-                {
-                    psv.SetPlotConfigurationName(tmp, imgDevice, null);
-                    psv.RefreshLists(tmp);
-                    System.Collections.Specialized.StringCollection names = psv.GetCanonicalMediaNameList(tmp);
-                    if (names == null || names.Count == 0) return null;
-                    if (target == null) return names[0];
-                    double tr = target.WidthMm / Math.Max(1.0, target.HeightMm);
-                    string best = names[0];
-                    double bestErr = double.MaxValue;
-                    foreach (string n in names)
-                    {
-                        MediaInfo m = PaperMatcher.ParseMedia(n);
-                        if (m == null) continue;
-                        double err = Math.Abs(Math.Log(m.WidthMm / Math.Max(1.0, m.HeightMm)) - Math.Log(tr));
-                        if (err < bestErr) { bestErr = err; best = n; }
-                    }
-                    return best;
-                }
-            }
-            catch { return null; }
-        }
+        // ★ 2026-12-12 审计 P0-9 / P0-14：旧的图片预览链路（RenderPreview + PickPreviewMedia）已删除。
+        //   旧预览只按宽高比挑图片介质、又沿用导出分母，目标 A1 分母约 100.7 时选中同宽高比 A4 介质
+        //   预览只见中间约 35%——预览与导出必然可能脱节。清单行「预览」现在直接出 PDF
+        //   （RenderPreviewPdf，复用真实导出链路），预览所见 = 导出所得，不再有第二套介质/比例逻辑。
 
         /// <summary>反射调用 PlotSettingsValidator 的可选方法；方法不存在/签名不符就安静跳过。</summary>
         private static bool TryValidator(PlotSettingsValidator psv, string method, params object[] args)
