@@ -217,31 +217,34 @@ namespace MPlot
                 Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
                 try
                 {
-                    // ★ 第八轮：顺序硬约束——先设 Justify，再设 AlignmentPoint。
-                    //   真机日志：Autodesk.AutoCAD.Runtime.Exception: eNotApplicable
-                    //   在 Autodesk.AutoCAD.DatabaseServices.DBText.set_AlignmentPoint(Point3d)；
-                    //   默认对齐模式下该属性不可写。反射 2014 程序集确认 Justify 类型是 AttachmentPoint。
-                    // ★ 第十轮：AlignmentPoint 之后绝不能再写 Position——
-                    //   Position 是左基线插入点，设成 center 会把居中对齐整体带偏
-                    //   （真机截图：数字跑到图框外右上/上方）。Justify + AlignmentPoint
-                    //   才是 MiddleCenter 渲染位置的权威，Position 由 CAD 自行维护。
-                    // ★ 第十轮：字体太细——大字高单笔画渲染看着像细线。
-                    //   同位置叠加两份独立 DBText，Transient 渲染笔画重叠变粗，
-                    //   视觉接近加粗；大小 / 颜色 / 居中不变。
+                    // ★★ 第十一轮：不再依赖 Justify / AlignmentPoint 的渲染语义，改为纯几何手动居中。
+                    //   踩过两次坑，都是「CAD 内部对齐规则」不可控：
+                    //     ① 默认 Left 下写 AlignmentPoint → eNotApplicable，红框数字一起消失（v3.3.4）；
+                    //     ② AlignmentPoint 之后写 Position → 居中被带偏，跑到框外右上（v3.3.6）；
+                    //     ③ 删掉 Position 只留 AlignmentPoint → 数字跑到世界原点，彻底看不见（v3.3.7 真机）。
+                    //   结论：未入库的 DBText 在 Transient 下只认 Position（左基线点）。
+                    //   那就自己算：左基线 = 中心 − (半宽, 半高)，回到默认 BaseLeft 对齐，一个对齐属性都不碰。
+                    //   数字宽按 Arial 数字 0.556 字高估，1~3 位都在框内（字高 0.90 短边时最大误差 <5% 短边）。
+                    string label = (index + 1).ToString();
+                    double numH = minSide * 0.90;              // 真机确认大小合适，不动
+                    double numW = label.Length * numH * 0.556; // Arial 数字约 0.556 字高宽
+                    Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
+
+                    // 同位置叠加两份 DBText，Transient 渲染笔画重叠变粗（第十轮做法保留）。
                     for (int copy = 0; copy < 2; copy++)
                     {
                         DBText num = new DBText();
-                        num.Justify = AttachmentPoint.MiddleCenter;  // ① 先切到居中模式
-                        num.AlignmentPoint = center;                 // ② 此时才可写对齐点，写完不再碰 Position
-                        num.TextString = (index + 1).ToString();
-                        num.Height = minSide * 0.90;                 // 真机确认大小合适，不动
-                        num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
+                        num.TextString = label;
+                        num.Height = numH;
+                        num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
+                        num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
                         try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
                             Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
 
                         tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
                         _marks.Add(new Mark { Ent = num, Db = db });
-                    }                }
+                    }
+                }
                 catch (Exception exNum)
                 {
                     // 数字画不出来也要让用户看到红框，并在命令行/日志说明，不再静默全丢。

@@ -1430,9 +1430,9 @@ def check_round12():
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
     # ★ 第七轮：MText 颜色码在 Transient 下真机仍是白字，改 DBText（ACI 1 直接作用实体）
-    if all(k in ov for k in ("Polyline", "DBText", "num.TextString", "num.Justify = AttachmentPoint.MiddleCenter",
+    if all(k in ov for k in ("Polyline", "DBText", "num.TextString", "num.Position = anchor",
                              "minSide * 0.90", "num.ColorIndex = 1", "minSide * 0.025")):
-        checks.append("图面编号用红框(加粗 2.5%) + 居中大红数字（DBText ACI 红，短边 90%）")
+        checks.append("图面编号用红框(加粗 2.5%) + 居中大红数字（DBText ACI 红，短边 90%，手动基线居中）")
     else:
         issues.append("第十二轮回退：图面编号缺红框/居中大红数字中的任一项")
     if "IsPlottable = false" in ov or "AddTransient" in ov:
@@ -2516,8 +2516,8 @@ def check_round24():
     scanner = _rd("FrameScanner.cs")
     attr = _rd("AttrReader.cs")
 
-    if "DBText" in ov and "minSide * 0.90" in ov and "AttachmentPoint.MiddleCenter" in ov and "num.ColorIndex = 1" in ov:
-        checks.append("序号用 DBText ACI 红色、居中、短边 90%（第七轮：MText 真机仍白字，改用 DBText）")
+    if "DBText" in ov and "minSide * 0.90" in ov and "num.Position = anchor" in ov and "num.ColorIndex = 1" in ov:
+        checks.append("序号用 DBText ACI 红色、手动基线居中、短边 90%（不碰对齐属性）")
     else:
         issues.append("第二十四轮回退：序号又变白字 / 缩回小字左上角 / 不居中")
 
@@ -2639,9 +2639,9 @@ def check_round25():
     else:
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
 
-    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
+    if "num.Position = anchor" in ov and "minSide * 0.90" in ov and \
        "DBText" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
-        checks.append("序号居中、短边 90%、DBText + Color + ColorIndex 红色（第七轮去掉失效的 MText 颜色码）")
+        checks.append("序号手动居中、短边 90%、DBText + Color + ColorIndex 红色")
     else:
         issues.append("第二十五轮回退：序号又变小/不居中/丢掉红色保险")
 
@@ -2671,7 +2671,7 @@ def check_round26():
         ov = open(_os.path.join(_src, "SheetOrderOverlay.cs"), encoding="utf-8-sig").read()
     except Exception:
         ov = ""
-    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
+    if "num.Position = anchor" in ov and "minSide * 0.90" in ov and \
        "DBText" in ov and "num.ColorIndex = 1" in ov and \
        "minSide * 0.22" not in ov and "minSide * 0.13" not in ov:
         checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%；第七轮改 DBText 红色")
@@ -2747,7 +2747,7 @@ def check_round28():
     cmds = _rd("Commands.cs")
     scanner = _rd("FrameScanner.cs")
 
-    if "DBText num" in ov and "num.Justify = AttachmentPoint.MiddleCenter" in ov and \
+    if "DBText num" in ov and "num.Position = anchor" in ov and \
        "num.ColorIndex = 1" in ov and "minSide * 0.90" in ov and "C1;" not in ov:
         checks.append("第七轮：编号改 DBText ACI 红（不再依赖 Transient 下失效的 MText 颜色码）")
     else:
@@ -2789,12 +2789,10 @@ def check_round29():
     except Exception:
         ov = ""
 
-    i_just = ov.find("num.Justify = AttachmentPoint.MiddleCenter")
-    i_align = ov.find("num.AlignmentPoint = center")
-    if i_just > 0 and i_align > i_just:
-        checks.append("第八轮：DBText 先设 Justify 再设 AlignmentPoint（不再抛 eNotApplicable）")
+    if "num.Position = anchor" in ov and "num.Justify" not in ov and "num.AlignmentPoint" not in ov:
+        checks.append("第十一轮：数字改纯几何手动居中（只给 Position 左基线点，不碰 Justify/AlignmentPoint）")
     else:
-        issues.append("第八轮回退：AlignmentPoint 又在 Justify 之前，真机必然抛 eNotApplicable 导致全都不画")
+        issues.append("第十一轮回退：又去碰 Justify/AlignmentPoint——这两个属性已在真机连炸三次（消失/偏框/跑原点）")
 
     i_box = ov.find("tm.AddTransient(box, TransientDrawingMode.Main")
     i_text = ov.find("DBText num = new DBText()")
@@ -2858,15 +2856,16 @@ def check_round31():
     checks, issues = [], []
     ov = read("src/SheetOrderOverlay.cs")
 
-    # ① AlignmentPoint 之后绝不能再写 num.Position（真机：数字跑到图框外右上）
-    i_align = ov.find("num.AlignmentPoint = center")
+    # ① 手动几何居中：宽度补偿 + 半高偏移，center 只作计算原点
     seg = ov[ov.find("for (int copy = 0"):ov.find("catch (Exception exNum)")] if "for (int copy = 0" in ov else ""
-    if seg and "num.Position" not in seg:
-        checks.append("第十轮：数字只用 Justify+AlignmentPoint 定位，AlignmentPoint 后不再写 Position")
+    has_center_math = ("numW" in ov and "numH" in ov and "center.X - numW * 0.5" in ov
+                       and "center.Y - numH * 0.5" in ov)
+    if seg and has_center_math:
+        checks.append("第十一轮：数字按「中心 − 半宽半高」算出左基线点，视觉居中且不依赖对齐属性")
     elif not seg:
         issues.append("第十轮回退：数字的双层叠加循环不见了，笔画又会变细")
     else:
-        issues.append("第十轮回退：AlignmentPoint 之后又写了 Position，数字会偏出图框（真机已验证）")
+        issues.append("第十一轮回退：缺宽度/半高补偿，数字会偏在图框中心右上方（真机已验证偏出框）")
 
     # ② 双层叠加加粗
     if "for (int copy = 0; copy < 2; copy++)" in ov:
@@ -2881,6 +2880,25 @@ def check_round31():
         checks.append("第十轮：红框仍在数字之前绘制，数字异常不会连累红框")
     else:
         issues.append("第十轮回退：数字构造又跑到红框之前，异常时红框会一起消失")
+
+    # ④ 非模态清单必须强制置前（真机：打印/打印预览态下窗口出不来）
+    cmds = read("src/Commands.cs")
+    if "ForceFormVisible(f, !shown)" in cmds and "SetWindowPos" in cmds and "HWND_TOPMOST" in cmds:
+        checks.append("第十一轮：清单显示后置顶抢前台，打印预览状态下也能弹出来")
+    else:
+        issues.append("第十一轮回退：清单又是「显示完就撒手」，打印预览状态下窗口会顶不出来")
+
+    # ⑤ 出屏 / 尺寸异常必须搬回屏幕中央
+    if "offScreen" in cmds and "改到屏幕中央" in cmds:
+        checks.append("第十一轮：窗口出屏或尺寸异常自动搬回屏幕中央")
+    else:
+        issues.append("第十一轮回退：没做出屏校正，窗口可能建在屏幕外（任务栏有、点不出来）")
+
+    # ⑥ 窗口最终位置 / 可见状态必须进日志
+    if "清单窗口已请求置前" in cmds:
+        checks.append("第十一轮：窗口位置与可见状态写日志，下次可直接定位")
+    else:
+        issues.append("第十一轮回退：窗口显示不写日志，再出问题只能猜")
     return checks, issues
 
 def read(rel):

@@ -144,14 +144,74 @@ namespace MPlot
         public static void ShowModelessForm(Form f)
         {
             f.StartPosition = FormStartPosition.CenterScreen;
+            bool shown = false;
             try
             {
                 MethodInfo m = typeof(AcApp).GetMethod("ShowModelessDialog",
                     BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Form) }, null);
-                if (m != null) { m.Invoke(null, new object[] { f }); return; }
+                if (m != null) { m.Invoke(null, new object[] { f }); shown = true; }
             }
             catch (Exception ex) { Logger.Verbose("ShowModelessDialog 不可用，改用 WinForms：" + ex.Message); }
-            f.Show();
+
+            // ★ 第十一轮：不再「显示完就撒手」。
+            //   真机问题：在 AutoCAD「打印 / 打印预览」状态下点批打，任务栏明明有窗口，
+            //   点它却顶不出来。CAD 的预览窗会抢前台，ShowModelessDialog 建的窗口也可能
+            //   落到屏幕可视区之外，两种都表现为「窗口不存在」。
+            ForceFormVisible(f, !shown);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int X, int Y, int cx, int cy, uint uFlags);
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        private const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_SHOWWINDOW = 0x0040;
+
+        /// <summary>
+        /// 让一个非模态窗口真正出现在用户眼前：出屏就搬回来、最小化就还原、
+        /// 然后置顶抢前台再取消置顶。最后把位置 / 可见状态写日志，下次一眼可查。
+        /// </summary>
+        internal static void ForceFormVisible(Form f, bool needShow)
+        {
+            if (f == null) return;
+            try
+            {
+                if (needShow && !f.Visible) f.Show();
+
+                System.Drawing.Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+                System.Drawing.Rectangle b = f.Bounds;
+                bool offScreen = b.Right <= wa.Left || b.Left >= wa.Right
+                                 || b.Bottom <= wa.Top || b.Top >= wa.Bottom;
+                if (offScreen || b.Width < 120 || b.Height < 120)
+                {
+                    Logger.Info("清单窗口不在可视区或尺寸异常（" + b + "），改到屏幕中央。");
+                    int w = b.Width < 120 ? 1120 : b.Width;
+                    int h = b.Height < 120 ? 700 : b.Height;
+                    f.StartPosition = FormStartPosition.Manual;
+                    f.Size = new System.Drawing.Size(w, h);
+                    f.Location = new System.Drawing.Point(
+                        wa.Left + Math.Max(0, (wa.Width - w) / 2),
+                        wa.Top + Math.Max(0, (wa.Height - h) / 2));
+                }
+                if (f.WindowState == FormWindowState.Minimized) f.WindowState = FormWindowState.Normal;
+
+                f.BringToFront();
+                f.Activate();
+                // 置顶再取消：打印预览窗会抢前台，这一下能把我们的窗口顶上来。
+                try
+                {
+                    SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
+                    SetWindowPos(f.Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
+                }
+                catch (Exception exTop) { Logger.Verbose("置顶失败：" + exTop.Message); }
+
+                Logger.Info("清单窗口已请求置前：位置=" + f.Bounds + " 可见=" + f.Visible
+                    + " 状态=" + f.WindowState);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("清单窗口置前失败（窗口可能已创建但不可见）：" + ex.ToString());
+            }
         }
 
         /// <summary>清单对应的图纸是否仍是当前图纸（切图/关图后清单必须失效）。</summary>
