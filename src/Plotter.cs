@@ -414,8 +414,54 @@ namespace MPlot
         }
 
         /// <summary>
+        /// 探测本机可用的「图片虚拟打印机」配置名。精简安装的 AutoCAD / 天正常没有
+        /// PublishToWeb PNG.pc3，但 JPG / BMP / TIFF / PNG 里通常至少还有一个。
+        /// 按 PNG → JPG → JPEG → BMP → TIFF 优先级返回第一个真实存在的设备名；全都没有返回空串。
+        /// 结果静态缓存，避免每张预览都枚举一次设备列表。
+        /// </summary>
+        private static string _previewDevice = null;   // null=未探测，""=确实没有
+        public static string FindPreviewDevice()
+        {
+            if (_previewDevice != null) return _previewDevice;
+            string found = "";
+            try
+            {
+                List<string> devices = AcadUtil.GetPlotDevices();
+                if (devices != null)
+                {
+                    string[][] groups = {
+                        new[]{ "publishToweb png", "png" },
+                        new[]{ "jpg" },
+                        new[]{ "jpeg" },
+                        new[]{ "bmp" },
+                        new[]{ "tiff", "tif" }
+                    };
+                    foreach (string[] keys in groups)
+                    {
+                        foreach (string dev in devices)
+                        {
+                            if (string.IsNullOrEmpty(dev)) continue;
+                            string low = dev.ToLowerInvariant();
+                            bool hit = false;
+                            foreach (string k in keys) if (low.Contains(k)) { hit = true; break; }
+                            if (hit) { found = dev; break; }
+                        }
+                        if (!string.IsNullOrEmpty(found)) break;
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("预览图片设备探测跳过：" + ex.Message); }
+            _previewDevice = found;
+            Logger.Verbose("预览图片设备=" + (string.IsNullOrEmpty(found) ? "(本机无图片打印机)" : found));
+            return found;
+        }
+
+        /// <summary>强制重新探测图片打印机（换配置/换图纸后可调用）。</summary>
+        public static void ResetPreviewDevice() { _previewDevice = null; }
+
+        /// <summary>
         /// 打印前预览：用与真实打印「完全相同」的窗口 / 比例 / 居中 / 旋转 / CTB，
-        /// 只把输出设备换成 PNG，渲染成一张所见即所得的预览图。
+        /// 只把输出设备换成本机可用的图片打印机，渲染成一张所见即所得的预览图。
         /// 输出到系统临时目录，绝不覆盖真实 PDF；失败返回空串 + 具体原因（调用方据此逐张记录，
         /// 不再用一句笼统的「预览失败」带过，更不许静默继续导出）。
         /// </summary>
@@ -438,17 +484,11 @@ namespace MPlot
                 if (doc == null) { error = "没有打开的图纸"; return ""; }
                 Database db = doc.Database;
 
-                // 预览设备先行检查：本机没有 PublishToWeb PNG.pc3 时直接报具体原因，
-                // 不要等渲染超时才给一句「预览生成失败」。
-                try
-                {
-                    List<string> devices = AcadUtil.GetPlotDevices();
-                    if (devices != null && devices.Count > 0
-                        && !devices.Any(d => string.Equals(d, "PublishToWeb PNG.pc3",
-                            StringComparison.OrdinalIgnoreCase)))
-                    { error = "本机缺少 PublishToWeb PNG.pc3 预览设备，无法生成预览图"; return ""; }
-                }
-                catch { }
+                // 预览设备先行检查：自动挑本机任一可用的图片打印机（PNG/JPG/BMP/TIFF），
+                // 一个都没有才报具体原因，不再写死 PublishToWeb PNG.pc3。
+                string imgDevice = FindPreviewDevice();
+                if (string.IsNullOrEmpty(imgDevice))
+                { error = "本机没有可用的图片打印机（PNG/JPG/BMP/TIFF 均无），无法生成预览图；出图不受影响"; return ""; }
 
                 string dir = Path.Combine(Path.GetTempPath(), "MPlotPrintPreview");
                 try { Directory.CreateDirectory(dir); }
@@ -477,10 +517,10 @@ namespace MPlot
                         PlotSettingsValidator psv = PlotSettingsValidator.Current;
                         psv.RefreshLists(ps);
 
-                        // 仅换设备与纸张：PNG 设备里挑一张宽高比最接近目标纸张的介质，
+                        // 仅换设备与纸张：在探测到的图片设备里挑一张宽高比最接近目标纸张的介质，
                         // 让预览的横竖、正文占比与最终 PDF 一致。
-                        string pngMedia = PickPreviewMedia(psv, realReq.MediaName);
-                        psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", pngMedia);
+                        string pngMedia = PickPreviewMedia(psv, imgDevice, realReq.MediaName);
+                        psv.SetPlotConfigurationName(ps, imgDevice, pngMedia);
 
                         if (realReq.WindowDcs.HasValue)
                         {
@@ -547,7 +587,11 @@ namespace MPlot
                     tr.Commit();
                 }
 
-                string[] candidates = { stem + ".png", stem + ".PNG", stem };
+                string[] candidates = {
+                    stem + ".png", stem + ".PNG", stem + ".jpg", stem + ".JPG",
+                    stem + ".jpeg", stem + ".bmp", stem + ".BMP", stem + ".tif",
+                    stem + ".tiff", stem
+                };
                 for (int i = 0; i < 25; i++)
                 {
                     foreach (string f in candidates)
@@ -579,15 +623,15 @@ namespace MPlot
             }
         }
 
-        /// <summary>在 PNG 设备里挑一张宽高比最接近目标纸张的介质；挑不到返回 null（用默认）。</summary>
-        private static string PickPreviewMedia(PlotSettingsValidator psv, string pdfMedia)
+        /// <summary>在指定图片设备里挑一张宽高比最接近目标纸张的介质；挑不到返回 null（用默认）。</summary>
+        private static string PickPreviewMedia(PlotSettingsValidator psv, string imgDevice, string pdfMedia)
         {
             try
             {
                 MediaInfo target = PaperMatcher.ParseMedia(pdfMedia);
                 using (PlotSettings tmp = new PlotSettings(true))
                 {
-                    psv.SetPlotConfigurationName(tmp, "PublishToWeb PNG.pc3", null);
+                    psv.SetPlotConfigurationName(tmp, imgDevice, null);
                     psv.RefreshLists(tmp);
                     System.Collections.Specialized.StringCollection names = psv.GetCanonicalMediaNameList(tmp);
                     if (names == null || names.Count == 0) return null;
@@ -630,7 +674,7 @@ namespace MPlot
     }
 
     /// <summary>
-    /// 图框缩略图生成：用 AutoCAD 自带 PublishToWeb PNG.pc3 把每个框选范围渲染成 PNG。
+    /// 图框缩略图生成：用本机可用的图片打印机把每个框选范围渲染成图片。
     /// 只做展示，失败安静跳过，绝不阻断批打主流程。输出在系统临时目录 MPlotThumbs。
     /// </summary>
     public static class ThumbnailMaker
@@ -644,10 +688,10 @@ namespace MPlot
             if (rectsWcs == null) return files;
             try { Directory.CreateDirectory(Dir); }
             catch (Exception ex) { Logger.Verbose("缩略图目录创建失败：" + ex.Message); return files; }
-            // 清掉上一批的图
+            // 清掉上一批的图（各类图片扩展名都清）
             try
             {
-                foreach (string old in Directory.GetFiles(Dir, "mplot_thumb_*.png"))
+                foreach (string old in Directory.GetFiles(Dir, "mplot_thumb_*"))
                 { try { File.Delete(old); } catch { } }
             }
             catch { }
@@ -655,13 +699,16 @@ namespace MPlot
             for (int i = 0; i < rectsWcs.Count; i++)
             {
                 string stem = Path.Combine(Dir, "mplot_thumb_" + i.ToString("000"));
-                files.Add(MakeOne(rectsWcs[i], stem) ? stem + ".png" : "");
+                string made = "";
+                MakeOne(rectsWcs[i], stem, out made);
+                files.Add(made);
             }
             return files;
         }
 
-        private static bool MakeOne(Extents2d wcs, string stem)
+        private static bool MakeOne(Extents2d wcs, string stem, out string madePath)
         {
+            madePath = "";
             PlotEngine pe = null;
             PlotProgressDialog ppd = null;
             bool begun = false, docBegun = false, pageBegun = false;
@@ -691,8 +738,10 @@ namespace MPlot
                         PlotSettingsValidator psv = PlotSettingsValidator.Current;
                         psv.RefreshLists(ps);
 
-                        // 图片打印机；本机 AutoCAD 2014 自带，找得到就用，找不到安静失败。
-                        psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", null);
+                        // 自动挑本机可用的图片打印机；一个都没有就安静失败。
+                        string imgDevice = Plotter.FindPreviewDevice();
+                        if (string.IsNullOrEmpty(imgDevice)) return false;
+                        psv.SetPlotConfigurationName(ps, imgDevice, null);
 
                         Extents2d dcs = AcadUtil.WcsRectToDcs(wcs);
                         psv.SetPlotWindowArea(ps, dcs);
@@ -728,13 +777,23 @@ namespace MPlot
                 }
 
                 // PNG 驱动可能补 .png / .PNG，等文件真正落盘
-                string[] candidates = { stem + ".png", stem + ".PNG", stem };
+                string[] candidates = {
+                    stem + ".png", stem + ".PNG", stem + ".jpg", stem + ".JPG",
+                    stem + ".jpeg", stem + ".bmp", stem + ".BMP", stem + ".tif",
+                    stem + ".tiff", stem
+                };
                 for (int i = 0; i < 25; i++)
                 {
                     foreach (string f in candidates)
                     {
                         if (File.Exists(f))
-                        { try { if (new FileInfo(f).Length > 0) return true; } catch { } }
+                        {
+                            try
+                            {
+                                if (new FileInfo(f).Length > 0) { madePath = f; return true; }
+                            }
+                            catch { }
+                        }
                     }
                     Thread.Sleep(100);
                 }
