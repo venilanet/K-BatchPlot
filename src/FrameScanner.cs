@@ -408,14 +408,34 @@ namespace MPlot
         ///   下一次扫描读到上一张图的文字（审计 P1）。</summary>
         public static ScanResult Scan(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions)
         {
+            return Scan(db, lib, cfg, regions, null);
+        }
+
+        /// <summary>
+        /// ★ v3.2.2：exactIds = 用户「亲手点选」的图框块，这些块无条件收进清单，不参与交叠比过滤。
+        ///   原因（MUSE 复核指出、代码核实成立）：点选按块外框取范围，扫描按图框包围盒算窗口；
+        ///   动态块 / 嵌套块 / 块内含框外大注释时两者尺寸可能差很多，交叠比不足 50% 就被过滤，
+        ///   表现为「明明点了却不在清单里」。点谁就收谁，才符合直觉。
+        ///   框选（窗口选择）仍按交叠比过滤 —— 那是「圈一片」的合理语义。
+        /// </summary>
+        public static ScanResult Scan(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions,
+                                      HashSet<ObjectId> exactIds)
+        {
             ScanResult res = new ScanResult();
             if (db == null || lib == null) return res;
             AttrReader.BeginTextCache(db);
-            try { return ScanCore(db, lib, cfg, regions); }
+            try { return ScanCore(db, lib, cfg, regions, exactIds); }
             finally { AttrReader.EndTextCache(); }
         }
 
-        private static ScanResult ScanCore(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions)
+        /// <summary>句柄命中 = 用户亲点，跳过一切范围过滤。</summary>
+        private static bool IsExact(ObjectId id, HashSet<ObjectId> exactIds)
+        {
+            return exactIds != null && !id.IsNull && exactIds.Contains(id);
+        }
+
+        private static ScanResult ScanCore(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions,
+                                           HashSet<ObjectId> exactIds)
         {
             ScanResult res = new ScanResult();
 
@@ -492,7 +512,8 @@ namespace MPlot
                         // （以前是全图扫完再筛，框选不省时间；大图上这是卡顿主因之一）。
                         // ★ 判据由「图框中心是否在框内」改为「交叠面积占图框面积的比例」：
                         //   框住 80% 但不含中心会漏选，中心在框内而大半在框外会误选（审计 P1）。
-                        if (regions != null && regions.Count > 0)
+                        // ★ v3.2.2：用户亲点的块（exactIds）不过滤，点谁就收谁。
+                        if (regions != null && regions.Count > 0 && !IsExact(br.ObjectId, exactIds))
                         {
                             Extents3d? rough = AcadUtil.TryExtents(br);
                             if (rough.HasValue)
@@ -717,12 +738,22 @@ namespace MPlot
         public static ScanResult ScanInRegions(Database db, FrameLibrary lib, GlobalConfig cfg,
                                                List<Extents2d> regions)
         {
-            ScanResult res = Scan(db, lib, cfg, regions);
+            return ScanInRegions(db, lib, cfg, regions, null);
+        }
+
+        /// <summary>
+        /// ★ v3.2.2：exactIds = 用户亲手点选的图框块。这些块即使和图框包围盒交叠比不足也保留，
+        ///   避免「点了却不在清单里」。框选区域仍按交叠比复核。
+        /// </summary>
+        public static ScanResult ScanInRegions(Database db, FrameLibrary lib, GlobalConfig cfg,
+                                               List<Extents2d> regions, HashSet<ObjectId> exactIds)
+        {
+            ScanResult res = Scan(db, lib, cfg, regions, exactIds);
             if (res == null || regions == null || regions.Count == 0) return res;
             double ratio = cfg == null ? 0.5 : cfg.RegionOverlapRatio;
             List<SheetItem> kept = new List<SheetItem>();
             foreach (SheetItem s in res.Sheets)
-                if (OverlapsAnyRegion(s.WindowWcs, regions, ratio)) kept.Add(s);
+                if (IsExact(s.BlockId, exactIds) || OverlapsAnyRegion(s.WindowWcs, regions, ratio)) kept.Add(s);
             res.Sheets = kept;
             // 过滤后重排序号与文件名，避免序号跳号
             for (int i = 0; i < res.Sheets.Count; i++)

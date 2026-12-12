@@ -311,9 +311,65 @@ namespace MPlot
         ///   取每个图框块的外框作为打印范围，下游「按范围扫描」的逻辑一行都不用改。
         ///   什么都不选直接回车 = 扫描全图；Esc = 取消。
         /// </summary>
-        private static List<Extents2d> PickFrameRegions(out bool cancelled)
+        /// <summary>把三维包围盒压成二维范围加进列表；退化（宽或高为 0）返回 false。</summary>
+        private static bool AddRegion(Extents3d ex, List<Extents2d> regions)
+        {
+            try
+            {
+                double x0 = Math.Min(ex.MinPoint.X, ex.MaxPoint.X);
+                double x1 = Math.Max(ex.MinPoint.X, ex.MaxPoint.X);
+                double y0 = Math.Min(ex.MinPoint.Y, ex.MaxPoint.Y);
+                double y1 = Math.Max(ex.MinPoint.Y, ex.MaxPoint.Y);
+                if (x1 - x0 <= 1e-9 || y1 - y0 <= 1e-9) return false;
+                regions.Add(new Extents2d(x0, y0, x1, y1));
+                return true;
+            }
+            catch (Exception exOne)
+            {
+                Logger.Verbose("取包围盒失败：" + exOne.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 闭合的 4 顶点矩形多段线？（散线画的老图框常见这种）
+        /// 判据：闭合 + 4 顶点 + 相邻边两两垂直 + 对边长度相等（2% 容差）。
+        /// 用「垂直 + 对边相等」而不是「边平行于 XY 轴」，倾斜/旋转画出来的矩形也能认。
+        /// </summary>
+        private static bool IsRectPolyline(Autodesk.AutoCAD.DatabaseServices.Polyline pl)
+        {
+            try
+            {
+                if (!pl.Closed || pl.NumberOfVertices != 4) return false;
+                Point2d p0 = pl.GetPoint2dAt(0), p1 = pl.GetPoint2dAt(1);
+                Point2d p2 = pl.GetPoint2dAt(2), p3 = pl.GetPoint2dAt(3);
+                Vector2d a = p1 - p0, b = p2 - p1, c = p3 - p2, d = p0 - p3;
+                double la = a.Length, lb = b.Length, lc = c.Length, ld = d.Length;
+                if (la < 1e-6 || lb < 1e-6 || lc < 1e-6 || ld < 1e-6) return false;
+                // 点积 ≈ 0 = 直角；容差按两条边长度缩放，避免大尺寸图误判
+                if (Math.Abs(a.X * b.X + a.Y * b.Y) > la * lb * 1e-3) return false;
+                if (Math.Abs(b.X * c.X + b.Y * c.Y) > lb * lc * 1e-3) return false;
+                if (Math.Abs(c.X * d.X + c.Y * d.Y) > lc * ld * 1e-3) return false;
+                if (Math.Abs(la - lc) > Math.Max(la, lc) * 0.02) return false;
+                if (Math.Abs(lb - ld) > Math.Max(lb, ld) * 0.02) return false;
+                return true;
+            }
+            catch (Exception exOne)
+            {
+                Logger.Verbose("矩形多段线判定失败：" + exOne.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// ★ v3.2.2：pickedIds = 用户亲手点选到的图框块句柄。
+        ///   下游 ScanInRegions 拿它做「点谁就收谁」的免过滤白名单，
+        ///   根治「点了却被交叠比过滤掉、清单里没有」的问题。
+        /// </summary>
+        private static List<Extents2d> PickFrameRegions(out bool cancelled, out List<ObjectId> pickedIds)
         {
             cancelled = false;
+            pickedIds = new List<ObjectId>();
             List<Extents2d> regions = new List<Extents2d>();
             Editor ed = AcadUtil.Ed;
             if (ed == null) { cancelled = true; return regions; }
@@ -321,16 +377,21 @@ namespace MPlot
             {
                 AcadUtil.Say("选择要打印的图框\n"
                     + "  · 点一下图框 = 选这一张；按住左键框一片 = 选多张（两种都行）\n"
+                    + "  · 图框如果是散线画的闭合矩形（不是块），点它也能指定范围\n"
                     + "  · 选完按回车开始扫描；什么都不选直接回车 = 扫描全图\n"
                     + "  · 按 Esc = 取消本次批打（不会偷偷改成全图扫描）");
 
                 PromptSelectionOptions pso = new PromptSelectionOptions();
                 pso.MessageForAdding = "\n点选或框选要打印的图框（回车=全图，Esc=取消）: ";
                 pso.AllowDuplicates = false;
-                // 只认块参照（图框都是块）；文字、标注、填充不会被误选进来
+                // 认两种：块参照（图框通常是块）+ 轻量多段线（老图/别人给的图，图框是散线画的闭合矩形）。
+                // 用 -4 的 <OR ... OR> 而不是逗号串，后者在 .NET 选择过滤里不保证生效。
                 SelectionFilter filter = new SelectionFilter(new TypedValue[]
                 {
-                    new TypedValue((int)DxfCode.Start, "INSERT")
+                    new TypedValue((int)DxfCode.Operator, "<OR"),
+                    new TypedValue((int)DxfCode.Start, "INSERT"),
+                    new TypedValue((int)DxfCode.Start, "LWPOLYLINE"),
+                    new TypedValue((int)DxfCode.Operator, "OR>")
                 });
 
                 // ★ 关键防呆：用户明明选了东西、但选中的不是图框块时，绝不能当成「什么都没选 → 全图扫描」，
@@ -353,6 +414,7 @@ namespace MPlot
                     Autodesk.AutoCAD.ApplicationServices.Document doc = ed.Document;
                     if (doc != null && doc.Database != null)
                     {
+                        int pickedBlocks = 0, pickedRects = 0, ignored = 0;
                         using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
                         {
                             foreach (SelectedObject so in psr.Value)
@@ -360,29 +422,53 @@ namespace MPlot
                                 if (so == null) continue;
                                 try
                                 {
-                                    BlockReference br = tr.GetObject(so.ObjectId, OpenMode.ForRead) as BlockReference;
-                                    if (br == null) continue;
-                                    Extents3d ex = br.GeometricExtents;
-                                    double x0 = Math.Min(ex.MinPoint.X, ex.MaxPoint.X);
-                                    double x1 = Math.Max(ex.MinPoint.X, ex.MaxPoint.X);
-                                    double y0 = Math.Min(ex.MinPoint.Y, ex.MaxPoint.Y);
-                                    double y1 = Math.Max(ex.MinPoint.Y, ex.MaxPoint.Y);
-                                    if (x1 - x0 <= 1e-9 || y1 - y0 <= 1e-9) continue;
-                                    regions.Add(new Extents2d(x0, y0, x1, y1));
+                                    object obj = tr.GetObject(so.ObjectId, OpenMode.ForRead);
+                                    BlockReference br = obj as BlockReference;
+                                    if (br != null)
+                                    {
+                                        Extents3d bex = br.GeometricExtents;
+                                        if (AddRegion(bex, regions))
+                                        {
+                                            pickedIds.Add(br.ObjectId);   // ★ 亲点白名单
+                                            pickedBlocks++;
+                                        }
+                                        else ignored++;
+                                        continue;
+                                    }
+                                    // ★ v3.2.2：图框是散线闭合矩形（不是块）时，点它也能当范围用；
+                                    //   范围里的图签/图框块照常识别。非矩形的多段线忽略并计数。
+                                    Autodesk.AutoCAD.DatabaseServices.Polyline pl =
+                                        obj as Autodesk.AutoCAD.DatabaseServices.Polyline;
+                                    if (pl != null)
+                                    {
+                                        if (IsRectPolyline(pl) && AddRegion(pl.GeometricExtents, regions))
+                                            pickedRects++;
+                                        else ignored++;
+                                        continue;
+                                    }
+                                    ignored++;
                                 }
                                 catch (Exception exOne)
                                 {
+                                    ignored++;
                                     Logger.Verbose("取图框外框跳过：" + exOne.Message);
                                 }
                             }
                             tr.Commit();
                         }
+                        if (regions.Count > 0)
+                        {
+                            Logger.Info("选择完成：块 " + pickedBlocks + " 个 / 矩形多段线 " + pickedRects
+                                        + " 个 / 忽略 " + ignored + " 个");
+                        }
                     }
 
                     if (regions.Count > 0) break;
-                    // 选了东西但一个有效图框都没有：提示后原地重选（不退出、不乱扫全图）
-                    AcadUtil.Say("选中的 " + psr.Value.Count + " 个对象里没有可用的图框块。请重新点选图框，或直接回车 = 扫描全图。");
+                    // 选了东西但一个有效范围都没有：提示后原地重选（不退出、不乱扫全图）
+                    AcadUtil.Say("选中的 " + psr.Value.Count + " 个对象里没有可用的图框。"
+                        + "请重新点选图框块（或闭合的矩形多段线），或直接回车 = 扫描全图。");
                     regions.Clear();
+                    pickedIds.Clear();
                 }
 
                 if (regions.Count > 0)
@@ -467,16 +553,70 @@ namespace MPlot
         /// false = 直接扫描全图（只给内部/兼容用）。
         /// </param>
         /// <param name="reselect">true = 用户在清单里点了「重新框选」，外层要再跑一轮。</param>
+        /// <summary>
+        /// ★ v3.2.2：扫不到图框时的「布局提示」。
+        /// ScanPaperSpace 默认 false（只扫模型空间），图框若画在布局里就会一张都扫不到，
+        /// 而提示只有「没找到图框」——用户会以为插件坏了（MUSE 复核补充、代码核实成立）。
+        /// 这里只读统计：有几个布局、其中几个含块参照；含块的布局>0 且当前没扫布局时才提示，
+        /// 不改默认行为、不动图纸。任何异常一律静默返回空串，绝不因为统计失败打断批打。
+        /// </summary>
+        private static string LayoutHint(Database db, GlobalConfig cfg)
+        {
+            if (db == null) return "";
+            if (cfg != null && cfg.ScanPaperSpace) return "";   // 已经在扫布局了，不用提示
+            int layouts = 0, withBlocks = 0;
+            try
+            {
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    DBDictionary ld = tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead) as DBDictionary;
+                    if (ld != null)
+                    {
+                        foreach (DBDictionaryEntry e in ld)
+                        {
+                            Layout lo = tr.GetObject(e.Value, OpenMode.ForRead) as Layout;
+                            if (lo == null) continue;
+                            if (string.Equals(lo.LayoutName, "Model", StringComparison.OrdinalIgnoreCase)) continue;
+                            layouts++;
+                            try
+                            {
+                                BlockTableRecord btr = tr.GetObject(lo.BlockTableRecordId, OpenMode.ForRead) as BlockTableRecord;
+                                if (btr == null) continue;
+                                int n = 0;
+                                foreach (ObjectId id in btr)
+                                {
+                                    if (n >= 20) break;          // 只判「有没有」，不数完，避免大布局拖慢
+                                    if (tr.GetObject(id, OpenMode.ForRead) is BlockReference) n++;
+                                }
+                                if (n > 0) withBlocks++;
+                            }
+                            catch (Exception exOne) { Logger.Verbose("统计布局内块失败：" + exOne.Message); }
+                        }
+                    }
+                    tr.Commit();
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("统计布局失败：" + ex.Message); return ""; }
+            if (withBlocks <= 0) return "";
+            return "另外：这张图有 " + layouts + " 个布局（图纸空间），其中 " + withBlocks
+                 + " 个布局里有图框块，而当前设置「不同时扫描图纸空间布局」。\n"
+                 + "如果图框是画在布局里的，请到「设置 → 同时扫描图纸空间布局」打勾后重试。\n\n";
+        }
+
         private static void RunFrameScanAndConfirmOnce(FrameLibrary lib, bool askRegions, out bool reselect)
         {
             reselect = false;
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
             SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
             List<Extents2d> regions = new List<Extents2d>();
+            // ★ v3.2.2：亲手点选的图框块进白名单，扫描时不做交叠比过滤（点谁就收谁）
+            HashSet<ObjectId> pickedIds = new HashSet<ObjectId>();
             if (askRegions)
             {
                 bool cancelled;
-                regions = PickFrameRegions(out cancelled);
+                List<ObjectId> ids;
+                regions = PickFrameRegions(out cancelled, out ids);
+                if (ids != null) foreach (ObjectId id in ids) pickedIds.Add(id);
                 // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
                 if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
             }
@@ -490,7 +630,7 @@ namespace MPlot
                 // 免得用户以为卡死了反复点。
                 AcadUtil.Say("正在扫描图框…");
                 System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
+                ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds);
                 AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
                 // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
                 SheetOrderOverlay.Show(scan.Sheets);
@@ -507,9 +647,12 @@ namespace MPlot
                 if (scan.Sheets.Count == 0)
                 {
                     // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
+                    string layoutHint = LayoutHint(acDoc.Database, GlobalConfig.Current);
                     DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n"
+                                    + layoutHint
                                     + "如果这张图以前能扫到、现在突然扫不到，多半是图纸本身有错误：\n"
                                     + "先在命令行执行 AUDIT 回车，选「是(Y)」修复，存盘后再批打。\n\n"
+                                    + "图框若是散线画的、不是块，本插件按块识别图框，请改用菜单「手动框选范围」按范围出图。\n\n"
                                     + "要打开空白清单、手动点选图框吗？",
                                     "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (r != DialogResult.Yes) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }

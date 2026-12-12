@@ -927,7 +927,9 @@ def check_round5():
         checks.append("矩形兜底只在没有块图框时才跑（有块图时不全图扫多段线）")
     else:
         issues.append("卡顿回退：矩形兜底未跳过，块图存在时仍全图扫矩形")
-    if "OverlapsAnyRegion" in scanner and "Scan(db, lib, cfg, regions)" in scanner:
+    # 判据与版本无关：只要「有交叠判定」且「框选条件在取包围盒之前就短路」即可，
+    # 不绑 5 参数签名（否则旧版会因为签名不同被误判成卡顿回退，失去区分力）。
+    if "OverlapsAnyRegion" in scanner and "if (regions != null && regions.Count > 0" in scanner:
         checks.append("框选预过滤：框外图框在算包围盒、读文字之前就跳过")
     else:
         issues.append("卡顿回退：Scan 未做框选预过滤（仍全图扫完再筛）")
@@ -2185,7 +2187,7 @@ def check_round20():
         checks.append("图框选择用原生选择集：点一下=选一张，框一片=选多张，只认块参照")
     else:
         issues.append("第二十轮回退：又只能两个角点框选，不能点选单张")
-    if "没有可用的图框块" in commands and "regions.Clear()" in commands:
+    if "没有可用的图框" in commands and "regions.Clear()" in commands:
         checks.append("选了但没选到图框块时原地重选（绝不误判成「全图扫描」）")
     else:
         issues.append("第二十轮回退：选中非图框对象会被当成回车→全图扫描（会多打整张图）")
@@ -2413,6 +2415,77 @@ def check_round22():
         issues.append("第二十二轮回退：PDF 头校验没有自测覆盖")
 
     return checks, issues
+
+def check_round23():
+    """第二十三轮防回退（v3.2.2：点谁就收谁 / 矩形多段线 / 布局提示）。"""
+    checks, issues = [], []
+    # 注意：模块级 read() 是相对仓库根；src 下文件必须显式拼接（上一版误用导致所有判据读空串）
+    scanner = open(os.path.join(SRC, "FrameScanner.cs"), encoding="utf-8-sig").read()
+    commands = open(os.path.join(SRC, "Commands.cs"), encoding="utf-8-sig").read()
+
+    # ---- 1 点选白名单贯通（根治「点了却不在清单里」）----
+    if "HashSet<ObjectId> pickedIds" in commands and \
+       "ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds)" in commands:
+        checks.append("点选的图框块进白名单并贯穿到扫描（点谁就收谁）")
+    else:
+        issues.append("第二十三轮回退：点选的图框没带白名单进扫描，仍会被交叠比过滤掉（点了却不在清单里）")
+
+    if "HashSet<ObjectId> exactIds" in scanner and "IsExact(" in scanner:
+        checks.append("扫描器支持亲点白名单参数，并统一用 IsExact 判定")
+    else:
+        issues.append("第二十三轮回退：扫描器没有亲点白名单，点选与框选无法区分")
+
+    # ---- 2 两段过滤都要给亲点让路（预过滤 + 扫后复核）----
+    if "!IsExact(br.ObjectId, exactIds)" in scanner:
+        checks.append("扫描预过滤对亲点块放行（不再按交叠比提前跳过）")
+    else:
+        issues.append("第二十三轮回退：预过滤仍按交叠比砍亲点块（动态块/嵌套块会点不中）")
+
+    if "IsExact(s.BlockId, exactIds) || OverlapsAnyRegion" in scanner:
+        checks.append("扫后复核对亲点块短路保留；框选区域仍按交叠比复核")
+    else:
+        issues.append("第二十三轮回退：扫后复核又一律按交叠比过滤，亲点块会被丢掉")
+
+    # ---- 3 选择集认矩形多段线（散线老图）----
+    if '"LWPOLYLINE"' in commands and '"<OR"' in commands and '"OR>"' in commands:
+        checks.append("选择集用 <OR INSERT / LWPOLYLINE OR>（散线画的图框也能点）")
+    else:
+        issues.append("第二十三轮回退：选择集只认 INSERT，散线画的老图框点不中")
+
+    if "IsRectPolyline" in commands and "la * lb * 1e-3" in commands and "0.02" in commands:
+        checks.append("矩形多段线判据：闭合+4 顶点+相邻边垂直+对边等长（倾斜矩形也认）")
+    else:
+        issues.append("第二十三轮回退：矩形多段线判据缺失或失效（会把任意多段线当图框范围）")
+
+    if "ignored++" in commands and "没有可用的图框" in commands:
+        checks.append("非矩形多段线只计数忽略，不当范围（不会把异形轮廓当图框）")
+    else:
+        issues.append("第二十三轮回退：非矩形多段线没有单独的忽略分支")
+
+    # ---- 4 扫不到图框时给布局提示（ScanPaperSpace 默认关）----
+    if "LayoutHint(" in commands and "同时扫描图纸空间布局" in commands:
+        checks.append("扫不到图框时提示「有 N 个布局没扫，可开启同时扫描图纸空间布局」")
+    else:
+        issues.append("第二十三轮回退：布局里的图框扫不到时没有任何提示（用户会以为插件坏了）")
+
+    if "cfg.ScanPaperSpace) return" in commands:
+        checks.append("已经在扫布局时不重复提示（只读统计，不动图纸）")
+    else:
+        issues.append("第二十三轮回退：布局提示没有前置判断，会在已扫布局时还提示去开开关")
+
+    if "layoutHint" in commands and "散线画的" in commands:
+        checks.append("落空文案同时给出「散线图框改用手动框选范围」的出路")
+    else:
+        issues.append("第二十三轮回退：落空文案没告诉用户散线图框该怎么办")
+
+    # ---- 5 重选时白名单要一起清（否则上一轮点过的块会在下一轮被强行保留）----
+    if "pickedIds.Clear()" in commands:
+        checks.append("原地重选时同步清空白名单（上一轮点过的块不会在下一轮被强行保留）")
+    else:
+        issues.append("第二十三轮回退：重选不清白名单，换选后旧图框仍会被强行收进清单")
+
+    return checks, issues
+
 
 def read(rel):
     pp = os.path.join(ROOT, rel)
@@ -2705,7 +2778,14 @@ def main():
     for i in r22_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or st_issues)
+    print("\n--- 第二十三轮防回退自检（v3.2.2：点谁就收谁 / 矩形多段线 / 布局提示）---")
+    r23_checks, r23_issues = check_round23()
+    for c in r23_checks:
+        print("  " + c)
+    for i in r23_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
