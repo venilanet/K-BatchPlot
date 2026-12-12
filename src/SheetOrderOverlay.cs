@@ -42,6 +42,7 @@ namespace MPlot
         private static bool _numStyleArial;
         private static bool _numStyleWarned;
         private static bool _numDiagLogged;
+        private static bool _numColorLogged;
         private static double _ratioSimHei = -1.0;
         private static double _ratioArial = -1.0;
 
@@ -427,6 +428,16 @@ namespace MPlot
                     Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
 
                     DBText num = new DBText();
+                    // ★★ 第十五轮（真机「黑体生效了但数字变白」）：先 SetDatabaseDefaults(db)。
+                    //   未入库实体不绑数据库默认值时，ColorIndex 赋进去的值在 Transient 渲染阶段
+                    //   会被当成「随层」解析 —— 当前层是白色，数字就变白。红框（Polyline）不受影响，
+                    //   所以真机看到的是「框红、数字白」。
+                    //   注意顺序：这个调用会把字高 / 位置 / 样式刷成默认值，之后必须重新设一遍。
+                    try { num.SetDatabaseDefaults(db); }
+                    catch (Exception exDef)
+                    {
+                        Logger.Warn("第" + (index + 1) + "个编号 SetDatabaseDefaults 失败（颜色可能变随层）：" + exDef.ToString());
+                    }
                     num.TextString = label;
                     // 顺序要紧：先挂样式，再设字高。换 TextStyleId 会把字高刷成样式的默认值
                     //（我们建的样式 TextSize = 0 = 可变字高，但先设样式后设高度的顺序一律统一）。
@@ -440,9 +451,37 @@ namespace MPlot
                     }
                     num.Height = numH;
                     num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
-                    num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
-                    try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
+
+                    // ★★ 颜色双保险：ACI 1（SHX 版真机验证过渲染认这个）打底，再压一层真彩色 255,0,0。
+                    //   TrueType 文字在部分渲染路径上对 ByAci 解析不稳，真彩色是硬值。
+                    num.ColorIndex = 1;
+                    string colAci = "";
+                    if (!_numColorLogged)
+                    {
+                        try { colAci = "ACI=" + num.ColorIndex; }
+                        catch (Exception eaCi) { colAci = "ACI回读异常(" + eaCi.Message + ")"; }
+                    }
+                    try
+                    {
+                        num.Color = Autodesk.AutoCAD.Colors.Color.FromRgb(255, 0, 0);
+                    }
+                    catch (Exception exCol)
+                    {
+                        Logger.Warn("第" + (index + 1) + "个编号真彩色设置失败（仍用 ACI 1）：" + exCol.Message);
+                    }
+                    if (!_numColorLogged)
+                    {
+                        // 回读一次：能区分「赋值被改回随层」和「值是对的、渲染不认」这两种情况。
+                        _numColorLogged = true;
+                        string rgb;
+                        try
+                        {
+                            rgb = "method=" + num.Color.ColorMethod + "，RGB=("
+                                + num.Color.Red + "," + num.Color.Green + "," + num.Color.Blue + ")";
+                        }
+                        catch (Exception ebRgb) { rgb = "RGB回读异常(" + ebRgb.Message + ")"; }
+                        Logger.Info("序号颜色：" + colAci + " → " + rgb + "（期望 ACI 1 / 255,0,0；若显示仍白则是渲染层问题）");
+                    }
 
                     tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
                     _marks.Add(new Mark { Ent = num, Db = db });

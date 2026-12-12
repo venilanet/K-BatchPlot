@@ -2642,7 +2642,8 @@ def check_round25():
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
 
     if re.search(r"num\.Position\s*=", ov) and "minSide * 0.90" in ov and \
-       "DBText" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
+       "DBText" in ov and "num.ColorIndex = 1" in ov and \
+       ("FromRgb(255, 0, 0)" in ov or "FromColorIndex" in ov):
         checks.append("序号手动居中、短边 90%、DBText + Color + ColorIndex 红色")
     else:
         issues.append("第二十五轮回退：序号又变小/不居中/丢掉红色保险")
@@ -2851,6 +2852,56 @@ def check_round30():
         checks.append("第九轮：每次选纸输出 INFO 日志（需求尺寸 → 选中介质 + 偏差）")
     else:
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
+    return checks, issues
+
+def check_round35():
+    """第十五轮：序号颜色变白的根因（未入库实体没绑数据库默认值）与颜色双保险。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+
+    # ① 先 SetDatabaseDefaults(db)，且必须在设字高/位置之前
+    i_def = ov.find("num.SetDatabaseDefaults(db)")
+    i_txt = ov.find("num.TextString = label")
+    i_hgt = ov.find("num.Height = numH")
+    if 0 < i_def < i_txt and i_def < i_hgt:
+        checks.append("第十五轮：DBText 构造后先 SetDatabaseDefaults(db)，再设样式/字高/位置")
+    elif i_def < 0:
+        issues.append("第十五轮回退：没有 SetDatabaseDefaults，未入库实体的颜色会被当随层渲染（数字又变白）")
+    else:
+        issues.append("第十五轮顺序错：SetDatabaseDefaults 必须在设字高/位置之前，否则会被刷回默认值")
+
+    # ② 真彩色硬值兜底
+    if "Color.FromRgb(255, 0, 0)" in ov:
+        checks.append("第十五轮：颜色再压一层真彩色 255,0,0，不只依赖 ACI")
+    else:
+        issues.append("第十五轮回退：只剩 ACI，TrueType 文字在部分渲染路径上可能仍按随层出白字")
+
+    # ③ ACI 1 打底仍在（双保险的另一半）
+    if "num.ColorIndex = 1" in ov:
+        checks.append("第十五轮：ACI 1 仍是打底颜色（两套颜色表示都设）")
+    else:
+        issues.append("第十五轮回退：ACI 打底被删，只剩真彩色一条腿")
+
+    # ④ 颜色回读进日志：能区分「赋值被改回随层」和「值对但渲染不认」
+    if "序号颜色：" in ov and "ColorMethod" in ov:
+        checks.append("第十五轮：颜色回读写日志（ACI / ColorMethod / RGB），真机再白可直接归因")
+    else:
+        issues.append("第十五轮回退：不记录颜色回读，真机再白只能猜")
+
+    # ⑤ 不许为了改颜色把方案退回到多份叠加 / 写图元
+    code = strip_code(ov)
+    if ("for (int gy = -1" not in code and "AppendEntity" not in code
+            and "simhei.ttf" in ov and "num.TextStyleId = styleId" in ov):
+        checks.append("第十五轮：仍是单份真宽黑体，没有退回叠加、也没把图元写进图纸")
+    else:
+        issues.append("第十五轮回退：黑体单份方案被破坏（叠加回来了或图元被 AppendEntity）")
+
+    # ⑥ 红框 / 字高 / 位数自适应不动
+    if ("minSide * 0.025" in ov and "minSide * 0.90" in ov
+            and "numW > maxW" in ov and "k = maxW / numW" in ov):
+        checks.append("第十五轮：红框线宽 2.5%、字高 90%、位数自适应全部不变")
+    else:
+        issues.append("第十五轮回退：红框线宽/字高/位数自适应被改动，需人工复核")
     return checks, issues
 
 def check_round34():
@@ -3447,6 +3498,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十五轮防回退自检（第十五轮：序号颜色变白根因 / 颜色双保险）---")
+    r35_checks, r35_issues = check_round35()
+    for c in r35_checks:
+        print("  " + c)
+    for i in r35_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十四轮防回退自检（第十四轮：序号真宽黑体 / 删叠加）---")
     r34_checks, r34_issues = check_round34()
     for c in r34_checks:
@@ -3468,7 +3526,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
