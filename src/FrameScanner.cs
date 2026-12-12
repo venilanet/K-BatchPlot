@@ -834,21 +834,26 @@ namespace MPlot
         /// </summary>
         /// <summary>
         /// ★ 第六轮第 3 条：选择集直达清单。
-        /// 只 tr.GetObject 用户选中的图框块建行，不枚举模型空间/布局实体、不建全图或区域文字缓存；
-        /// 文字仍由 AttrReader 按每张图框的标题栏范围读取（识别逻辑与全图扫描共用 ProcessOneBlock）。
+        /// 只 tr.GetObject 用户选中的图框块建行，不枚举模型空间/布局实体。
+        /// ★ 第七轮卡顿根因修复：文字仍只读标题栏附近，但必须「一次遍历建缓存」。
+        ///   AutoCAD .NET 没有「按坐标直接查文字」的 API：不建缓存时 AttrReader 每次
+        ///   ScanTextsInRect 都会开新事务遍历整个空间并递归块定义，8 张图 = 几十次全图扫，
+        ///   这才是框选后卡住的真凶。改为按选中图框范围武装一次缓存：
+        ///   遍历一次、只收图框范围内的文字，之后每张图从缓存筛，识别逻辑完全不变。
         /// </summary>
         public static ScanResult ScanDirect(Database db, FrameLibrary lib, GlobalConfig cfg,
-                                            HashSet<ObjectId> ids)
+                                            HashSet<ObjectId> ids, List<Extents2d> regions)
         {
             ScanResult res = new ScanResult();
             if (db == null || lib == null || ids == null || ids.Count == 0) return res;
             LastPhaseTimings = "";
-            // 清掉上一轮可能残留的缓存/空间限定；直达不武装缓存，AttrReader 按每张图框的标题栏范围现读。
+            // 清掉上一轮残留的空间限定；随后按选中图框范围武装一次性文字缓存。
             AttrReader.EndTextCache();
+            AttrReader.BeginTextCache(db, regions);
             try
             {
                 res = ScanCore(db, lib, cfg, null, ids, ids, true);
-                LastPhaseTimings = "直达路径（未建区域文字缓存）：" + LastPhaseTimings;
+                LastPhaseTimings = "直达路径（按选中图框范围只遍历一次文字）：" + LastPhaseTimings;
                 return res;
             }
             finally { AttrReader.EndTextCache(); }

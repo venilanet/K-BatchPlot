@@ -201,21 +201,23 @@ namespace MPlot
                 box.AddVertexAt(2, new Point2d(x1, y1), 0, 0, 0);
                 box.AddVertexAt(3, new Point2d(x0, y1), 0, 0, 0);
                 box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
-                box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
+                // ★ 第七轮：用户要「红色框加大」。只加粗线宽，不外扩范围（外框绝不外扩的硬约束不变）。
+                //   1% → 2.5%：缩略图里也能看清是红框，同时不会盖住图签文字。
+                box.ConstantWidth = Math.Max(minSide * 0.025, 0.02);
 
-                // ★ 第六轮：用户发来参考图截图（红框 + 几乎占满图框高度的居中大红数字），
-                //   明确选择「照图放大」，覆盖第五轮文字说明里的 20%~25%。
-                //   位置仍为图框中心，字高放大到短边 90%（截图里数字接近满框）。
-                //   颜色三重保险继续保留：① MText 内容 {\C1;...} 由渲染器解释；
-                //   ② 显式 Color.FromColorIndex(ByAci,1)；③ ColorIndex=1。
-                //   ★ 真机反馈若数字仍不是红色：必须改用 DBText（ACI 1 直接作用于实体），
-                //     并真机截图确认，不许只改代码就报完成。
-                MText num = new MText();
-                num.Contents = "{\\C1;" + (index + 1).ToString() + "}";
-                num.Location = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
-                num.Attachment = AttachmentPoint.MiddleCenter;
-                num.TextHeight = minSide * 0.90;
-                num.ColorIndex = 1;
+                // ★ 第七轮：数字真机仍是白色。MText 在 Transient 下的文字颜色格式码、
+                //   Color.FromColorIndex、ColorIndex 三重保险全部被渲染器忽略（截图证实）。
+                //   改用 DBText：ACI 1 直接作用于实体本身，Transient 下不会被文字样式/格式码覆盖。
+                //   位置仍为图框正中，字高 = 短边 90%（用户已确认大小满足）。
+                DBText num = new DBText();
+                num.TextString = (index + 1).ToString();
+                Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
+                num.Position = center;
+                num.AlignmentPoint = center;
+                // 反射 AutoCAD 2014 程序集确认：DBText.Justify 的类型是 AttachmentPoint（不是 TextJustify）
+                num.Justify = AttachmentPoint.MiddleCenter;
+                num.Height = minSide * 0.90;                 // ★ 真机确认大小合适，本轮不动
+                num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
                 try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
                     Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
 

@@ -1429,9 +1429,10 @@ def check_round12():
     if not ov:
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
-    # ★ 第四轮：数字改为左上角、缩小、用 MText 颜色格式码强制红（真机 ColorIndex 被样式覆盖成白色）
-    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "C1;", "minSide * 0.90")):
-        checks.append("图面编号用红框 + 居中大红数字（第六轮：{\C1;} 强制红色，短边 90% 照参考图放大）")
+    # ★ 第七轮：MText 颜色码在 Transient 下真机仍是白字，改 DBText（ACI 1 直接作用实体）
+    if all(k in ov for k in ("Polyline", "DBText", "num.TextString", "num.Justify = AttachmentPoint.MiddleCenter",
+                             "minSide * 0.90", "num.ColorIndex = 1", "minSide * 0.025")):
+        checks.append("图面编号用红框(加粗 2.5%) + 居中大红数字（DBText ACI 红，短边 90%）")
     else:
         issues.append("第十二轮回退：图面编号缺红框/居中大红数字中的任一项")
     if "IsPlottable = false" in ov or "AddTransient" in ov:
@@ -2515,8 +2516,8 @@ def check_round24():
     scanner = _rd("FrameScanner.cs")
     attr = _rd("AttrReader.cs")
 
-    if "C1;" in ov and "minSide * 0.90" in ov and "AttachmentPoint.MiddleCenter" in ov:
-        checks.append("序号用 MText 颜色格式码强制红色、居中、短边 90%（第六轮照参考图放大）")
+    if "DBText" in ov and "minSide * 0.90" in ov and "AttachmentPoint.MiddleCenter" in ov and "num.ColorIndex = 1" in ov:
+        checks.append("序号用 DBText ACI 红色、居中、短边 90%（第七轮：MText 真机仍白字，改用 DBText）")
     else:
         issues.append("第二十四轮回退：序号又变白字 / 缩回小字左上角 / 不居中")
 
@@ -2639,8 +2640,8 @@ def check_round25():
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
 
     if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
-       "C1;" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
-        checks.append("序号居中、短边 90%、MText 颜色码 + Color + ColorIndex 三重红色")
+       "DBText" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
+        checks.append("序号居中、短边 90%、DBText + Color + ColorIndex 红色（第七轮去掉失效的 MText 颜色码）")
     else:
         issues.append("第二十五轮回退：序号又变小/不居中/丢掉红色保险")
 
@@ -2671,8 +2672,9 @@ def check_round26():
     except Exception:
         ov = ""
     if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
-       "C1;" in ov and "minSide * 0.22" not in ov and "minSide * 0.13" not in ov:
-        checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%")
+       "DBText" in ov and "num.ColorIndex = 1" in ov and \
+       "minSide * 0.22" not in ov and "minSide * 0.13" not in ov:
+        checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%；第七轮改 DBText 红色")
     else:
         issues.append("第六轮回退：编号又缩小回 22%/13%，或丢了居中/红色")
     return checks, issues
@@ -2702,10 +2704,13 @@ def check_round27():
     st = scanner.find("public static ScanResult ScanDirect")
     en = scanner.find("public static ScanResult ScanInRegions", st)
     seg = scanner[st:en] if en > st else scanner[st:]
-    if "BeginTextCache" not in seg and "AttrReader.EndTextCache()" in seg:
-        checks.append("直达不建区域文字缓存，AttrReader 只读每个图框标题栏附近")
+    # ★ 第七轮修正：原判据要求「不建缓存」，真机证明这正是卡顿根因
+    #   （每张图都重新全空间遍历文字）。现在要求按选中图框范围建一次缓存。
+    if "AttrReader.BeginTextCache(db, regions)" in seg and "AttrReader.EndTextCache()" in seg and \
+       "按选中图框范围只遍历一次文字" in seg:
+        checks.append("直达按选中图框范围只遍历一次文字（第七轮卡顿根因修复）")
     else:
-        issues.append("第六轮第3条回退：直达又建了全图/区域文字缓存")
+        issues.append("第七轮回退：直达又变成每张图全空间遍历文字（不建缓存 = 卡死根因）")
 
     if "if (cfg.RectFrameFallback && !noRectFallback" in scanner:
         checks.append("直达模式不走矩形兜底（兜底只在 Commands 层 0 张时显式调用）")
@@ -2719,11 +2724,57 @@ def check_round27():
         issues.append("第六轮第3条回退：直达/兜底没有日志标识或计时")
 
     if "FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions, pickedIds)" in cmds and \
-       "FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds)" in cmds:
+       "FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds, regions)" in cmds:
         checks.append("空选=全图扫描与直达 0 张兜底两条路径都保留")
     else:
         issues.append("第六轮第3条回退：空选或兜底路径丢失")
 
+    return checks, issues
+
+def check_round28():
+    """第七轮：去高亮 / DBText 真红 / 红框加粗 / 直达文字只遍历一次。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    def _rd(rel):
+        p = rel if _os.path.isabs(rel) else _os.path.join(_src, rel)
+        try:
+            return open(p, encoding="utf-8-sig").read()
+        except Exception:
+            return ""
+    ov = _rd("SheetOrderOverlay.cs")
+    cmds = _rd("Commands.cs")
+    scanner = _rd("FrameScanner.cs")
+
+    if "DBText num" in ov and "num.Justify = AttachmentPoint.MiddleCenter" in ov and \
+       "num.ColorIndex = 1" in ov and "minSide * 0.90" in ov and "C1;" not in ov:
+        checks.append("第七轮：编号改 DBText ACI 红（不再依赖 Transient 下失效的 MText 颜色码）")
+    else:
+        issues.append("第七轮回退：编号又用 MText 颜色码或缩回 22%/13%，真机会显示白字")
+
+    if "box.ConstantWidth = Math.Max(minSide * 0.025" in ov and "minSide * 0.010" not in ov:
+        checks.append("第七轮：红框线宽从 1% 加到 2.5%，外框范围不外扩")
+    else:
+        issues.append("第七轮回退：红框又变细，或把外框范围外扩了")
+
+    if "AcadUtil.HighlightObjects(hitIds)" not in cmds and \
+       "AcadUtil.ClearHighlight();" in cmds and \
+       "取消高亮，保留红色框就行" in cmds:
+        checks.append("第七轮：选完立即清原生虚线高亮，扫描后也不再主动高亮，只留 Transient 红框")
+    else:
+        issues.append("第七轮回退：又把图框设成虚线高亮，和红框叠成两套标记")
+
+    seg = scanner[scanner.find("public static ScanResult ScanDirect"):]
+    if "AttrReader.BeginTextCache(db, regions)" in seg:
+        checks.append("第七轮：直达路径按选中图框范围只遍历一次文字，8 张图不再几十次全图扫")
+    else:
+        issues.append("第七轮回退：直达路径没有按范围建文字缓存，框选后仍会卡")
+
+    if "[计时] 选择集直达建清单" in cmds and "[计时] 兜底区域扫描" in cmds:
+        checks.append("第七轮：直达/兜底分段计时保留，可用命令行毫秒定位卡顿点")
+    else:
+        issues.append("第七轮回退：直达/兜底计时丢失")
     return checks, issues
 
 def read(rel):
@@ -3052,7 +3103,14 @@ def main():
     for i in r27_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or st_issues)
+    print("\n--- 第二十八轮防回退自检（第七轮：去高亮 / DBText 真红 / 红框加粗 / 卡顿根因）---")
+    r28_checks, r28_issues = check_round28()
+    for c in r28_checks:
+        print("  " + c)
+    for i in r28_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

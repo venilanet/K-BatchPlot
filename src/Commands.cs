@@ -651,7 +651,9 @@ namespace MPlot
                 if (regions.Count > 0)
                 {
                     // ★ 第五轮：选择阶段不再画任何红框/数字——框选一片时曾瞬间冒出上百个编号。
-                    //   此时对象保持 AutoCAD 原生选择高亮，扫描完成、清单顺序确定后只画一次。
+                    // ★ 第七轮：GetSelection 的原生虚线高亮也算「高亮」，选完立刻清掉；
+                    //   图中只留下扫描完成后画的 Transient 红框 + 居中大数字。
+                    AcadUtil.ClearHighlight();
                     AcadUtil.Say("已选 " + regions.Count + " 张图框作为打印范围；正在识别图号图名…");
                 }
             }
@@ -813,7 +815,7 @@ namespace MPlot
                 {
                     AcadUtil.Say("选中的图框直接建清单（不回头全图扫描）…");
                     System.Diagnostics.Stopwatch swDirect = System.Diagnostics.Stopwatch.StartNew();
-                    scan = FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds);
+                    scan = FrameScanner.ScanDirect(acDoc.Database, lib, GlobalConfig.Current, pickedIds, regions);
                     AcadUtil.Say("[计时] 选择集直达建清单 " + swDirect.ElapsedMilliseconds.ToString()
                         + " ms，共 " + scan.Sheets.Count + " 张；" + FrameScanner.LastPhaseTimings + "。");
                     if (scan.Sheets.Count == 0)
@@ -839,13 +841,10 @@ namespace MPlot
                 SheetOrderOverlay.Show(scan.Sheets);
                 AcadUtil.Say("[计时] 画红框+序号 " + swDraw.ElapsedMilliseconds.ToString() + " ms；"
                     + "图上已标出 " + scan.Sheets.Count + " 个顺序编号，没编号的图框=本次没选中。");
-                // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
-                try
-                {
-                    var hitIds = scan.Sheets.Where(x => !x.BlockId.IsNull).Select(x => x.BlockId).ToList();
-                    if (hitIds.Count > 0) AcadUtil.HighlightObjects(hitIds);
-                }
-                catch { }
+                // ★ 第七轮：用户明确「取消高亮，保留红色框就行」。
+                //   旧版这里主动 SetImpliedSelection 把命中图框设成虚线高亮，和红框叠在一起，
+                //   图上像两套标记；现在只保留 Transient 红框 + 大数字，高亮一律清掉。
+                AcadUtil.ClearHighlight();
                 if (scan.Warnings.Count > 0)
                     Logger.Warn("图框扫描提示：" + string.Join("；", scan.Warnings.ToArray()));
                 if (scan.Sheets.Count == 0)
