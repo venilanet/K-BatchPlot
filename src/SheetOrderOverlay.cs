@@ -205,28 +205,42 @@ namespace MPlot
                 //   1% → 2.5%：缩略图里也能看清是红框，同时不会盖住图签文字。
                 box.ConstantWidth = Math.Max(minSide * 0.025, 0.02);
 
-                // ★ 第七轮：数字真机仍是白色。MText 在 Transient 下的文字颜色格式码、
-                //   Color.FromColorIndex、ColorIndex 三重保险全部被渲染器忽略（截图证实）。
-                //   改用 DBText：ACI 1 直接作用于实体本身，Transient 下不会被文字样式/格式码覆盖。
-                //   位置仍为图框正中，字高 = 短边 90%（用户已确认大小满足）。
-                DBText num = new DBText();
-                num.TextString = (index + 1).ToString();
-                Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
-                num.Position = center;
-                num.AlignmentPoint = center;
-                // 反射 AutoCAD 2014 程序集确认：DBText.Justify 的类型是 AttachmentPoint（不是 TextJustify）
-                num.Justify = AttachmentPoint.MiddleCenter;
-                num.Height = minSide * 0.90;                 // ★ 真机确认大小合适，本轮不动
-                num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
-                try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
-
+                // ★★ 红框先画、先登记：第七轮真机事故的硬教训。
+                //   上一版把 DBText 构造放在 AddTransient(box) 之前，DBText 抛异常时
+                //   整个 DrawOne 提前退出，连红框都没了（用户看到「红框序号全消失」）。
+                //   红框是主标记，必须先落地；数字只做局部降级，绝不拖累红框。
                 // Main 模式：随视图重生成保留；DirectShortTerm 会在下一次 Regen 时消失。
                 // 空 IntegerCollection = 所有视口都画（传 null 会 NRE，见 AllViewports 注释）。
                 tm.AddTransient(box, TransientDrawingMode.Main, 0, AllViewports());
-                tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
                 _marks.Add(new Mark { Ent = box, Db = db });
-                _marks.Add(new Mark { Ent = num, Db = db });
+
+                Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
+                try
+                {
+                    // ★ 第八轮：顺序硬约束——先设 Justify，再设 AlignmentPoint。
+                    //   真机日志：Autodesk.AutoCAD.Runtime.Exception: eNotApplicable
+                    //   在 Autodesk.AutoCAD.DatabaseServices.DBText.set_AlignmentPoint(Point3d)；
+                    //   默认对齐模式下该属性不可写。反射 2014 程序集确认 Justify 类型是 AttachmentPoint。
+                    DBText num = new DBText();
+                    num.Justify = AttachmentPoint.MiddleCenter;  // ① 先切到居中模式
+                    num.AlignmentPoint = center;                 // ② 此时才可写对齐点
+                    num.Position = center;
+                    num.TextString = (index + 1).ToString();
+                    num.Height = minSide * 0.90;                 // 真机确认大小合适，不动
+                    num.ColorIndex = 1;                           // ACI 1 = 红，直接作用实体
+                    try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
+
+                    tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+                    _marks.Add(new Mark { Ent = num, Db = db });
+                }
+                catch (Exception exNum)
+                {
+                    // 数字画不出来也要让用户看到红框，并在命令行/日志说明，不再静默全丢。
+                    Logger.Warn("第" + (index + 1) + "个编号文字绘制失败（红框已保留）：" + exNum.ToString());
+                    try { AcadUtil.Say("第" + (index + 1) + "张的数字没画出来，红框仍在；详情见日志。"); }
+                    catch { }
+                }
                 return true;
             }
             catch (Exception ex)

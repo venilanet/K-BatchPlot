@@ -2777,6 +2777,41 @@ def check_round28():
         issues.append("第七轮回退：直达/兜底计时丢失")
     return checks, issues
 
+def check_round29():
+    """第八轮：DBText 属性顺序修复 + 红框优先绘制（真机 eNotApplicable 事故）。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    p = _os.path.join(_src, "SheetOrderOverlay.cs")
+    try:
+        ov = open(p, encoding="utf-8-sig").read()
+    except Exception:
+        ov = ""
+
+    i_just = ov.find("num.Justify = AttachmentPoint.MiddleCenter")
+    i_align = ov.find("num.AlignmentPoint = center")
+    if i_just > 0 and i_align > i_just:
+        checks.append("第八轮：DBText 先设 Justify 再设 AlignmentPoint（不再抛 eNotApplicable）")
+    else:
+        issues.append("第八轮回退：AlignmentPoint 又在 Justify 之前，真机必然抛 eNotApplicable 导致全都不画")
+
+    i_box = ov.find("tm.AddTransient(box, TransientDrawingMode.Main")
+    i_text = ov.find("DBText num = new DBText()")
+    if i_box > 0 and i_text > i_box:
+        checks.append("第八轮：红框先 AddTransient 再构造数字，数字失败不再连累红框")
+    else:
+        issues.append("第八轮回退：红框又在数字构造之后，数字抛异常时红框也会一起消失")
+
+    st = ov.find("DBText num = new DBText()")
+    en = ov.find("return true;", st)
+    seg = ov[st:en] if en > st else ""
+    if "catch (Exception exNum)" in seg and "红框已保留" in seg:
+        checks.append("第八轮：数字构造有独立 try-catch 且写明红框保留，局部失败可诊断")
+    else:
+        issues.append("第八轮回退：数字构造没有独立兜底，失败时又不声不响全丢")
+    return checks, issues
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -3110,7 +3145,14 @@ def main():
     for i in r28_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or st_issues)
+    print("\n--- 第二十九轮防回退自检（第八轮：DBText 顺序 / 红框优先）---")
+    r29_checks, r29_issues = check_round29()
+    for c in r29_checks:
+        print("  " + c)
+    for i in r29_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

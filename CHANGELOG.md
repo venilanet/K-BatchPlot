@@ -1,5 +1,28 @@
 # K-BatchPlot 更新日志
 
+## v3.3.5（2026-12-12）第八轮 —— 修复红框 + 数字全部消失
+
+用户真机反馈 v3.3.4 装上后红框和序号全没了。直接查 `%APPDATA%\MPlot\logs`
+最新会话日志，每张图都有同一条堆栈：
+
+```
+Autodesk.AutoCAD.Runtime.Exception: eNotApplicable
+   在 Autodesk.AutoCAD.DatabaseServices.DBText.set_AlignmentPoint(Point3d)
+   在 MPlot.SheetOrderOverlay.DrawOne(...)
+```
+
+**根因**：v3.3.4 里 `num.AlignmentPoint = center` 写在 `num.Justify` 之前。
+DBText 默认对齐模式下 AlignmentPoint 只读，赋值即抛异常；而该代码位于
+`tm.AddTransient(box)` 之前，异常让整个 DrawOne 提前退出，红框和数字一起丢了。
+
+**修复**：
+1. 属性顺序改为先 `Justify = MiddleCenter` 再写 `AlignmentPoint`；
+2. 红框先 `AddTransient`、先登记，再构造数字（红框是主标记，不能被动漫失败拖累）；
+3. 数字构造独立 try/catch，失败只写日志 + 命令行提示，红框照常保留。
+
+**验证**：编译 PASS、静态检查 PASS（新增第二十九轮 3 条顺序/兜底判据）、
+自测 57/0；旧版 `dc227bd` 反抓 43 条。
+
 ## v3.3.4（2026-12-12）第七轮 —— 去高亮 / 真红字 / 红框加粗 / 卡顿根因
 
 用户真机截图反馈：虚线高亮还在、红框不够醒目、数字大小合适但仍是白色、框选后依旧卡。
