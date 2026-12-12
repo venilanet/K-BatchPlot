@@ -1,5 +1,47 @@
 # K-BatchPlot 更新日志
 
+## v3.1.1（2026-12-12）—— 第二次真机试用：4 张全失败 / 预览不出 / 压字 / 无红框 / 只能框选
+
+以用户真机截图 + `MPlot-20261212-174954.log` 为依据，逐条按日志定位，不猜。
+
+**① 4 张全部「介质缺失」= 设备退到了系统打印机（最严重）**
+- 日志证据：`开始批打：共 4 张 / 设备 Microsoft Print to PDF` → 4 行 `FAIL ... 介质缺失`。
+  本机 AutoCAD 没有 `DWG To PDF.pc3`，旧 `ResolvePdfDevice` 退到「名字里带 PDF 的第一个设备」，
+  即 Windows 的 `Microsoft Print to PDF`——它只支持 A4/Letter，A3/A1/A0 一个都打不了。
+- 新增 `AcadUtil.IsSystemPrinterDevice`：Microsoft Print to PDF / XPS / OneNote / Fax 不再算 PDF 导出设备。
+- 新增 `AcadUtil.EnsureDwgToPdfDevice`：缺 PC3 时从 AutoCAD 安装目录的 `UserDataCache\Plotters`
+  自动补一份到用户 plotter 目录（含注册表 AcadLocation + 各固定盘扫描，D 盘安装也能找到）。
+- 批打开头校验并自动修正设备；介质缺失的错误改成**可执行**的一句话，汇总提示只报一次
+  （旧版 4 张刷 4 条一模一样的「请给该 PC3 添加对应图纸尺寸」）。
+
+**② 预览「打印完成但没找到生成的 PDF」**
+- 同根因：预览继承了导出设备（系统打印机收到 PlotToFile 不落盘）。
+- `RenderPreviewPdf` 现在固定用 DWG To PDF（只探测一次），不再沿用 `realReq.Device`。
+
+**③ CAD 图上没有红框、没有序号**
+- 日志证据：`图面编号绘制失败：未将对象引用设置到对象的实例`（连续多次）。
+- 根因：`TransientManager.AddTransient(ent, Main, 0, null)` 的第 4 个视口参数传 `null`，
+  AutoCAD 2014 内部解引用直接 NRE。改为空 `IntegerCollection`（`AllViewports()`），
+  `EraseTransient` 同步修正。
+- 另：单范围绘制失败改为带堆栈写日志，以后能直接定位到行；`TransientManager` 拿不到时明确记日志。
+- 框选过程改为增量绘制（`SyncRects` 只画新增的一个），不再每框一次就全量重画 + 全屏刷新。
+
+**④ 只能框选，不能一个一个选**
+- 图框选择改用 AutoCAD 原生选择集（`Editor.GetSelection` + `INSERT` 过滤）：
+  **点一下图框 = 选这一张，按住左键框一片 = 选多张**，与平时选对象一致。
+- 防呆：选中了东西但没有可用图框块时**原地重选**，绝不误判成「回车 = 全图扫描」
+  （否则会把整张图所有图框都打出去）。
+
+**⑤ 压字（清单窗、结果窗）**
+- 清单窗：`top` 与高级面板改成**固定高度**（高级 `AutoScroll` 可滚动），
+  废掉「AutoSize Flow → AutoSize Panel → AutoSize Flow」三层嵌套（运行时高度算不回来，
+  Dock=Top 拿到旧高度，内容溢出盖到表格上）。200 多字的长说明压成一行短提示。
+- 结果窗：`Controls.Add` 顺序反了——`_grid` 最后加 = 先停靠 = 占满整块，标题与按钮被压住。
+  改为表格先加；标题按实际行数算高度（2~4 行不再和筛选行叠字）。
+
+**⑥ 附带修复**
+- `acedTrans` 从 `accore.dll` 取（2013+ 打印核心不在 acad.exe；真机日志曾报入口点找不到）。
+
 ## v3.1.0（2026-12-12）—— 第二轮真机反馈：交互流程返工
 
 依据《K-BatchPlot-第二轮修改说明-20261212.md》，用户真机试用后提的 5 条，逐条落地。

@@ -1,4 +1,4 @@
-"""
+﻿"""
 MPlot 源码 / 安装包静态自检（零依赖，Python 3.8+）。
 
 本机已按 AutoCAD 2014 R19.1 真实程序集**真编译通过**，这个脚本负责防止后续改动回退：
@@ -1533,10 +1533,12 @@ def check_round14():
         issues.append("第十四轮回退：清单行预览仍走图片渲染 RenderPreview（本机无图片打印机必失败）")
 
     # ② 窗口压字 + 按钮消失
-    if "_hint.MaximumSize" in fbform and "Ui.L(\"纸张列点下拉可单张改" in fbform:
-        checks.append("确认清单顶部提示改为自动换行自动撑高（不再压字）")
+    # 第二十轮：换行撑高本身不可靠（三层 AutoSize 嵌套时高度算不回来），改成
+    # 「一行固定高度短提示 + 顶部容器固定高度」，判据随之更新。
+    if "_hint.Height = 26" in fbform and "AutoSize = false, Height = 226" in fbform:
+        checks.append("确认清单顶部提示改成固定高度单行（换行文字不再压住下面的行）")
     else:
-        issues.append("第十四轮回退：确认清单提示又变回固定宽度单行（会压字）")
+        issues.append("第十四轮回退：确认清单提示又变回没有高度约束的写法（会压字）")
 
     for label, src, btn in (("图框型确认清单", fbform, "确认导出 PDF"),
                             ("手动框选清单", forms, "开始打印")):
@@ -1686,8 +1688,10 @@ def check_round15():
         checks.append("P0-15：框选区分 Completed / Cancelled / EmptyFullScan")
     else:
         issues.append("第十五轮回退：框选不再区分 Esc 与回车（Esc 又被当成结束）")
-    if "PickRegionsWcsEx" in util and "PickRegionsWcsEx" in commands:
-        checks.append("P0-15：Esc = 整批取消并清编号/高亮；回车才是全图扫描")
+    # 第二十轮：图框选择改成原生选择集，Esc/回车的区分改由 PromptSelectionResult.Status 承担，
+    # 判据从「调用了 PickRegionsWcsEx」改成「命令层自己明确区分 Cancel 与 None」。
+    if "已按 Esc 取消本次批打" in commands and "psr.Status != PromptStatus.OK" in commands:
+        checks.append("P0-15：Esc = 整批取消并清编号/高亮；回车才是全图扫描（选择集路径同样成立）")
     else:
         issues.append("第十五轮回退：Esc 没有走取消分支（会反全图扫描）")
     if "tableCancelled" in commands:
@@ -2030,10 +2034,11 @@ def check_round19():
         checks.append("框选支持 U 撤销上一个范围")
     else:
         issues.append("第十九轮回退：框错无法撤销，只能推翻重来")
-    if "SheetOrderOverlay.ShowRects(now" in commands:
-        checks.append("命令层把框选回调接到图面重画（红框 + 序号），不再是框完才画")
+    # 第二十轮改法：框选改成原生选择集后没有逐角点回调了，但「选完立刻画」的要求不变。
+    if "SheetOrderOverlay.ShowRects(regions, true)" in commands:
+        checks.append("命令层选完图框立刻重画（红框 + 序号），不再等全部流程走完")
     else:
-        issues.append("第十九轮回退：命令层没接框选回调，框选过程仍无任何标记")
+        issues.append("第十九轮回退：命令层没把选中的图框画到图上，用户看不到选了哪些")
     if "public static void ShowRects" in overlay:
         checks.append("图面标记仍走 Transient（不写图纸数据库）")
     else:
@@ -2041,7 +2046,7 @@ def check_round19():
 
     # ---- ③ 高级默认展开 + 长标签限宽换行 ----
     # ★ 精确到高级面板自己的声明：全文 grep "Visible = true" 会被别的控件命中（旧版就这样误判通过）。
-    if "收起高级" in fbform and "Width = 1090, Visible = true" in fbform:
+    if "收起高级" in fbform and "Visible = true" in fbform and "Height = 152" in fbform:
         checks.append("清单高级默认展开（用户明确要求不隐藏），可手动收起")
     else:
         issues.append("第十九轮回退：清单高级又默认折叠")
@@ -2053,10 +2058,11 @@ def check_round19():
         checks.append("Ui.L 支持 maxWidth：长标签自动换行撑高，不再拉成一行压住下面控件")
     else:
         issues.append("第十九轮回退：Ui.L 又没有限宽参数，长说明还会压字")
-    if "0, 1060))" in fbform and "0, 620))" in fbform:
-        checks.append("清单高级里的长说明已限宽（1060 / 620），不再溢出压字")
+    # 第二十轮：200 多字的长说明整段删掉（换行高度不可控，是压字的直接原因）。
+    if "0, 1040))" in fbform and "AutoScroll = true" in fbform:
+        checks.append("清单高级只留短提示 + 固定高度可滚动（不再靠长文本换行撑高）")
     else:
-        issues.append("第十九轮回退：清单高级长说明又用无上限 AutoSize（压字）")
+        issues.append("第十九轮回退：清单高级又塞回无上限长说明（压字复发）")
 
     # ---- ④ 预览恢复显眼入口 ----
     if "预览选中" in fbform and "预览全部" in fbform:
@@ -2111,6 +2117,98 @@ def check_round19():
         checks.append("Esc = 取消、回车 = 结束/全图 的语义保持不变")
     else:
         issues.append("第十九轮回退：Esc/Enter 语义被改动")
+    return checks, issues
+
+
+def check_round20():
+    """2026-12-12 第二次真机试用：4 张全失败 / 预览不出 PDF / 压字 / 图上无红框序号 / 只能框选。
+    这几条都能在日志与截图里坐实（acedTrans 入口点、Transient NRE、设备=Microsoft Print to PDF），
+    逐条防回退。"""
+    checks, issues = [], []
+    acad = read("src/AcadUtil.cs")
+    engine = read("src/BatchEngine.cs")
+    plotter = read("src/Plotter.cs")
+    overlay = read("src/SheetOrderOverlay.cs")
+    commands = read("src/Commands.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+
+    # ---- 1 导出 PDF 绝不落到系统打印机（本次 4/4 失败的直接原因）----
+    if "IsSystemPrinterDevice" in acad and "microsoft print to pdf" in acad.lower():
+        checks.append("设备判定：系统打印机（Microsoft Print to PDF / XPS / OneNote）不算 PDF 导出设备")
+    else:
+        issues.append("第二十轮回退：又允许把系统打印机当 PDF 导出设备（A1/A0 必然介质缺失）")
+    if "EnsureDwgToPdfDevice" in acad and "UserDataCache" in acad:
+        checks.append("缺 DWG To PDF.pc3 时自动从 AutoCAD 安装目录补一份（不联网、不改系统）")
+    else:
+        issues.append("第二十轮回退：缺 DWG To PDF 时不再自动补装，只能逐张失败")
+    if "AcadUtil.IsSystemPrinterDevice(device)" in engine and "EnsureDwgToPdfDevice" in engine:
+        checks.append("批打开始校验设备并自动修正（结果窗写明下一步该改哪里）")
+    else:
+        issues.append("第二十轮回退：批打不再校验设备，失败原因又不可执行")
+    if "reportedMediaHint" in engine:
+        checks.append("介质缺失汇总提示只报一次（不再 4 张刷 4 条一模一样的）")
+    else:
+        issues.append("第二十轮回退：介质缺失恢复成逐张重复提示")
+
+    # ---- 2 预览固定走 DWG To PDF ----
+    if "_previewDev" in plotter and "IsSystemPrinterDevice" in plotter and "EnsureDwgToPdfDevice" in plotter:
+        checks.append("预览强制用 DWG To PDF（不继承导出设备）+ 只探测一次")
+    else:
+        issues.append("第二十轮回退：预览又继承导出设备（系统打印机不落盘 → 预览必失败）")
+
+    # ---- 3 图面红框：Transient 第 4 参不许再传 null ----
+    if "AllViewports()" in overlay and "new IntegerCollection()" in overlay:
+        checks.append("Transient 视口参数传空 IntegerCollection（2014 传 null 会 NRE，红框全不显示）")
+    else:
+        issues.append("第二十轮回退：Transient 又传 null 视口（真机红框/序号消失）")
+    if "TransientDrawingMode.Main, 0, null" in overlay:
+        issues.append("第二十轮回退：出现 AddTransient(..., 0, null) 写法")
+    else:
+        checks.append("不出现 AddTransient(..., 0, null) 写法")
+    if "ex.ToString()" in overlay and "单个绘制失败" in overlay:
+        checks.append("单个范围绘制失败带堆栈写日志（红框不出来时能定位到行）")
+    else:
+        issues.append("第二十轮回退：绘制异常只记 Message，真机无法定位")
+    if "public static void SyncRects" in overlay:
+        checks.append("框选过程支持增量绘制（只画新增一个），不再每次全量重画")
+    else:
+        issues.append("第二十轮回退：框选又变成每次全量重画（越框越卡）")
+
+    # ---- 4 点选 + 框选都行 ----
+    if "ed.GetSelection(pso, filter)" in commands and '"INSERT"' in commands:
+        checks.append("图框选择用原生选择集：点一下=选一张，框一片=选多张，只认块参照")
+    else:
+        issues.append("第二十轮回退：又只能两个角点框选，不能点选单张")
+    if "没有可用的图框块" in commands and "regions.Clear()" in commands:
+        checks.append("选了但没选到图框块时原地重选（绝不误判成「全图扫描」）")
+    else:
+        issues.append("第二十轮回退：选中非图框对象会被当成回车→全图扫描（会多打整张图）")
+
+    # ---- 5 压字：固定高度，不靠 AutoSize 三层嵌套 ----
+    if "AutoSize = false, Height = 226" in fbform and "AutoScroll = true" in fbform:
+        checks.append("清单顶部与高级面板都是固定高度（高级超高可滚动），换行文字不再压到表格")
+    else:
+        issues.append("第二十轮回退：顶部又靠 AutoSize 撑高（真机压字复发）")
+    if "CountLines(h)" in forms:
+        checks.append("结果窗标题按实际行数算高度（2~4 行不再与筛选行叠字）")
+    else:
+        issues.append("第二十轮回退：结果窗标题高度又写死")
+    rm = re.search(r"public sealed class ResultForm(.*?)public sealed class ", forms, re.S)
+    rbody = rm.group(1) if rm else ""
+    if "Controls.Add(_grid);" in rbody and "Controls.Add(bottom);" in rbody:
+        if rbody.index("Controls.Add(_grid);") < rbody.index("Controls.Add(bottom);"):
+            checks.append("结果窗 Dock 顺序正确：表格先加（Fill 最后停靠），标题/按钮不被盖住")
+        else:
+            issues.append("第二十轮回退：结果窗 Dock 顺序反了（表格盖住标题与按钮）")
+    else:
+        issues.append("第二十轮回退：结果窗找不到控件添加顺序")
+
+    # ---- 6 UCS→WCS 的入口点 ----
+    if "accore.dll" in acad and "AcedTransCore" in acad:
+        checks.append("acedTrans 优先从 accore.dll 取（2013+ 打印核心已不在 acad.exe）")
+    else:
+        issues.append("第二十轮回退：acedTrans 只找 acad.exe（2014 必然 EntryPointNotFound）")
     return checks, issues
 
 
@@ -2384,7 +2482,14 @@ def main():
     for i in r19_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or st_issues)
+    print("\n--- 第二十轮防回退自检（第二次真机：设备/预览/压字/红框/点选）---")
+    r20_checks, r20_issues = check_round20()
+    for c in r20_checks:
+        print("  " + c)
+    for i in r20_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

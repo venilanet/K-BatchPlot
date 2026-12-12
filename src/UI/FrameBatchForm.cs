@@ -75,13 +75,15 @@ namespace MPlot
 
             // ★ 第三批：日常只留一句话。原来的两大段说明把第一次用的人淹没了，
             //   而且大部分在讲「高级」里才有的功能。详细说明挪到「高级」面板展开后可见。
-            _hint = Ui.L("图上已标出红框与顺序号，没编号的图框=本次没选中。核对无误点右下角「导出 PDF」；「预览选中 / 预览全部」看打印效果，「回图上看编号」回图上核对，「定位图名/图号」校准读错的行，Delete 删行，上移/下移改顺序，框错了点「重新框选」。", 0);
-            // ★ 提示文字很长：必须让它按宽度自动换行并自动撑高。
-            //   旧代码用固定宽度 900 + AutoSize=false，Label 高度只有一行，第二行文字直接压在下面
-            //   那一排按钮上（2026-12-12 真机截图反馈的「压字」）。
-            _hint.AutoSize = true;
-            _hint.MaximumSize = new Size(1090, 0);
-            _hint.Padding = new Padding(0, 2, 4, 6);
+            // ★ 2026-12-12 真机第二次反馈：仍然压字。根因不是文字太长，而是
+            //   「AutoSize 的 FlowLayoutPanel → AutoSize 的 Panel → AutoSize 的 Flow」三层嵌套，
+            //   换行 Label 的运行时高度算不回来，Dock=Top 拿到的还是旧高度，内容溢出盖到表格上。
+            //   现在改成：一行固定高度短提示 + 固定高度高级面板（超高可滚动），不再靠 AutoSize 撑。
+            _hint = Ui.L("图上红框 = 要打的图，序号 = 打印顺序。核对无误点右下角「导出 PDF」；框错了点「重新框选」，图号图名读错了点「定位图名/图号」。", 0);
+            _hint.AutoSize = false;
+            _hint.Height = 26;
+            _hint.Width = 1090;
+            _hint.Padding = new Padding(0, 2, 4, 2);
 
             _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 130, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter();};
@@ -153,7 +155,8 @@ namespace MPlot
             FlowLayoutPanel top = new FlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Top,
-                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                AutoSize = false, Height = 226,        // 固定高度：内容再长也不会压到表格上
+                WrapContents = false,
                 Padding = new Padding(10, 8, 10, 4)
             };
             top.Controls.Add(_hint);
@@ -161,31 +164,34 @@ namespace MPlot
             // ★ 第二轮：用户明确「高级里面的还是不用隐藏吧」——默认展开，按钮初始就是「收起高级」。
             //   每次打开都默认展开（不记上次状态，避免有人收起后再也找不到），用户可手动收起。
             Button advBtn = null;
+            // ★ 2026-12-12 真机第二次反馈：高级区仍然压字（按钮行盖住彼此、说明盖住筛选行）。
+            //   三层 AutoSize 嵌套高度不可靠 → 改成固定高度面板 + 可滚动，内容实在长就滚动，绝不再压字。
             Panel adv = new Panel
             {
-                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Width = 1090, Visible = true, Padding = new Padding(0, 4, 0, 0)
+                AutoSize = false, Height = 152, Width = 1090,
+                Visible = true, Padding = new Padding(0, 2, 0, 0),
+                AutoScroll = true
             };
             FlowLayoutPanel advFlow = new FlowLayoutPanel
             {
-                FlowDirection = FlowDirection.TopDown, AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink, Width = 1090
+                FlowDirection = FlowDirection.TopDown, AutoSize = false,
+                Height = 150, Width = 1066, WrapContents = false,
+                Padding = new Padding(0)
             };
-            // ★ 长说明必须限宽换行：旧代码 Ui.L(长文, 0) = AutoSize 且无上限，整段拉成一行溢出，
-            //   压住下面「筛选/排序」那一排控件（真机截图反馈的「高级里压字」）。走 maxWidth 自动换行撑高。
-            advFlow.Controls.Add(Ui.L("纸张列点下拉可单张改（A0/A1/A2/A3/A4/自定义）；比例列显示导出时真正用的比例（自动模式下永远=实测÷纸张，改纸张即变，手动分母不生效；要锁定比例请先在打印设置里改成「自定义比例」，再双击填分母，清空=自动，顶部比例填 0 可一键清回自动；1:200 以上标橙色，打印后文字可能偏小）；点每行的「预览」或顶部「预览全部」会按这行的纸张/比例打临时 PDF 并用系统默认阅读器打开，预览的就是最终要交付的 PDF（只写系统临时目录，不碰输出目录）；重复图号、重复文件名、空文件名会标红；块名不在图框库、靠「像图框」自动收进来的行会标橙色并写明来源，误收的删掉即可。", 0, 1060));
+            // ★ 原来这里是一段 200 多字的说明，换行后高度不可控，正是压字的直接原因。
+            //   压成一行短提示；完整说明留在「使用说明.txt」里。
+            advFlow.Controls.Add(Ui.L("纸张列可单张下拉改；比例自动=实测÷纸张；多行选中后点按钮可批量改。", 0, 1040));
             advFlow.Controls.Add(Ui.Row(
             Ui.L("筛选", 40), _filter,
             Ui.L("排序", 40), _sort,
-            Ui.L("「异常图纸」= 导出前检查会报错的行（文件名/窗口/尺寸/纸张/比例问题）", 0, 620)));
+            Ui.L("「异常图纸」= 导出前检查会报错的行", 0, 320)));
             advFlow.Controls.Add(Ui.Row(
-            Ui.L("批量设置纸张", 96), _paper,
-            Ui.L("比例分母(0=自动)", 120), _den,
+            Ui.L("批量纸张", 70), _paper,
+            Ui.L("比例分母(0=自动)", 110), _den,
             Ui.B("应用纸张", delegate { ApplyPaperToSelected();}, 96),
             Ui.B("应用比例", delegate { ApplyDenToSelected();}, 96),
             Ui.B("应用命名规则", delegate { ApplyNamingToSelected();}, 110),
             Ui.B("定位选中图纸", delegate { LocateSelected();}, 110),
-            Ui.B("点选图框", delegate { PickBlocks();}, 96),
             Ui.B("图号重排", delegate { Renumber();}, 96)));
             advFlow.Controls.Add(Ui.Row(
             Ui.B("删除选中", delegate { DeleteSelected();}, 96),
@@ -193,8 +199,7 @@ namespace MPlot
             Ui.B("纸张统计", delegate { ShowStat();}, 96),
             Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
             Ui.B("清编号", delegate { SheetOrderOverlay.Clear();}, 76),
-            Ui.B("管理图框库", delegate { ManageLibrary();}, 110),
-            Ui.L("提示：选中多行后点可批量改；没选中时改全部可见行；纸张列点下拉可单张改。「回图上看编号」「定位图名/图号」已移到上面日常行。", 0, 1000)));
+            Ui.B("管理图框库", delegate { ManageLibrary();}, 110)));
             adv.Controls.Add(advFlow);
 
             advBtn = Ui.B("收起高级", null, 90);
@@ -202,6 +207,7 @@ namespace MPlot
             {
                 adv.Visible = !adv.Visible;
                 advBtn.Text = adv.Visible ? "收起高级" : "展开高级";
+                top.Height = adv.Visible ? 226 : 76;
             };
             // ★ 第二轮：日常行按用户实际用法排 ——
             //   预览（选中/全部）、回图上看编号、定位图名图号、重新框选，全部放在这一行，
@@ -213,10 +219,24 @@ namespace MPlot
             Ui.B("预览全部", delegate { PreviewAll();}, 92),
             Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 118),
             Ui.B("定位图名/图号", delegate { LocateFields();}, 126),
+            Ui.B("点选图框", delegate { PickBlocks();}, 96),
             Ui.B("重新框选", delegate { Reselect();}, 92),
-            advBtn,
-            Ui.L("选中多行再点上移/下移可整批移动。", 220)));
+            advBtn));
             top.Controls.Add(adv);
+
+            // 宽度随窗体走：窗口拉宽 / 缩窄时，提示行与高级面板跟着变，不会固定 1090 在窄窗里溢出。
+            EventHandler fitWidth = delegate
+            {
+                try
+                {
+                    int w = Math.Max(520, ClientSize.Width - 30);
+                    _hint.Width = w;
+                    adv.Width = w;
+                    advFlow.Width = Math.Max(480, w - 24);
+                }
+                catch { }
+            };
+            Resize += fitWidth;
 
             _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
             // ★ 底部两行必须用「固定高度 Panel + 明确 Dock」，不能用 AutoSize 的 RightToLeft 嵌套：

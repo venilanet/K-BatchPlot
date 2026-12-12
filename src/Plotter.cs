@@ -437,6 +437,9 @@ namespace MPlot
         ///   ④ 结果仍静态缓存（避免每次枚举），但提供 ResetPreviewDevice 供刷新设备列表时重置。
         /// </summary>
         private static string _previewDevice = null;   // null=未探测，""=确实没有
+        // ★ 预览专用的「DWG To PDF」探测结果：只探测一次，避免每点一次预览就枚举一遍打印设备。
+        private static bool _previewDevChecked = false;
+        private static string _previewDev = "";
         public static string FindPreviewDevice()
         {
             if (_previewDevice != null) return _previewDevice;
@@ -493,7 +496,7 @@ namespace MPlot
         }
 
         /// <summary>强制重新探测图片打印机（装删 PC3 后调用，避免必须重启 CAD）。</summary>
-        public static void ResetPreviewDevice() { _previewDevice = null; }
+        public static void ResetPreviewDevice() { _previewDevice = null; _previewDevChecked = false; _previewDev = ""; }
 
         /// <summary>
         /// 预览（主路径）：直接用「真实导出同一条链路」把这一张打成一份临时 PDF，返回 PDF 路径。
@@ -518,9 +521,31 @@ namespace MPlot
                 string stem = Path.Combine(dir, "preview_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")
                                                 + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
 
+                // ★ 2026-12-12 真机：预览报「打印完成但没找到生成的 PDF」的真因不是渲染失败，
+                //   而是继承了导出用的「Microsoft Print to PDF」——它收到 PlotToFile 后由系统弹出
+                //   保存对话框 / 或直接交给假脱机，命令行路径上永远不会有文件落地。
+                //   预览必须固定走 AutoCAD 自带的 DWG To PDF（支持全部图纸尺寸，且真的写文件）。
+                if (!_previewDevChecked)
+                {
+                    string ensureErr = "";
+                    if (!AcadUtil.EnsureDwgToPdfDevice(out ensureErr))
+                    {
+                        error = "预览需要 DWG To PDF 打印机：" + ensureErr;
+                        return "";
+                    }
+                    _previewDev = AcadUtil.ResolvePdfDevice("DWG To PDF.pc3");
+                    _previewDevChecked = true;
+                }
+                string previewDev = _previewDev;
+                if (AcadUtil.IsSystemPrinterDevice(previewDev))
+                {
+                    error = "本机没有 DWG To PDF.pc3，无法生成预览 PDF。请在 CAD 里执行 PLOTTERMANAGER 添加。";
+                    return "";
+                }
+
                 PlotRequest req = new PlotRequest
                 {
-                    Device = string.IsNullOrWhiteSpace(realReq.Device) ? "DWG To PDF.pc3" : realReq.Device,
+                    Device = previewDev,
                     MediaName = realReq.MediaName,
                     OutputStem = stem,
                     LayoutId = realReq.LayoutId,

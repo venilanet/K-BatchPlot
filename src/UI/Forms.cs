@@ -171,7 +171,7 @@ namespace MPlot
             MinimizeBox = false;
 
             Label head = Ui.L("", 0);
-            head.AutoSize = false; head.Width = 860; head.Height = 66; head.Padding = new Padding(10, 8, 10, 0);
+            head.AutoSize = false; head.Width = 860; head.Padding = new Padding(10, 8, 10, 0);
             string h = string.Format("成功 {0} 张 / 失败 {1} 张 / 跳过 {2} 张{3}\r\n输出目录：{4}",
                 r.Success, r.Failed, r.Skipped, r.Canceled ? "（已取消）" : "", r.OutputDir);
             if (!string.IsNullOrEmpty(r.MergedPath)) h += "\r\nPDF 合集：" + Path.GetFileName(r.MergedPath);
@@ -179,15 +179,21 @@ namespace MPlot
             if (!string.IsNullOrEmpty(r.CsvPath)) h += "　　图纸目录：" + Path.GetFileName(r.CsvPath);
             if (!string.IsNullOrEmpty(r.SummaryFile)) h += "　　结果清单：" + Path.GetFileName(r.SummaryFile);
             head.Text = h;
+            // ★ 2026-12-12 真机：标题区行数随内容变（2~4 行），固定 66px 装不下 → 与下面筛选行、表格叠字。
+            //   按实际行数算高度（9pt 每行约 18px + 上下留白）。
+            head.Height = 18 * (1 + CountLines(h)) + 10;
 
             _filter = Ui.D(new[] { "全部", "成功", "失败", "已跳过", "待导出" }, 110, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter(); };
 
             FlowLayoutPanel top = new FlowLayoutPanel
-            { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 2) };
+            { FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Top, AutoSize = false,
+              WrapContents = false, Padding = new Padding(0, 0, 0, 2) };
             top.Controls.Add(head);
             top.Controls.Add(Ui.Row(Ui.L("按状态筛选", 80), _filter,
-                Ui.L("提示：失败项可点下方「重试失败项」，只重出失败的几张；合集失败可点「重新合并」。", 560)));
+                Ui.L("失败项可点下方「重试失败项」；合集失败可点「重新合并」。", 520)));
+            // 高度 = 标题 + 一行筛选（30）+ 边距
+            top.Height = head.Height + 40;
 
             _grid.Dock = DockStyle.Fill;
             _grid.AllowUserToAddRows = false;
@@ -232,7 +238,22 @@ namespace MPlot
             });
             bottom.Controls.Add(close); bottom.Controls.Add(csv); bottom.Controls.Add(remerge);
             bottom.Controls.Add(retry); bottom.Controls.Add(open); bottom.Controls.Add(log);
-            Controls.Add(bottom); Controls.Add(warn); Controls.Add(top); Controls.Add(_grid);
+            // ★ 2026-12-12 真机：顺序反了。WinForms 的 Dock 按相反 z 序排布——先加的控件最后停靠。
+            //   旧代码最后加 _grid（Dock=Fill），它就最先占满整块客户区，顶部标题和底部按钮全被压在表格底下
+            //   （截图里「按状态」下拉与提示文字叠在一起、表格第一行被标题盖住，就是这个原因）。
+            Controls.Add(_grid);
+            Controls.Add(top);
+            Controls.Add(warn);
+            Controls.Add(bottom);
+        }
+
+        /// <summary>数一段文字里有几处换行（用来算标题区需要几行高）。</summary>
+        private static int CountLines(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int n = 0;
+            foreach (char c in s) if (c == '\n') n++;
+            return n;
         }
 
         private void FillGrid()

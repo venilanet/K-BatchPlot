@@ -10,6 +10,8 @@ using Autodesk.AutoCAD.Runtime;
 using Exception = System.Exception;
 using Extents2d = Autodesk.AutoCAD.DatabaseServices.Extents2d;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using AcCore = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
@@ -302,40 +304,96 @@ namespace MPlot
         ///   用户能看见自己圈了哪些；U 键撤销上一个。
         /// 人类习惯全插件统一：Enter 确认/结束，Esc 取消。
         /// </summary>
+        /// <summary>
+        /// 选要打印的图框。
+        /// ★ 2026-12-12 真机反馈「只能框选，不能一个一个选择」——改成 AutoCAD 原生的选择集：
+        ///   点一下图框（边线或内部）= 选这一张，也可以直接框选多张，两种都行，跟平时选图元完全一样。
+        ///   取每个图框块的外框作为打印范围，下游「按范围扫描」的逻辑一行都不用改。
+        ///   什么都不选直接回车 = 扫描全图；Esc = 取消。
+        /// </summary>
         private static List<Extents2d> PickFrameRegions(out bool cancelled)
         {
             cancelled = false;
             List<Extents2d> regions = new List<Extents2d>();
+            Editor ed = AcadUtil.Ed;
+            if (ed == null) { cancelled = true; return regions; }
             try
             {
-                AcadUtil.Say("框选要打印的范围\n"
-                    + "  · 依次点「第一角点 → 第二角点」框一个范围，可连续框多个\n"
-                    + "  · 每框完一个立刻画出红框 + 序号，能看见自己圈了哪些\n"
-                    + "  · 框错了输 U 回车，撤销上一个范围\n"
-                    + "  · 全部框完按回车；直接回车 = 不框选、扫描全图\n"
+                AcadUtil.Say("选择要打印的图框\n"
+                    + "  · 点一下图框 = 选这一张；按住左键框一片 = 选多张（两种都行）\n"
+                    + "  · 选完按回车开始扫描；什么都不选直接回车 = 扫描全图\n"
                     + "  · 按 Esc = 取消本次批打（不会偷偷改成全图扫描）");
-                AcadUtil.PickRegionsResult got = AcadUtil.PickRegionsWcsEx(
-                    "框选范围 · 第一角点（回车=全图，U=撤销上一个，Esc=取消）: ",
-                    "框选下一范围 · 第一角点（回车结束，U=撤销上一个，Esc=取消）: ",
-                    true,
-                    delegate(List<Extents2d> now)
-                    {
-                        // 每次都按「当前全部已框范围」重画，撤销后旧框自然消失。
-                        // quiet=true：框选过程中画的是「范围」，不刷「打印顺序编号」的提示，免得误导。
-                        try { if (now != null && now.Count > 0) SheetOrderOverlay.ShowRects(now, true); else SheetOrderOverlay.Clear(); }
-                        catch (Exception ex) { Logger.Verbose("框选高亮重画失败：" + ex.Message); }
-                    });
-                if (got == null) { cancelled = true; return regions; }
-                if (got.Cancelled)
+
+                PromptSelectionOptions pso = new PromptSelectionOptions();
+                pso.MessageForAdding = "\n点选或框选要打印的图框（回车=全图，Esc=取消）: ";
+                pso.AllowDuplicates = false;
+                // 只认块参照（图框都是块）；文字、标注、填充不会被误选进来
+                SelectionFilter filter = new SelectionFilter(new TypedValue[]
                 {
-                    cancelled = true;
-                    SheetOrderOverlay.Clear();
-                    AcadUtil.Say("已按 Esc 取消本次批打，未扫描、未导出任何图纸。");
-                    return new List<Extents2d>();
+                    new TypedValue((int)DxfCode.Start, "INSERT")
+                });
+
+                // ★ 关键防呆：用户明明选了东西、但选中的不是图框块时，绝不能当成「什么都没选 → 全图扫描」，
+                //   否则会把整张图所有图框都打出去。这里必须在原地重选，直到选到有效图框或用户回车/Esc。
+                int guard = 0;
+                while (guard++ < 20)
+                {
+                    PromptSelectionResult psr = ed.GetSelection(pso, filter);
+                    if (psr.Status == PromptStatus.Cancel || psr.Status == PromptStatus.Error)
+                    {
+                        cancelled = true;
+                        SheetOrderOverlay.Clear();
+                        AcadUtil.Say("已按 Esc 取消本次批打，未扫描、未导出任何图纸。");
+                        return regions;
+                    }
+                    // 回车 / 空选择 = 全图扫描（沿用旧语义）
+                    if (psr.Status != PromptStatus.OK || psr.Value == null || psr.Value.Count == 0)
+                        return regions;
+
+                    Autodesk.AutoCAD.ApplicationServices.Document doc = ed.Document;
+                    if (doc != null && doc.Database != null)
+                    {
+                        using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                        {
+                            foreach (SelectedObject so in psr.Value)
+                            {
+                                if (so == null) continue;
+                                try
+                                {
+                                    BlockReference br = tr.GetObject(so.ObjectId, OpenMode.ForRead) as BlockReference;
+                                    if (br == null) continue;
+                                    Extents3d ex = br.GeometricExtents;
+                                    double x0 = Math.Min(ex.MinPoint.X, ex.MaxPoint.X);
+                                    double x1 = Math.Max(ex.MinPoint.X, ex.MaxPoint.X);
+                                    double y0 = Math.Min(ex.MinPoint.Y, ex.MaxPoint.Y);
+                                    double y1 = Math.Max(ex.MinPoint.Y, ex.MaxPoint.Y);
+                                    if (x1 - x0 <= 1e-9 || y1 - y0 <= 1e-9) continue;
+                                    regions.Add(new Extents2d(x0, y0, x1, y1));
+                                }
+                                catch (Exception exOne)
+                                {
+                                    Logger.Verbose("取图框外框跳过：" + exOne.Message);
+                                }
+                            }
+                            tr.Commit();
+                        }
+                    }
+
+                    if (regions.Count > 0) break;
+                    // 选了东西但一个有效图框都没有：提示后原地重选（不退出、不乱扫全图）
+                    AcadUtil.Say("选中的 " + psr.Value.Count + " 个对象里没有可用的图框块。请重新点选图框，或直接回车 = 扫描全图。");
+                    regions.Clear();
                 }
-                regions.AddRange(got.Regions);
+
+                if (regions.Count > 0)
+                {
+                    // 只画一次（选中的图框就这么多），不再逐个角点重画，框选阶段不再卡。
+                    try { SheetOrderOverlay.ShowRects(regions, true); }
+                    catch (Exception ex) { Logger.Verbose("图框范围标注失败：" + ex.Message); }
+                    AcadUtil.Say("已选 " + regions.Count + " 个图框作为打印范围（图上红框 + 序号）；正在识别图号图名…");
+                }
             }
-            catch (Exception ex) { Logger.Verbose("框选图框范围已结束：" + ex.Message); }
+            catch (Exception ex) { Logger.Verbose("选图框已结束：" + ex.Message); }
             return regions;
         }
 

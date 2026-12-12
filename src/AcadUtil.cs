@@ -104,8 +104,22 @@ namespace MPlot
         #region ---- UCS / WCS / DCS ----
         // Kean Walmsley 的 window plot 示例：SetPlotWindowArea 要求 DCS 坐标。
         // acedTrans 没有托管等价物，只能 P/Invoke；失败时退回 WCS（标准俯视下二者一致）。
+        // ★ 2026-12-12 真机日志：「无法在 DLL acad.exe 中找到名为 acedTrans 的入口点」。
+        //   AutoCAD 2013 起打印核心搬到了 accore.dll，acedTrans 只在 accore.dll 里导出；
+        //   2010-2012 才在 acad.exe 里。两个都试，先 accore。
+        [DllImport("accore.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "acedTrans")]
+        private static extern int AcedTransCore(double[] point, IntPtr fromRb, IntPtr toRb, int disp, double[] result);
+
         [DllImport("acad.exe", CallingConvention = CallingConvention.Cdecl, EntryPoint = "acedTrans")]
-        private static extern int AcedTrans(double[] point, IntPtr fromRb, IntPtr toRb, int disp, double[] result);
+        private static extern int AcedTransAcad(double[] point, IntPtr fromRb, IntPtr toRb, int disp, double[] result);
+
+        private static int AcedTrans(double[] point, IntPtr fromRb, IntPtr toRb, int disp, double[] result)
+        {
+            try { return AcedTransCore(point, fromRb, toRb, disp, result); }
+            catch (DllNotFoundException) { return AcedTransAcad(point, fromRb, toRb, disp, result); }
+            catch (EntryPointNotFoundException) { return AcedTransAcad(point, fromRb, toRb, disp, result); }
+            catch (BadImageFormatException) { return AcedTransAcad(point, fromRb, toRb, disp, result); }
+        }
 
         /// <summary>WCS(0) → DCS(2)。disp=0 表示点不是位移向量。</summary>
         public static Point2d WcsToDcs(Point2d wcs)
@@ -816,17 +830,169 @@ namespace MPlot
             return result;
         }
 
-        /// <summary>按名称找 PC3；找不到时返回系统里第一个 pdf 类设备。</summary>
+        /// <summary>
+        /// 系统打印机 / 虚拟打印机：它们只认驱动里装死的几个纸张（通常 A4 / Letter），
+        /// 拿它们「导出 A1/A0 的 PDF」必然找不到纸张介质。
+        /// ★ 2026-12-12 真机事故根因：本机 AutoCAD 没有 DWG To PDF.pc3，
+        ///   ResolvePdfDevice 退到「名字里带 PDF」的第一个设备 = Microsoft Print to PDF，
+        ///   于是 4 张 A3/A1/A0 全部「介质缺失」，预览也打不出文件。
+        ///   导出 PDF 这件事必须用 AutoCAD 自己的 PDF 设备（支持 A0~A4 与自定义尺寸）。
+        /// </summary>
+        public static bool IsSystemPrinterDevice(string device)
+        {
+            if (string.IsNullOrEmpty(device)) return false;
+            string n = device.ToLowerInvariant();
+            if (n.Contains("dwg to pdf")) return false;          // AutoCAD 自带，允许
+            if (n.Contains("autodesk")) return false;            // 其它 Autodesk 虚拟设备，允许
+            string[] bad = { "microsoft print to pdf", "microsoft xps", "onenote", "fax",
+                             "send to onenote", "adobe pdf", "cutepdf", "foxit" };
+            foreach (string b in bad) if (n.Contains(b)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// 确保「DWG To PDF.pc3」可用：用户 plotter 目录里没有就从 AutoCAD 安装目录的
+        /// UserDataCache\Plotters 补一份（这是 AutoCAD 自带的官方配置，不联网、不改系统）。
+        /// 返回 true = 现在可用；false = 本机确实没有，err 说明原因。
+        /// </summary>
+        public static bool EnsureDwgToPdfDevice(out string err)
+        {
+            err = "";
+            List<string> devices = GetPlotDevices();
+            foreach (string d in devices)
+                if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+
+            // 1) 找 AutoCAD 安装目录里的模板（acad.exe 同级 / UserDataCache\Plotters）
+            string template = "";
+            try
+            {
+                List<string> roots = new List<string>();
+                // 1a) 注册表里的安装位置（本机 AutoCAD 装在 D 盘，只扫 ProgramFiles 会漏）
+                try
+                {
+                    using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine
+                        .OpenSubKey(@"SOFTWARE\Autodesk\AutoCAD\R19.1"))
+                    {
+                        if (k != null)
+                            foreach (string sub in k.GetSubKeyNames())
+                            {
+                                using (Microsoft.Win32.RegistryKey sk = k.OpenSubKey(sub))
+                                {
+                                    if (sk == null) continue;
+                                    object loc = sk.GetValue("AcadLocation");
+                                    if (loc != null && loc.ToString().Length > 0) roots.Add(loc.ToString());
+                                }
+                            }
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("读注册表 AcadLocation 失败：" + ex.Message); }
+
+                // 1b) 当前进程所在目录（acad.exe 同级）
+                try
+                {
+                    string exe = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                    if (!string.IsNullOrEmpty(exe)) roots.Add(Path.GetDirectoryName(exe));
+                }
+                catch { }
+
+                // 1c) 各固定盘下的 Program Files\Autodesk\AutoCAD*
+                try
+                {
+                    foreach (DriveInfo di in DriveInfo.GetDrives())
+                    {
+                        if (di.DriveType != DriveType.Fixed || !di.IsReady) continue;
+                        foreach (string pfName in new string[] { "Program Files (x86)", "Program Files" })
+                        {
+                            string autodesk = Path.Combine(Path.Combine(di.RootDirectory.FullName, pfName), "Autodesk");
+                            if (!Directory.Exists(autodesk)) continue;
+                            foreach (string acad in Directory.GetDirectories(autodesk, "AutoCAD*"))
+                                roots.Add(acad);
+                        }
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("扫描 AutoCAD 安装目录失败：" + ex.Message); }
+
+                foreach (string r in roots)
+                {
+                    if (string.IsNullOrEmpty(r) || !Directory.Exists(r)) continue;
+                    string cand = Path.Combine(Path.Combine(r, "UserDataCache"), Path.Combine("Plotters", "DWG To PDF.pc3"));
+                    if (File.Exists(cand)) { template = cand; break; }
+                    cand = Path.Combine(Path.Combine(r, "Plotters"), "DWG To PDF.pc3");
+                    if (File.Exists(cand)) { template = cand; break; }
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("查找 DWG To PDF 模板失败：" + ex.Message); }
+
+            if (string.IsNullOrEmpty(template))
+            {
+                err = "本机 AutoCAD 没有 DWG To PDF.pc3，也找不到可复制的模板。请在 CAD 里执行 PLOTTERMANAGER → 添加打印机向导 → 选「DWG To PDF.pc3」。";
+                return false;
+            }
+
+            // 2) 复制到用户的 plotter 目录（AutoCAD 扫描这里）
+            List<string> targets = new List<string>();
+            try
+            {
+                string appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string acadRoot = Path.Combine(appdata, "Autodesk");
+                if (Directory.Exists(acadRoot))
+                {
+                    foreach (string prod in Directory.GetDirectories(acadRoot, "AutoCAD *"))
+                        foreach (string rel in Directory.GetDirectories(prod, "R*"))
+                            foreach (string loc in Directory.GetDirectories(rel))
+                            {
+                                string pl = Path.Combine(loc, "Plotters");
+                                if (Directory.Exists(pl)) targets.Add(pl);
+                            }
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("枚举 plotter 目录失败：" + ex.Message); }
+
+            bool copied = false;
+            foreach (string t in targets)
+            {
+                try
+                {
+                    string dst = Path.Combine(t, "DWG To PDF.pc3");
+                    if (!File.Exists(dst)) File.Copy(template, dst, false);
+                    copied = true;
+                    Logger.Info("已补装 DWG To PDF.pc3 → " + t);
+                }
+                catch (Exception ex) { Logger.Verbose("复制 PC3 失败：" + t + "：" + ex.Message); }
+            }
+            if (!copied)
+            {
+                err = "找到模板但复制失败（plotter 目录不可写）：" + template;
+                return false;
+            }
+
+            // 3) 重新枚举确认
+            devices = GetPlotDevices();
+            foreach (string d in devices)
+                if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            err = "已复制 DWG To PDF.pc3，但 AutoCAD 还没刷新设备列表；请重启 CAD 后重试（或手动 PLOTTERMANAGER 添加）。";
+            return false;
+        }
+
+        /// <summary>
+        /// 按名称找 PC3。
+        /// ★ 2026-12-12 真机：绝不能把「导出 PDF」交给系统打印机（只有 A4，A1/A0 全失败）。
+        ///   顺序：用户指定且不是系统打印机 → DWG To PDF → 其它 Autodesk 虚拟设备 → 用户指定（保底）。
+        /// </summary>
         public static string ResolvePdfDevice(string preferred)
         {
             List<string> devices = GetPlotDevices();
-            foreach (string d in devices)
-                if (string.Equals(d, preferred, StringComparison.OrdinalIgnoreCase)) return d;
+            bool preferredUsable = !string.IsNullOrWhiteSpace(preferred) && !IsSystemPrinterDevice(preferred);
+            if (preferredUsable)
+                foreach (string d in devices)
+                    if (string.Equals(d, preferred, StringComparison.OrdinalIgnoreCase)) return d;
             foreach (string d in devices)
                 if (d.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) >= 0) return d;
             foreach (string d in devices)
-                if (d.IndexOf("PDF", StringComparison.OrdinalIgnoreCase) >= 0) return d;
-            return preferred;   // 交给 PlotInfoValidator 去报更准确的错
+                if (!IsSystemPrinterDevice(d) && d.IndexOf("PDF", StringComparison.OrdinalIgnoreCase) >= 0) return d;
+            // 实在没有 PDF 设备：返回用户指定值，让上层给出「请安装 DWG To PDF」的明确提示，
+            // 而不是静默退到系统打印机再逐张失败。
+            return preferred;
         }
         #endregion
 

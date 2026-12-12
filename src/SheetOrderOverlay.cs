@@ -39,9 +39,18 @@ namespace MPlot
         }
 
         private static readonly List<Mark> _marks = new List<Mark>();
+        private static readonly List<Extents2d> _rects = new List<Extents2d>();
         private static bool _visible;
 
         public static bool Visible { get { return _visible && _marks.Count > 0; } }
+
+        /// <summary>
+        /// 视口集合：AddTransient / EraseTransient 的第 4 个参数。
+        /// ★ 2026-12-12 真机事故：这里原来传 null，AutoCAD 2014 内部解引用直接
+        ///   NullReferenceException（日志：「图面编号绘制失败：未将对象引用设置到对象的实例」），
+        ///   表现就是「CAD 里既没有红框也没有序号」。必须传空集合 = 所有视口。
+        /// </summary>
+        private static IntegerCollection AllViewports() { return new IntegerCollection(); }
 
         /// <summary>按图框型扫描结果标注，数字直接用清单里的打印顺序。</summary>
         public static void Show(IList<SheetItem> sheets)
@@ -89,7 +98,7 @@ namespace MPlot
                     foreach (Mark m in _marks)
                     {
                         if (m == null || m.Ent == null) continue;
-                        try { tm.EraseTransient(m.Ent, null); } catch { }
+                        if (tm != null) { try { tm.EraseTransient(m.Ent, AllViewports()); } catch { } }
                         try { m.Ent.Dispose(); } catch { }
                     }
                 }
@@ -98,6 +107,7 @@ namespace MPlot
             finally
             {
                 _marks.Clear();
+                _rects.Clear();
                 _visible = false;
                 try { AcCore.UpdateScreen(); } catch { }
             }
@@ -116,59 +126,103 @@ namespace MPlot
             Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
             if (doc == null || doc.Database == null) return;
             Database db = doc.Database;
-            int drawn = 0;
 
+            TransientManager tm = TransientManager.CurrentTransientManager;
+            if (tm == null)
+            {
+                // 某些上下文（无活动视口 / 后台文档）拿不到 TransientManager。
+                // 这时不装作画成功——写日志，由上层用「命令行列出序号 + 高亮实体」兜底。
+                Logger.Warn("图面编号：TransientManager 不可用，本次只列序号、不画红框");
+                return;
+            }
+
+            int drawn = 0;
+            for (int i = 0; i < rects.Count; i++)
+                if (DrawOne(tm, rects[i], i, db)) drawn++;
+
+            _rects.Clear();
+            _rects.AddRange(rects);
+            _visible = _marks.Count > 0;
+            try { AcCore.UpdateScreen(); } catch { }
+            if (quiet) return;
+            if (drawn > 0)
+                AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号（临时显示，不写入图纸）；没有编号的图框就是本次没选中。");
+            else
+                AcadUtil.Say("图面编号：一个可画的范围都没有（范围尺寸为 0）。");
+        }
+
+        /// <summary>
+        /// 框选过程中的增量显示：只把「新加的那一个」画上去，不清空、不重画已有的。
+        /// ★ 真机反馈「框选之后有点卡」：旧实现每框一个角点就 Clear + 全量重画 + 全屏 UpdateScreen，
+        ///   框 N 个就是 N² 次图元创建，必然越来越卡。现在正常追加只画 1 个。
+        ///   撤销 / 数量变少时（序号要重排）才退回全量重画。
+        /// </summary>
+        public static void SyncRects(IList<Extents2d> rects, bool quiet = true)
+        {
+            if (rects == null || rects.Count == 0) { if (_marks.Count > 0) Clear(); return; }
+            // 只在「纯追加」时走增量；其它情况（撤销、整体替换）全量重画，保证序号正确。
+            if (_visible && _marks.Count > 0 && rects.Count == _rects.Count + 1)
+            {
+                Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
+                TransientManager tm = TransientManager.CurrentTransientManager;
+                if (doc != null && doc.Database != null && tm != null)
+                {
+                    if (DrawOne(tm, rects[rects.Count - 1], rects.Count - 1, doc.Database))
+                    {
+                        _rects.Add(rects[rects.Count - 1]);
+                        _visible = true;
+                        try { AcCore.UpdateScreen(); } catch { }
+                        if (!quiet) AcadUtil.Say("已选 " + _rects.Count + " 个范围（继续框，回车结束）。");
+                        return;
+                    }
+                }
+            }
+            ShowRects(rects, quiet);
+        }
+
+        /// <summary>画一个范围（红框 + 居中序号）。单点失败只影响这一个，不中断整批。</summary>
+        private static bool DrawOne(TransientManager tm, Extents2d r, int index, Database db)
+        {
             try
             {
-                TransientManager tm = TransientManager.CurrentTransientManager;
-                for (int i = 0; i < rects.Count; i++)
-                {
-                    Extents2d r = rects[i];
-                    double x0 = Math.Min(r.MinPoint.X, r.MaxPoint.X);
-                    double x1 = Math.Max(r.MinPoint.X, r.MaxPoint.X);
-                    double y0 = Math.Min(r.MinPoint.Y, r.MaxPoint.Y);
-                    double y1 = Math.Max(r.MinPoint.Y, r.MaxPoint.Y);
-                    double w = x1 - x0, h = y1 - y0;
-                    if (w <= 1e-9 || h <= 1e-9) continue;
+                double x0 = Math.Min(r.MinPoint.X, r.MaxPoint.X);
+                double x1 = Math.Max(r.MinPoint.X, r.MaxPoint.X);
+                double y0 = Math.Min(r.MinPoint.Y, r.MaxPoint.Y);
+                double y1 = Math.Max(r.MinPoint.Y, r.MaxPoint.Y);
+                double w = x1 - x0, h = y1 - y0;
+                if (w <= 1e-9 || h <= 1e-9) return false;
 
-                    double minSide = Math.Min(w, h);
-                    // ★ GraphicsInterface 命名空间里也有 Polyline，必须写全限定名，否则 CS0104 歧义
-                    Autodesk.AutoCAD.DatabaseServices.Polyline box = new Autodesk.AutoCAD.DatabaseServices.Polyline();
-                    box.Closed = true;
-                    box.AddVertexAt(0, new Point2d(x0, y0), 0, 0, 0);
-                    box.AddVertexAt(1, new Point2d(x1, y0), 0, 0, 0);
-                    box.AddVertexAt(2, new Point2d(x1, y1), 0, 0, 0);
-                    box.AddVertexAt(3, new Point2d(x0, y1), 0, 0, 0);
-                    box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
-                    box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
+                double minSide = Math.Min(w, h);
+                // ★ GraphicsInterface 命名空间里也有 Polyline，必须写全限定名，否则 CS0104 歧义
+                Autodesk.AutoCAD.DatabaseServices.Polyline box = new Autodesk.AutoCAD.DatabaseServices.Polyline();
+                box.Closed = true;
+                box.AddVertexAt(0, new Point2d(x0, y0), 0, 0, 0);
+                box.AddVertexAt(1, new Point2d(x1, y0), 0, 0, 0);
+                box.AddVertexAt(2, new Point2d(x1, y1), 0, 0, 0);
+                box.AddVertexAt(3, new Point2d(x0, y1), 0, 0, 0);
+                box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
+                box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
 
-                    MText num = new MText();
-                    num.Contents = (i + 1).ToString();
-                    num.Location = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0);
-                    num.Attachment = AttachmentPoint.MiddleCenter;
-                    num.TextHeight = minSide * 0.24;                     // 居中大数字，跟参考图一样大
-                    num.ColorIndex = 1;
+                MText num = new MText();
+                num.Contents = (index + 1).ToString();
+                num.Location = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0);
+                num.Attachment = AttachmentPoint.MiddleCenter;
+                num.TextHeight = minSide * 0.24;                     // 居中大数字，跟参考图一样大
+                num.ColorIndex = 1;
 
-                    // Main 模式：随视图重生成保留；DirectShortTerm 会在下一次 Regen 时消失。
-                    // 传 null 视口集合 = 所有视口都画（模型空间里的标记在布局视口里也能看到）。
-                    tm.AddTransient(box, TransientDrawingMode.Main, 0, null);
-                    tm.AddTransient(num, TransientDrawingMode.Main, 0, null);
-                    _marks.Add(new Mark { Ent = box, Db = db });
-                    _marks.Add(new Mark { Ent = num, Db = db });
-                    drawn++;
-                }
-                _visible = _marks.Count > 0;
-                try { AcCore.UpdateScreen(); } catch { }
-                if (quiet) return;
-                if (drawn > 0)
-                    AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号（临时显示，不写入图纸）；没有编号的图框就是本次没选中。");
-                else
-                    AcadUtil.Say("图面编号：一个可画的范围都没有（范围尺寸为 0）。");
+                // Main 模式：随视图重生成保留；DirectShortTerm 会在下一次 Regen 时消失。
+                // 空 IntegerCollection = 所有视口都画（传 null 会 NRE，见 AllViewports 注释）。
+                tm.AddTransient(box, TransientDrawingMode.Main, 0, AllViewports());
+                tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+                _marks.Add(new Mark { Ent = box, Db = db });
+                _marks.Add(new Mark { Ent = num, Db = db });
+                return true;
             }
             catch (Exception ex)
             {
-                Logger.Warn("图面编号绘制失败：" + ex.Message);
-                Clear();
+                // 带堆栈写日志：真机上「红框不出来」只有这一行线索，不能只记 Message。
+                Logger.Warn("图面编号单个绘制失败（第" + (index + 1) + "个）：" + ex.ToString());
+                return false;
             }
         }
 

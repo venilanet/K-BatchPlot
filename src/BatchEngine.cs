@@ -644,10 +644,36 @@ namespace MPlot
             string device = string.IsNullOrWhiteSpace(deviceOverride)
                 ? (toFile ? AcadUtil.ResolvePdfDevice(cfg.PlotDevice) : cfg.DefaultPrinter)
                 : deviceOverride;
+
+            // ★ 2026-12-12 真机事故 P0：本机 AutoCAD 没装 DWG To PDF.pc3，设备退到
+            //   「Microsoft Print to PDF」（只支持 A4），结果 4 张 A3/A1/A0 全部「介质缺失」。
+            //   导出 PDF 前先把 AutoCAD 自带的 DWG To PDF.pc3 补齐，并确保选中的不是系统打印机。
+            if (toFile && AcadUtil.IsSystemPrinterDevice(device))
+            {
+                string fixErr;
+                bool fixedOk = AcadUtil.EnsureDwgToPdfDevice(out fixErr);
+                PaperMatcher.InvalidateCache();
+                if (fixedOk)
+                {
+                    string better = AcadUtil.ResolvePdfDevice(cfg.PlotDevice);
+                    if (!string.IsNullOrEmpty(better) && !AcadUtil.IsSystemPrinterDevice(better))
+                    {
+                        res.Warnings.Add("原设备「" + device + "」只支持有限纸张，已自动改用「" + better + "」导出 PDF。");
+                        Logger.Info("设备自动修正：" + device + " → " + better);
+                        device = better;
+                    }
+                }
+                else
+                {
+                    res.Warnings.Add("导出 PDF 需要 AutoCAD 自带的 DWG To PDF 打印机，本机当前没有：" + fixErr);
+                    Logger.Warn("DWG To PDF 不可用：" + fixErr);
+                }
+            }
             if (toFile) PaperMatcher.InvalidateCache();
             Logger.Info("开始批打：共 " + sheets.Count + " 张 / 设备 " + device + " / 输出 " + outDir);
 
             int total = sheets.Count;
+            bool reportedMediaHint = false;   // 介质缺失的汇总提示只说一次
 
             // ★ 第三批：整批「打印前预览闸门」已彻底删除（审计 P1 死开关）。
             //   旧实现留着一个用户改不了（设置窗没有勾选框）、UI 也永不注册的 PreviewHook，
@@ -682,11 +708,31 @@ namespace MPlot
                         s.Plotted = false;
                         s.PdfPath = "";
                         s.TempPdfPath = "";
-                        s.Error = "打印设备「" + device + "」里找不到可用纸张（" + label + "），已跳过该张，未生成 PDF";
                         s.Status = SheetStatus.Failed;
                         res.Failed++;
-                        res.Warnings.Add("第 " + (i + 1) + " 张 · " + label + "：找不到可用纸张介质，已判失败（请给该 PC3 添加对应图纸尺寸）");
-                        Logger.Warn("FAIL " + label + "：介质缺失");
+                        // ★ 真机反馈：4 张全失败时弹了 4 条一模一样的提示，用户根本看不出该改哪里。
+                        //   现在错误写进每一行（方便逐行看），汇总提示只说一次，并给出可执行的下一步。
+                        if (AcadUtil.IsSystemPrinterDevice(device))
+                        {
+                            s.Error = "设备「" + device + "」不支持这张图的纸张尺寸（系统打印机只有 A4/Letter）";
+                            if (!reportedMediaHint)
+                            {
+                                reportedMediaHint = true;
+                                res.Warnings.Add("当前打印设备「" + device + "」是 Windows 系统打印机，只支持 A4/Letter，"
+                                               + "打不了 A3/A1/A0。请在「打印设置 → 打印设备」里改选「DWG To PDF.pc3」后重试。");
+                            }
+                        }
+                        else
+                        {
+                            s.Error = "设备「" + device + "」里没有这张图需要的纸张尺寸（" + label + "）";
+                            if (!reportedMediaHint)
+                            {
+                                reportedMediaHint = true;
+                                res.Warnings.Add("打印设备「" + device + "」缺少所需图纸尺寸。请在 CAD 里 PLOTTERMANAGER 给该 PC3 添加对应尺寸，"
+                                               + "或改用「DWG To PDF.pc3」（自带 A0~A4 与自定义尺寸）后重试。");
+                            }
+                        }
+                        Logger.Warn("FAIL " + label + "：介质缺失（设备 " + device + "）");
                         continue;
                     }
                     // 选纸偏差 >2mm / 跳级：进 Warnings，由结果窗提示（不阻断导出）
