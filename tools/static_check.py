@@ -1430,8 +1430,9 @@ def check_round12():
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
     # ★ 第七轮：MText 颜色码在 Transient 下真机仍是白字，改 DBText（ACI 1 直接作用实体）
-    if all(k in ov for k in ("Polyline", "DBText", "num.TextString", "num.Position = anchor",
-                             "minSide * 0.90", "num.ColorIndex = 1", "minSide * 0.025")):
+    if all(k in ov for k in ("Polyline", "DBText", "num.TextString",
+                             "minSide * 0.90", "num.ColorIndex = 1", "minSide * 0.025")) \
+       and re.search(r"num\.Position\s*=", ov):
         checks.append("图面编号用红框(加粗 2.5%) + 居中大红数字（DBText ACI 红，短边 90%，手动基线居中）")
     else:
         issues.append("第十二轮回退：图面编号缺红框/居中大红数字中的任一项")
@@ -2516,7 +2517,7 @@ def check_round24():
     scanner = _rd("FrameScanner.cs")
     attr = _rd("AttrReader.cs")
 
-    if "DBText" in ov and "minSide * 0.90" in ov and "num.Position = anchor" in ov and "num.ColorIndex = 1" in ov:
+    if "DBText" in ov and "minSide * 0.90" in ov and re.search(r"num\.Position\s*=", ov) and "num.ColorIndex = 1" in ov:
         checks.append("序号用 DBText ACI 红色、手动基线居中、短边 90%（不碰对齐属性）")
     else:
         issues.append("第二十四轮回退：序号又变白字 / 缩回小字左上角 / 不居中")
@@ -2639,7 +2640,7 @@ def check_round25():
     else:
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
 
-    if "num.Position = anchor" in ov and "minSide * 0.90" in ov and \
+    if re.search(r"num\.Position\s*=", ov) and "minSide * 0.90" in ov and \
        "DBText" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
         checks.append("序号手动居中、短边 90%、DBText + Color + ColorIndex 红色")
     else:
@@ -2671,7 +2672,7 @@ def check_round26():
         ov = open(_os.path.join(_src, "SheetOrderOverlay.cs"), encoding="utf-8-sig").read()
     except Exception:
         ov = ""
-    if "num.Position = anchor" in ov and "minSide * 0.90" in ov and \
+    if re.search(r"num\.Position\s*=", ov) and "minSide * 0.90" in ov and \
        "DBText" in ov and "num.ColorIndex = 1" in ov and \
        "minSide * 0.22" not in ov and "minSide * 0.13" not in ov:
         checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%；第七轮改 DBText 红色")
@@ -2747,7 +2748,7 @@ def check_round28():
     cmds = _rd("Commands.cs")
     scanner = _rd("FrameScanner.cs")
 
-    if "DBText num" in ov and "num.Position = anchor" in ov and \
+    if "DBText num" in ov and re.search(r"num\.Position\s*=", ov) and \
        "num.ColorIndex = 1" in ov and "minSide * 0.90" in ov and "C1;" not in ov:
         checks.append("第七轮：编号改 DBText ACI 红（不再依赖 Transient 下失效的 MText 颜色码）")
     else:
@@ -2789,7 +2790,7 @@ def check_round29():
     except Exception:
         ov = ""
 
-    if "num.Position = anchor" in ov and "num.Justify" not in ov and "num.AlignmentPoint" not in ov:
+    if re.search(r"num\.Position\s*=", ov) and "num.Justify" not in ov and "num.AlignmentPoint" not in ov:
         checks.append("第十一轮：数字改纯几何手动居中（只给 Position 左基线点，不碰 Justify/AlignmentPoint）")
     else:
         issues.append("第十一轮回退：又去碰 Justify/AlignmentPoint——这两个属性已在真机连炸三次（消失/偏框/跑原点）")
@@ -2851,13 +2852,56 @@ def check_round30():
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
 
+def check_round32():
+    """第十二轮：编号笔画真正加粗（3×3 偏移膨胀）+ 位数自适应不溢出。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+
+    # ① 3×3 偏移叠加（真机教训：同位置叠两份在单线字体下毫无变化）
+    has_grid = ("for (int gy = -1; gy <= 1; gy++)" in ov
+                and "for (int gx = -1; gx <= 1; gx++)" in ov)
+    has_off = "anchor.X + gx * d" in ov and "anchor.Y + gy * d" in ov and "double d = numH *" in ov
+    if has_grid and has_off:
+        checks.append("第十二轮：编号按 3×3 网格错开叠加，等效轮廓膨胀，笔画比红框线还粗")
+    elif not has_grid:
+        issues.append("第十二轮回退：3×3 偏移叠加不见了，单线字体下数字又会细回去")
+    else:
+        issues.append("第十二轮回退：叠加没有偏移量，九份画在同一像素上等于白叠")
+
+    # ② 每份独立 try/catch：单份失败不能拖累其它层，更不能拖累红框
+    if "catch (Exception exOne)" in ov:
+        checks.append("第十二轮：每份笔画独立 try/catch，单份失败不连累红框")
+    else:
+        issues.append("第十二轮回退：叠加改回整块 try，一份抛异常九份全丢")
+
+    # ③ 位数自适应：超过框宽 92% 按比例收字高（3 位数原本溢出框外）
+    if "numW > maxW" in ov and "k = maxW / numW" in ov:
+        checks.append("第十二轮：序号过宽时按比例收字高，3 位数不会顶出框外")
+    else:
+        issues.append("第十二轮回退：缺位数自适应，100 张以上序号会溢出图框")
+
+    # ④ 红框线宽 / 抗外扩约束不被顺手改掉
+    if "minSide * 0.025" in ov:
+        checks.append("第十二轮：红框线宽仍是短边 2.5%，「范围不外扩」不受影响")
+    else:
+        issues.append("第十二轮回退：红框线宽基准被改动，需人工复核是否破坏抗外扩")
+
+    # ⑤ 仍然只走 Transient：不建文字样式、不写数据库
+    code = strip_code(ov)          # 去注释 / 去字符串：注释里提到 AppendEntity 不算违规
+    if ("tm.AddTransient" in code and "AppendEntity" not in code
+            and "TextStyleTable" not in code and "AddNewlyCreatedDBObject" not in code):
+        checks.append("第十二轮：9 层叠加仍只走 Transient，不建文字样式、不写数据库")
+    else:
+        issues.append("第十二轮回退：加粗改用了写库/建文字样式，会污染用户图纸")
+    return checks, issues
+
 def check_round31():
     """第十轮：编号数字居中定位（AlignmentPoint 后禁写 Position）+ 双层叠加加粗。"""
     checks, issues = [], []
     ov = read("src/SheetOrderOverlay.cs")
 
     # ① 手动几何居中：宽度补偿 + 半高偏移，center 只作计算原点
-    seg = ov[ov.find("for (int copy = 0"):ov.find("catch (Exception exNum)")] if "for (int copy = 0" in ov else ""
+    seg = ov[ov.find("for (int gy = -1"):ov.find("catch (Exception exNum)")] if "for (int gy = -1" in ov else ""
     has_center_math = ("numW" in ov and "numH" in ov and "center.X - numW * 0.5" in ov
                        and "center.Y - numH * 0.5" in ov)
     if seg and has_center_math:
@@ -2867,11 +2911,11 @@ def check_round31():
     else:
         issues.append("第十一轮回退：缺宽度/半高补偿，数字会偏在图框中心右上方（真机已验证偏出框）")
 
-    # ② 双层叠加加粗
-    if "for (int copy = 0; copy < 2; copy++)" in ov:
-        checks.append("第十轮：数字同位置叠加两份 DBText，笔画重叠加粗")
+    # ② 叠加加粗仍在（第十二轮起改为带偏移的 3×3 网格，判据随之改绑）
+    if "anchor.X + gx * d" in ov and "anchor.Y + gy * d" in ov:
+        checks.append("第十轮：数字仍是多层叠加加粗（第十二轮升级为带偏移的 3×3 网格）")
     else:
-        issues.append("第十轮回退：数字回到单份绘制，大字高下笔画过细")
+        issues.append("第十轮回退：数字又回到单份同位置绘制，单线字体下笔画必定过细")
 
     # ③ 红框先画的红框优先原则不被回退（第八轮事故防线仍在）
     i_box = ov.find("tm.AddTransient(box,")
@@ -3255,7 +3299,14 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or st_issues)
+    print("\n--- 第三十二轮防回退自检（第十二轮：笔画加粗 / 位数自适应）---")
+    r32_checks, r32_issues = check_round32()
+    for c in r32_checks:
+        print("  " + c)
+    for i in r32_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

@@ -228,21 +228,45 @@ namespace MPlot
                     string label = (index + 1).ToString();
                     double numH = minSide * 0.90;              // 真机确认大小合适，不动
                     double numW = label.Length * numH * 0.556; // Arial 数字约 0.556 字高宽
+                    // ★ 第十二轮：位数多时按框宽收字高。3 位数（≥100 张图）按原公式算出 1.5 倍短边宽，
+                    //   必然溢到框外；这里只收字高，不动「范围不外扩」的原则，框内永远留 8% 余量。
+                    double maxW = w * 0.92;
+                    if (numW > maxW) { double k = maxW / numW; numH *= k; numW = maxW; }
                     Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
 
-                    // 同位置叠加两份 DBText，Transient 渲染笔画重叠变粗（第十轮做法保留）。
-                    for (int copy = 0; copy < 2; copy++)
+                    // ★★ 第十二轮：把「笔画」真正做粗。
+                    //   真机截图里数字笔画细得像单线字——DBText 用的是当前文字样式的字形，
+                    //   工程图纸多半是 SHX 单线字体，笔画本身没有宽度；
+                    //   上一版同位置再叠一份，等于把同样的线叠在同一像素上，视觉一点没变粗。
+                    //   现在改成 3×3 网格偏移叠加（中心 + 周围 8 点），等效于给字形轮廓做膨胀：
+                    //   偏移量 d = 3% 字高 ⇒ 笔画加粗约 2d ≈ 0.054×短边，比红框线宽（0.025×短边）还粗一档，
+                    //   就是用户要的「跟红框一样宽甚至更宽」。
+                    //   仍然全部走 Transient：不改图层、不建文字样式、不写数据库，退出即消失。
+                    double d = numH * 0.03;
+                    for (int gy = -1; gy <= 1; gy++)
                     {
-                        DBText num = new DBText();
-                        num.TextString = label;
-                        num.Height = numH;
-                        num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
-                        num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
-                        try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                            Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
+                        for (int gx = -1; gx <= 1; gx++)
+                        {
+                            // 单份失败不影响其它份，也不影响红框
+                            try
+                            {
+                                DBText num = new DBText();
+                                num.TextString = label;
+                                num.Height = numH;
+                                // 只给左基线点（Position），不设 Justify / 不设 AlignmentPoint（第十一轮的坑）
+                                num.Position = new Point3d(anchor.X + gx * d, anchor.Y + gy * d, 0);
+                                num.ColorIndex = 1;         // ACI 1 = 红，直接作用实体
+                                try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }
 
-                        tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
-                        _marks.Add(new Mark { Ent = num, Db = db });
+                                tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+                                _marks.Add(new Mark { Ent = num, Db = db });
+                            }
+                            catch (Exception exOne)
+                            {
+                                Logger.Verbose("编号笔画层绘制跳过（" + gx + "," + gy + "）：" + exOne.Message);
+                            }
+                        }
                     }
                 }
                 catch (Exception exNum)
