@@ -15,6 +15,8 @@ namespace MPlot
         public string LocaleName { get; set; }
         public double WidthMm { get; set; }
         public double HeightMm { get; set; }
+        /// <summary>该候选是由 PC3 竖版介质名旋转 90° 得来的（例：A0 只登记 841×1189）。</summary>
+        public bool RotatedCandidate { get; set; }
         public override string ToString()
         {
             return string.Format("{0}  {1:0.#}×{2:0.#}mm", LocaleName ?? CanonicalName, WidthMm, HeightMm);
@@ -180,7 +182,8 @@ namespace MPlot
                     candidates.Add(new MediaInfo
                     {
                         CanonicalName = m.CanonicalName, LocaleName = m.LocaleName + " (旋转90°)",
-                        WidthMm = m.HeightMm, HeightMm = m.WidthMm
+                        WidthMm = m.HeightMm, HeightMm = m.WidthMm,
+                        RotatedCandidate = true
                     });
             }
 
@@ -207,8 +210,13 @@ namespace MPlot
             over.Media = largest;
             over.Oversized = true;
             over.DeviationMm = Math.Max(Math.Abs(largest.WidthMm - needWMm), Math.Abs(largest.HeightMm - needHMm));
-            over.Note = string.Format("PC3 里没有能容纳 {0:0.#}×{1:0.#}mm 的纸张，改用最大纸张 {2}；建议给该 PC3 添加自定义图纸尺寸。",
-                needWMm, needHMm, largest.CanonicalName);
+            // ★ v3.3.6：把最大的 3 张候选介质名带回日志——跳级时用户/开发者一眼看出缺哪张纸。
+            string top = string.Join(" / ",
+                candidates.OrderByDescending(m => m.WidthMm * m.HeightMm).Take(3)
+                    .Select(m => string.Format("{0:0.#}×{1:0.#}", m.WidthMm, m.HeightMm)));
+            over.Note = string.Format(
+                "PC3 里没有能容纳 {0:0.#}×{1:0.#}mm 的纸张（最大候选：{2}），改用最大纸张 {3}；建议给该 PC3 添加自定义图纸尺寸。",
+                needWMm, needHMm, top, largest.CanonicalName);
             Logger.Warn(over.Note);
             return over;
         }

@@ -2812,6 +2812,47 @@ def check_round29():
         issues.append("第八轮回退：数字构造没有独立兜底，失败时又不声不响全丢")
     return checks, issues
 
+def check_round30():
+    """第九轮：A0 选纸跳级修复（纵向介质旋转 90° 回退 + XOR 合成旋转）。"""
+    checks, issues = [], []
+    batch = read("src/BatchEngine.cs")
+    pm = read("src/PaperMatcher.cs")
+    pl = read("src/Plotter.cs")
+
+    # ① 首选失败后必须用 allowRotate=true 重试，且只接受贴合（不跳级、偏差≤2mm）的回退结果
+    ok_retry = ("MatchDetailed(device, paper.WidthMm, paper.HeightMm, false, -0.5)" in batch
+                and "MatchDetailed(device, paper.WidthMm, paper.HeightMm, true, -0.5)" in batch
+                and "!alt.Oversized && alt.DeviationMm <= 2.0" in batch)
+    if ok_retry:
+        checks.append("第九轮：首选选纸失败时允许旋转介质回退，只接受不跳级、偏差≤2mm 的结果")
+    else:
+        issues.append("第九轮回退：A0 跳级修复被删——选纸失败后没有旋转介质回退，横向 A0 又会打成 B0 白边 225mm")
+
+    # ② 介质旋转候选必须带 RotatedCandidate 标记
+    if "RotatedCandidate = true" in pm:
+        checks.append("第九轮：旋转候选介质带 RotatedCandidate 标记，回退时可识别")
+    else:
+        issues.append("第九轮回退：旋转候选丢了 RotatedCandidate 标记，回退后无法设置介质旋转")
+
+    # ③ PlotRequest.MediaRotated 存在且 Rotated90 用 XOR 合成
+    if "public bool MediaRotated" in pl and "Rotated90 = rotated ^ mediaRotated" in batch:
+        checks.append("第九轮：图框旋转与介质旋转按 XOR 合成 PlotRotation")
+    else:
+        issues.append("第九轮回退：PlotRotation 没按 XOR 合成介质旋转，纵向介质打印方向会错")
+
+    # ④ 跳级警告必须带最大候选介质名（诊断信息，防止下次再盲查）
+    if "最大候选" in pm:
+        checks.append("第九轮：跳级警告列出最大候选介质尺寸，便于定位缺哪张纸")
+    else:
+        issues.append("第九轮回退：跳级警告没有候选介质诊断信息")
+
+    # ⑤ 选纸结果必须有 INFO 日志（设备/需求/选中介质/偏差）
+    if "选纸：需求" in batch:
+        checks.append("第九轮：每次选纸输出 INFO 日志（需求尺寸 → 选中介质 + 偏差）")
+    else:
+        issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
+    return checks, issues
+
 def read(rel):
     pp = os.path.join(ROOT, rel)
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
@@ -3152,7 +3193,14 @@ def main():
     for i in r29_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or st_issues)
+    print("\n--- 第三十轮防回退自检（第九轮：A0 选纸跳级修复）---")
+    r30_checks, r30_issues = check_round30()
+    for c in r30_checks:
+        print("  " + c)
+    for i in r30_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

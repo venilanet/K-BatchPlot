@@ -33,6 +33,13 @@ namespace MPlot
         public bool ScaleLineweights { get; set; }
         public bool Rotated90 { get; set; }
         /// <summary>
+        /// ★ v3.3.6：选中的介质是「纵向介质旋转 90° 后才贴合标称需求」的（例：驱动只登记
+        /// ISO_A0_(841.00_x_1189.00_MM)，横向 A0 需求装不下 → 旧版跳级到 B0，白边 225mm）。
+        /// 与 Rotated90（图框纵横比决定的旋转）按 XOR 合成最终 PlotRotation：
+        /// 图框旋转与介质旋转都发生 = 0°；只发生一个 = 90°；都不发生 = 0°。
+        /// </summary>
+        public bool MediaRotated { get; set; }
+        /// <summary>
         /// ★ P0-10：PC3 里找不到任何可用介质（media == null）。旧实现此时把介质名留空，
         /// Plotter 会退回设备默认纸——A4 打 A1 比例整图被裁还报成功。现在由 BatchEngine 判该张失败。
         /// </summary>

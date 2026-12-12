@@ -453,12 +453,38 @@ namespace MPlot
                 rotated = FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, paper, cfg.RotateToBestFit);
 
             MediaChoice choice = null;
+            bool mediaRotated = false;
             if (paper != null && !preserveLayout)
             {
                 // 用标称尺寸选纸，且容差取负值：否则「841 + 1.5」装不下 A1 自己会跳到 A0，白边巨大。
                 // 留白由比例缩小实现（见下方 ComputeScaleDenominatorWithMargin），纸张始终不放大。
                 // ★ 不再随 rotated 交换宽高：介质方向固定横向，旋转交给 PlotRotation。
                 choice = PaperMatcher.MatchDetailed(device, paper.WidthMm, paper.HeightMm, false, -0.5);
+
+                // ★ v3.3.6 A0 跳级修复：2026-12-12 真机证据——三张 A0 全被打成 1414×1000mm（B0），
+                //   日志报偏差 225mm = 1414 − 1189。原因：本机驱动介质表里横向 A0 缺失
+                //   （只有纵向 ISO_A0_(841.00_x_1189.00_MM)），1189×841 的横向需求装不下，
+                //   MatchDetailed 只能跳级到最大的 B0，图框按 A0 尺寸画在 B0 纸上 → 白边巨大、看似缩小。
+                //   修法：首选取不到贴合介质（跳级/偏差>2mm）时，允许把纵向介质旋转 90° 使用，
+                //   旋转标志与图框旋转 XOR 合成 PlotRotation（见 PlotRequest.MediaRotated）。
+                if (choice == null || choice.Oversized || choice.DeviationMm > 2.0)
+                {
+                    MediaChoice alt = PaperMatcher.MatchDetailed(device, paper.WidthMm, paper.HeightMm, true, -0.5);
+                    if (alt != null && !alt.Oversized && alt.DeviationMm <= 2.0)
+                    {
+                        choice = alt;
+                        mediaRotated = alt.Media.RotatedCandidate;
+                        Logger.Info(string.Format(
+                            "选纸回退：{0}×{1}mm 首选无贴合介质，改用 {2}（{3}）",
+                            paper.WidthMm, paper.HeightMm, choice.Media.CanonicalName,
+                            mediaRotated ? "纵向介质旋转90°" : "直接匹配"));
+                    }
+                }
+                Logger.Info(string.Format("选纸：需求 {0:0.#}×{1:0.#}mm → {2}（偏差 {3:0.#}mm{4}）",
+                    paper.WidthMm, paper.HeightMm,
+                    choice == null ? "(无介质)" : choice.Media.CanonicalName,
+                    choice == null ? -1 : choice.DeviationMm,
+                    choice != null && choice.Oversized ? "，跳级" : ""));
             }
             MediaInfo media = choice == null ? null : choice.Media;
 
@@ -529,7 +555,10 @@ namespace MPlot
                 StyleSheet = EffectiveStyleSheet(cfg),
                 PlotWithPlotStyles = cfg.PlotWithPlotStyles,
                 PlotWithLineweights = cfg.PlotWithLineweights,
-                Rotated90 = rotated,
+                // ★ v3.3.6：图框旋转（rotated）与介质旋转（mediaRotated）按 XOR 合成——
+                //   两者都发生 = 内容与介质方向一致，0°；只发生一个 = 90°。
+                Rotated90 = rotated ^ mediaRotated,
+                MediaRotated = mediaRotated,
                 OriginX = cfg.PlotOffsetX,
                 OriginY = cfg.PlotOffsetY,
                 PlotToFile = toFile,
