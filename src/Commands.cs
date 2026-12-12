@@ -42,9 +42,18 @@ namespace MPlot
                 // lambda 让编译器自行推断委托类型，避免不同版本委托签名差异导致编译失败。
                 AcCore.DocumentManager.DocumentActivated += (s, e) =>
                 {
-                    try { if (!MenuBuilder.IsMenuCreated && !MenuBuilder.Uninstalled) MenuBuilder.EnsureMenu(); }
+                    try
+                    {
+                        // ★ 切文档 = 上一张图的临时编号必须作废（Transient 标记是按文档记的）
+                        SheetOrderOverlay.Clear();
+                        AcadUtil.ClearHighlight();
+                        if (!MenuBuilder.IsMenuCreated && !MenuBuilder.Uninstalled) MenuBuilder.EnsureMenu();
+                    }
                     catch { }
                 };
+                // ★ 一次性迁移：清理旧版本真写进图纸的编号标记（审计 P0-4）。
+                //   新版用 Transient 不写库，但老用户图纸里可能已经存了红框和数字。
+                try { SheetOrderOverlay.PurgeLegacyMarks(); } catch { }
                 try
                 {
                     EventInfo idle = typeof(AcCore).GetEvent("Idle");
@@ -174,13 +183,24 @@ namespace MPlot
             catch (Exception ex) { Logger.Warn("保存合并 PDF 设置失败（本次导出仍生效）：" + ex.Message); }
         }
 
-        private static Point3d? AskTablePoint()
+        /// <summary>
+        /// 需要往 DWG 里插入原生 TABLE 时，先在 CAD 里点一个位置（必须在窗口关闭后）。
+        /// ★ Esc = 取消整批导出（审计 P0-15）：旧实现把 Esc 和回车都当原点继续导出，拦不住。
+        /// </summary>
+        private static Point3d? AskTablePoint(out bool cancelled)
         {
+            cancelled = false;
             GlobalConfig cfg = GlobalConfig.Current;
             if (!cfg.CatalogTable) return null;
             if (!cfg.TableAskForInsertPoint) return Point3d.Origin;
-            AcadUtil.Say("请在图纸上点选「图纸目录表格」的插入位置（回车 = 原点 0,0）");
-            return AcadUtil.PickPoint("指定图纸目录表格插入点（回车用原点）: ");
+            AcadUtil.Say("请在图纸上点选「图纸目录表格」的插入位置（回车 = 原点 0,0；Esc = 取消导出）");
+            return AcadUtil.PickPointEx("指定图纸目录表格插入点（回车用原点，Esc 取消导出）: ", out cancelled);
+        }
+
+        private static Point3d? AskTablePoint()
+        {
+            bool ignored;
+            return AskTablePoint(out ignored);
         }
 
         /// <summary>手动框选批量打印的公共流程（图框库窗口「手动框选」按钮调用）。</summary>
@@ -218,11 +238,14 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 图框型：让用户框选要打印的图框范围（可连续框多个）。直接回车 = 不框选，扫描全图。
-        /// 复刻参考插件「执行命令后选择要打印的图框」。
+        /// 图框型：让用户框选要打印的图框范围（可连续框多个）。
+        /// ★ Esc = 整批取消（返回 null，调用方必须直接退出，绝不能偷偷全图扫描）；
+        ///   回车 = 结束；一个都没框就回车 = 不框选、扫描全图（返回空列表）。
+        /// 人类习惯全插件统一：Enter 确认/结束，Esc 取消。
         /// </summary>
-        private static List<Extents2d> PickFrameRegions()
+        private static List<Extents2d> PickFrameRegions(out bool cancelled)
         {
+            cancelled = false;
             List<Extents2d> regions = new List<Extents2d>();
             try
             {
@@ -230,11 +253,19 @@ namespace MPlot
                     + "  · 依次点「第一角点 → 第二角点」框一个范围\n"
                     + "  · 框完一个可继续框下一个，框完立刻显示红色顺序编号\n"
                     + "  · 扫描后按打印顺序重新编号；没编号的图框就是漏选\n"
-                    + "  · 全部框完按回车；直接回车 = 不框选、扫描全图");
-                List<Extents2d> got = AcadUtil.PickRegionsWcs(
-                    "框选图框范围 · 第一角点（回车=扫描全图）: ",
-                    "框选下一范围 · 第一角点（回车结束）: ", true);
-                if (got != null) regions.AddRange(got);
+                    + "  · 全部框完按回车；直接回车 = 不框选、扫描全图\n"
+                    + "  · 按 Esc = 取消本次批打（不会偷偷改成全图扫描）");
+                AcadUtil.PickRegionsResult got = AcadUtil.PickRegionsWcsEx(
+                    "框选图框范围 · 第一角点（回车=扫描全图，Esc=取消）: ",
+                    "框选下一范围 · 第一角点（回车结束，Esc=取消）: ", true);
+                if (got == null) { cancelled = true; return regions; }
+                if (got.Cancelled)
+                {
+                    cancelled = true;
+                    AcadUtil.Say("已按 Esc 取消本次批打，未扫描、未导出任何图纸。");
+                    return new List<Extents2d>();
+                }
+                regions.AddRange(got.Regions);
             }
             catch (Exception ex) { Logger.Verbose("框选图框范围已结束：" + ex.Message); }
             return regions;
@@ -286,52 +317,76 @@ namespace MPlot
         {
             // ---- 复刻参考插件图框型：框选范围 → 扫描范围内图框 → 可编辑清单确认 → 打印 ----
             SheetOrderOverlay.Clear();   // 先擦掉上一轮残留的编号，避免把旧标记当成新结果
-            List<Extents2d> regions = PickFrameRegions();
+            bool cancelled;
+            List<Extents2d> regions = PickFrameRegions(out cancelled);
+            // ★ Esc = 整批取消：清编号、清高亮、直接走人，绝不能改成全图扫描（审计 P0-15）。
+            if (cancelled) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
             // 框完先按框选顺序盖红框+数字，扫描时也能看到自己圈了哪些；扫描完再按打印顺序重编号。
             if (regions != null && regions.Count > 0) SheetOrderOverlay.ShowRects(regions);
             var acDoc = AcCore.DocumentManager.MdiActiveDocument;
-            if (acDoc == null) return;
-            // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
-            // 免得用户以为卡死了反复点。
-            AcadUtil.Say("正在扫描图框…");
-            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-            ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
-            AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
-            // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
-            SheetOrderOverlay.Show(scan.Sheets);
-            AcadUtil.Say("图上已标出 " + scan.Sheets.Count + " 个顺序编号；没编号的图框=本次没选中。");
-            // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
+            if (acDoc == null) { SheetOrderOverlay.Clear(); return; }
             try
             {
-                var hitIds = scan.Sheets.Where(x => !x.BlockId.IsNull).Select(x => x.BlockId).ToList();
-                if (hitIds.Count > 0) AcadUtil.HighlightObjects(hitIds);
-            }
-            catch { }
-            if (scan.Warnings.Count > 0)
-                Logger.Warn("图框扫描提示：" + string.Join("；", scan.Warnings.ToArray()));
-            if (scan.Sheets.Count == 0)
-            {
-                // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
-                DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n要打开空白清单、手动点选图框吗？",
-                                "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) return;
-                // 落空清单继续走：用户可在清单里点「点选图框」逐个加入
-            }
+                // 扫描没有进度条（大图第一次扫描要全图读一次文字），命令行先报一声、扫完再报用时，
+                // 免得用户以为卡死了反复点。
+                AcadUtil.Say("正在扫描图框…");
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                ScanResult scan = FrameScanner.ScanInRegions(acDoc.Database, lib, GlobalConfig.Current, regions);
+                AcadUtil.Say("扫描完成，共 " + scan.Sheets.Count + " 张，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " 秒。");
+                // 扫描结果按打印顺序重新标注；没编号的图框就是本次没纳入打印，一眼能看出漏选。
+                SheetOrderOverlay.Show(scan.Sheets);
+                AcadUtil.Say("图上已标出 " + scan.Sheets.Count + " 个顺序编号；没编号的图框=本次没选中。");
+                // 高亮命中的图框：框选后让用户一眼看到圈住了哪些，而不是只能看命令行数字（复刻 MSteel）。
+                try
+                {
+                    var hitIds = scan.Sheets.Where(x => !x.BlockId.IsNull).Select(x => x.BlockId).ToList();
+                    if (hitIds.Count > 0) AcadUtil.HighlightObjects(hitIds);
+                }
+                catch { }
+                if (scan.Warnings.Count > 0)
+                    Logger.Warn("图框扫描提示：" + string.Join("；", scan.Warnings.ToArray()));
+                if (scan.Sheets.Count == 0)
+                {
+                    // 扫描不到图框也不直接走人：给用户开空白清单的机会，清单里点「点选图框」逐个加入。
+                    DialogResult r = MessageBox.Show("没有找到可打印的图框。\n请确认：①已录入图框信息；②框选范围内确有图框；③或直接回车扫描全图。\n\n要打开空白清单、手动点选图框吗？",
+                                    "K-批量打印", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (r != DialogResult.Yes) { SheetOrderOverlay.Clear(); AcadUtil.ClearHighlight(); return; }
+                    // 落空清单继续走：用户可在清单里点「点选图框」逐个加入
+                }
 
-            List<SheetItem> confirmed;
-            using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
-            {
-                ShowForm(ff);
-                if (!ff.Confirmed) return;
-                confirmed = ff.Items;
-                ApplyMergeOptions(ff.MergePdf, ff.MergedFileName);
-            }
+                List<SheetItem> confirmed;
+                using (FrameBatchForm ff = new FrameBatchForm(scan.Sheets, lib))
+                {
+                    ShowForm(ff);
+                    if (!ff.Confirmed)
+                    {
+                        // ★ 取消清单 = 取消本轮：编号与高亮必须一起清掉（审计 P0-4 / P2）。
+                        SheetOrderOverlay.Clear();
+                        AcadUtil.ClearHighlight();
+                        return;
+                    }
+                    confirmed = ff.Items;
+                    ApplyMergeOptions(ff.MergePdf, ff.MergedFileName);
+                }
 
-            Point3d? pt = AskTablePoint();
-            RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
+                bool tableCancelled;
+                Point3d? pt = AskTablePoint(out tableCancelled);
+                if (tableCancelled)
+                {
+                    AcadUtil.Say("已按 Esc 取消，本次未导出任何图纸。");
+                    return;
+                }
+                RunWithProgress("批打到文件 (图框型)", delegate(Action<int, int, string> p, Func<bool> c)
+                {
+                    return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
+                });
+            }
+            finally
             {
-                return BatchEngine.RunConfirmedSheets(confirmed, pt, p, c);
-            });
+                // ★ 无论确认导出、取消还是抛异常，标记都不能留在图上（审计 P0-4）。
+                SheetOrderOverlay.Clear();
+                AcadUtil.ClearHighlight();
+            }
         }
 
         /// <summary>「生成图纸目录」按钮：只扫描/排序/出目录，不打印 PDF。</summary>

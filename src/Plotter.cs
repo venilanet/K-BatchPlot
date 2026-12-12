@@ -32,6 +32,17 @@ namespace MPlot
         /// <summary>线宽随打印比例缩放（PlotSettings.ScaleLineweights，AutoCAD 2014 实测可写）。</summary>
         public bool ScaleLineweights { get; set; }
         public bool Rotated90 { get; set; }
+        /// <summary>
+        /// ★ P0-10：PC3 里找不到任何可用介质（media == null）。旧实现此时把介质名留空，
+        /// Plotter 会退回设备默认纸——A4 打 A1 比例整图被裁还报成功。现在由 BatchEngine 判该张失败。
+        /// </summary>
+        public bool MediaMissing { get; set; }
+        /// <summary>选中介质与标称纸张的最大单边偏差（mm）；>2mm 由 BatchEngine 进 Warnings。</summary>
+        public double MediaDeviationMm { get; set; }
+        /// <summary>选纸是否跳级（PC3 里没有能装下标称尺寸的介质，退到了更大的纸）。</summary>
+        public bool MediaOversized { get; set; }
+        /// <summary>选纸说明（跳级原因等），供结果窗提示。</summary>
+        public string MediaNote { get; set; }
         public double OriginX { get; set; }
         public double OriginY { get; set; }
         public bool PlotToFile { get; set; }

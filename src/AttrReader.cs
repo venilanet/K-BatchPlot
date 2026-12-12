@@ -725,25 +725,43 @@ namespace MPlot
         // Scan 武装、EndTextCache 解除；第一次读值时才建缓存（一次全图遍历），
         // 之后每张图的标题栏/锚点/区域读值都从缓存里筛，不再反复全图遍历。
         // 只在 Scan 期间武装；平时（图框库点选等）走实时遍历，不留过期缓存。
+        // ★ P0-6：缓存按「空间」建——旧实现模型空间 + 全部布局一起扫，
+        //   模型里的图框会读到布局里同坐标的无关文字（图号张冠李戴）。
         private static List<Tuple<string, Point3d>> _textCache;
         private static Database _textCacheDb;
+        private static ObjectId _textCacheSpace = ObjectId.Null;
         private static bool _textCacheArmed;
         private const int MaxCacheTexts = 10000;
+
+        /// <summary>当前读值所在的空间（ObjectId.Null = 不限空间，扫模型 + 全部布局）。</summary>
+        private static ObjectId _scanSpaceId = ObjectId.Null;
+
+        /// <summary>
+        /// 指定后续文字扫描只读某个空间（P0-6）。传 ObjectId.Null 恢复「全部空间」。
+        /// 调用方在读某张图框前按它的 LayoutId 设置，读完由 EndTextCache 复位。
+        /// </summary>
+        public static void SetScanSpace(ObjectId spaceId)
+        {
+            _scanSpaceId = spaceId;
+        }
 
         /// <summary>为本次扫描武装全图文字缓存（只武装、不建；第一次读值时按需建）。</summary>
         public static void BeginTextCache(Database db)
         {
             _textCache = null;
             _textCacheDb = db;
+            _textCacheSpace = ObjectId.Null;
             _textCacheArmed = db != null;
         }
 
-        /// <summary>解除全图文字缓存武装并丢弃缓存。</summary>
+        /// <summary>解除全图文字缓存武装并丢弃缓存，同时复位空间限定。</summary>
         public static void EndTextCache()
         {
             _textCache = null;
             _textCacheDb = null;
+            _textCacheSpace = ObjectId.Null;
             _textCacheArmed = false;
+            _scanSpaceId = ObjectId.Null;
         }
 
         /// <summary>
@@ -754,27 +772,34 @@ namespace MPlot
         /// </summary>
         private static List<Tuple<string, Point3d>> ScanTextsInRect(double x0, double y0, double x1, double y1)
         {
-            // 缓存已武装且是同一张图：第一次用时建缓存（一次全图遍历），之后只筛缓存。
-            // 一次全图遍历 ≈ 原来单次矩形扫描的成本；原来每张图要付 4 次，本轮之后全批只付 1 次。
+            // 缓存已武装且是同一张图、同一空间：第一次用时建缓存（一次遍历），之后只筛缓存。
+            // ★ P0-6：空间变了缓存必须重建，否则模型图框会读到布局里的文字。
             if (_textCacheArmed && _textCacheDb != null)
             {
                 Database cur = AcadUtil.Db;
                 if (cur != null && cur == _textCacheDb)
                 {
-                    if (_textCache == null)
-                        _textCache = ScanTextsCore(_textCacheDb,
+                    if (_textCache == null || _textCacheSpace != _scanSpaceId)
+                    {
+                        _textCache = ScanTextsCore(_textCacheDb, _scanSpaceId,
                             double.MinValue, double.MinValue, double.MaxValue, double.MaxValue, MaxCacheTexts);
+                        _textCacheSpace = _scanSpaceId;
+                    }
                     List<Tuple<string, Point3d>> hit = new List<Tuple<string, Point3d>>();
                     foreach (Tuple<string, Point3d> t in _textCache)
                         if (InRect(t.Item2, x0, y0, x1, y1)) hit.Add(t);
                     return hit;
                 }
             }
-            return ScanTextsCore(AcadUtil.Db, x0, y0, x1, y1, MaxScanTexts);
+            return ScanTextsCore(AcadUtil.Db, _scanSpaceId, x0, y0, x1, y1, MaxScanTexts);
         }
 
-        /// <summary>一次遍历取矩形内文字（cap 为结果上限；缓存用大上限、全图矩形）。</summary>
-        private static List<Tuple<string, Point3d>> ScanTextsCore(Database db, double x0, double y0,
+        /// <summary>
+        /// 一次遍历取矩形内文字（cap 为结果上限；缓存用大上限、全图矩形）。
+        /// ★ P0-6：spaceId 非空时只扫该空间（模型/某布局），不再模型 + 全部布局混扫。
+        /// </summary>
+        private static List<Tuple<string, Point3d>> ScanTextsCore(Database db, ObjectId spaceId,
+                                                                  double x0, double y0,
                                                                   double x1, double y1, int cap)
         {
             List<Tuple<string, Point3d>> texts = new List<Tuple<string, Point3d>>();
@@ -789,31 +814,43 @@ namespace MPlot
                     if (bt == null) { tr.Commit(); return texts; }
 
                     HashSet<ObjectId> visited = new HashSet<ObjectId>();
-                    // 模型空间 + 所有布局空间都扫，保证在哪个空间点取都能读到
                     List<ObjectId> spaces = new List<ObjectId>();
-                    if (bt.Has(BlockTableRecord.ModelSpace)) spaces.Add(bt[BlockTableRecord.ModelSpace]);
-                    try
+                    if (!spaceId.IsNull)
                     {
-                        DBDictionary lays = tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead) as DBDictionary;
-                        if (lays != null)
-                            foreach (DBDictionaryEntry de in lays)
-                            {
-                                Layout lo = tr.GetObject(de.Value, OpenMode.ForRead) as Layout;
-                                if (lo != null && !lo.ModelType && !lo.BlockTableRecordId.IsNull)
-                                    spaces.Add(lo.BlockTableRecordId);
-                            }
+                        // 指定空间：只扫它
+                        spaces.Add(spaceId);
                     }
-                    catch { }
-
-                    foreach (ObjectId spaceId in spaces)
+                    else
                     {
-                        BlockTableRecord btr = tr.GetObject(spaceId, OpenMode.ForRead) as BlockTableRecord;
+                        // 模型空间 + 所有布局空间都扫（未指定空间时的旧行为）
+                        if (bt.Has(BlockTableRecord.ModelSpace)) spaces.Add(bt[BlockTableRecord.ModelSpace]);
+                        try
+                        {
+                            DBDictionary lays = tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead) as DBDictionary;
+                            if (lays != null)
+                                foreach (DBDictionaryEntry de in lays)
+                                {
+                                    Layout lo = tr.GetObject(de.Value, OpenMode.ForRead) as Layout;
+                                    if (lo != null && !lo.ModelType && !lo.BlockTableRecordId.IsNull)
+                                        spaces.Add(lo.BlockTableRecordId);
+                                }
+                        }
+                        catch { }
+                    }
+
+                    foreach (ObjectId sid in spaces)
+                    {
+                        BlockTableRecord btr = tr.GetObject(sid, OpenMode.ForRead) as BlockTableRecord;
                         if (btr == null) continue;
                         foreach (ObjectId id in btr)
                         {
                             if (texts.Count >= cap) break;
                             Entity en = tr.GetObject(id, OpenMode.ForRead) as Entity;
                             if (en == null) continue;
+                            // ★ P0-4/P0-6：编号层的临时标记绝不参与文字读取
+                            if (IsOverlayEntity(en)) continue;
+                            // ★ P0-6：不可见 / 图层关闭 / 冻结的实体图面不显示，不该被读成图号图名
+                            if (!AcadUtil.IsEntityDisplayed(en, tr)) continue;
                             CollectTextsRec(en, tr, Matrix3d.Identity, 0, x0, y0, x1, y1, texts, visited, cap);
                         }
                     }
@@ -822,6 +859,17 @@ namespace MPlot
             }
             catch (Exception exx) { Logger.Verbose("区域文字扫描失败：" + exx.Message); }
             return texts;
+        }
+
+        /// <summary>是否本插件画在图面上的临时编号标记（专用图层上的实体）。</summary>
+        private static bool IsOverlayEntity(Entity e)
+        {
+            try
+            {
+                if (e == null) return false;
+                return string.Equals(e.Layer, SheetOrderOverlay.LayerName, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
         }
 
         /// <summary>
@@ -870,7 +918,9 @@ namespace MPlot
                 // 1b) 块定义里的内嵌文字：用块变换把局部坐标换算到 WCS
                 try
                 {
-                    ObjectId defId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+                    // ★ P0-6：动态块必须用「求值后的匿名定义」（与外框同一口径），
+                    //   旧实现取 DynamicBlockTableRecord（原始定义），隐藏状态下的文字会被读进来。
+                    ObjectId defId = AcadUtil.EvaluatedDefinitionId(br);
                     if (!defId.IsNull && !visited.Contains(defId))
                     {
                         visited.Add(defId);
@@ -883,6 +933,11 @@ namespace MPlot
                                 if (texts.Count >= cap) break;
                                 Entity child = tr.GetObject(cid, OpenMode.ForRead) as Entity;
                                 if (child == null) continue;
+                                // ★ P0-6：属性定义（AttributeDefinition）只是示例默认值，
+                                //   真实值由实例属性（1a）提供；放进候选会与真实值同场竞争。
+                                if (child is AttributeDefinition) continue;
+                                // ★ P0-6：不可见 / 图层关闭 / 冻结的实体图面不显示，不读
+                                if (!AcadUtil.IsEntityDisplayed(child, tr)) continue;
                                 CollectTextsRec(child, tr, next, depth + 1, x0, y0, x1, y1, texts, visited, cap);
                             }
                         }

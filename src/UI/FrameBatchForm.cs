@@ -38,6 +38,7 @@ namespace MPlot
         private readonly FrameLibrary _lib;
         private readonly ComboBox _filter;
         private readonly ComboBox _sort;
+        private readonly EventHandler _sortHandler;
         private readonly Button _confirmBtn;
         // 合并选项直接放在导出确认页：不用先去「打印设置」翻开关，本次导出即刻生效。
         private readonly CheckBox _mergePdf;
@@ -75,7 +76,8 @@ namespace MPlot
             _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 130, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter();};
             _sort = Ui.D(new[] { "默认顺序", "按图号排序", "按图名排序", "按纸张排序"}, 130, 0);
-            _sort.SelectedIndexChanged += delegate { SortList();};
+            _sortHandler = delegate { SortList(); };
+            _sort.SelectedIndexChanged += _sortHandler;
             _mergePdf = Ui.C("合并导出为一个 PDF", _cfg.MergePdf);
             _mergedName = Ui.T(_cfg.MergedFileName, 240);
 
@@ -87,7 +89,7 @@ namespace MPlot
             _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None;
             AddColumns();
             _grid.CellEndEdit += delegate(object s, DataGridViewCellEventArgs e) { OnCellEndEdit(e);};
-            _grid.CellClick += delegate(object s, DataGridViewCellEventArgs e) { OnCellClick(e);};
+            // ★ P0-7：行内按钮改由 CellMouseDown 处理（只认左键），CellClick 不再触发任何动作。
             // 纸张下拉框选完立即提交（否则要等单元格失焦才触发 CellValueChanged）
             _grid.CurrentCellDirtyStateChanged += delegate(object s, EventArgs e)
             {
@@ -95,18 +97,27 @@ namespace MPlot
                     try { _grid.CommitEdit(DataGridViewDataErrorContexts.Commit); } catch { }
             };
             _grid.CellValueChanged += delegate(object s, DataGridViewCellEventArgs e) { OnCellValueChanged(e);};
-            // 点列头统一改（复刻 MSteel）：点「纸张」列头 → 弹统一纸张；点「比例」列头 → 弹统一比例。
-            // 直接作用于全部可见行，不用先选行，也不用去找顶部批量设置。
+            // ★ P0-7：单击列头不再做任何批量修改（原来点纸张/比例列头会按顶部旧值批量改全部可见行，
+            //   无确认、文案与实际范围矛盾；双击排序前单击已先改了数据）。批量改只走明确的按钮，
+            //   且按钮执行前会显示「将改 N 张」并要求确认。排序统一走 SortByColumn（改 _items 再 RefreshGrid）。
             _grid.ColumnHeaderMouseClick += delegate(object s, DataGridViewCellMouseEventArgs e)
             {
-                if (e.ColumnIndex == C_PAPER) { ApplyPaperToSelected(); }
-                else if (e.ColumnIndex == C_DEN) { ApplyDenToSelected(); }
+                if (e.Button != MouseButtons.Left) return;   // 只响应左键
+                // 单击列头 = 按该列排序（不再隐式改数据）
+                SortByColumn(e.ColumnIndex);
             };
-            // 双击列头快速排序（复刻 MSteel）：双击图号/图名/纸张/文件名列头，直接按该列排，
-            // 并同步顶部「排序」下拉。图号图名文件名用数字感知排序（A-2 在 A-10 前）。
             _grid.ColumnHeaderMouseDoubleClick += delegate(object s, DataGridViewCellMouseEventArgs e)
             {
+                if (e.Button != MouseButtons.Left) return;
                 SortByColumn(e.ColumnIndex);
+            };
+            // ★ P0-7：行内按钮只响应左键。旧实现不判鼠标键，右键点「删」直接删行。
+            _grid.CellMouseDown += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
+                if (e.ColumnIndex == C_PREVIEW) { PreviewRow(e.RowIndex); return; }
+                if (e.ColumnIndex == C_DEL) { DeleteRowAt(e.RowIndex); return; }
             };
             // 纸张下拉框：格值不在下拉列表里时不弹报错框（没有纸张的行格值是空的）
             _grid.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
@@ -181,6 +192,12 @@ namespace MPlot
             Controls.Add(_grid);
             Controls.Add(top);
             Controls.Add(bottom);
+            // ★ 无论确认导出、取消还是异常关闭，临时编号与高亮都不能留在图上（审计 P0-4）。
+            FormClosing += delegate
+            {
+                try { SheetOrderOverlay.Clear(); } catch { }
+                try { AcadUtil.ClearHighlight(); } catch { }
+            };
             RefreshGrid();
         }
 
@@ -230,6 +247,11 @@ namespace MPlot
                 UseColumnTextForButtonValue = true, Width = 44
             };
             _grid.Columns.Add(del);
+            // ★ P0-7：所有列禁止内置排序。旧实现没设 SortMode，点列头会触发 DataGridView 自带排序：
+            //   网格行顺序变了、_items 没变，而全窗靠「行号 = _items 下标」对应，
+            //   随后预览/删除/改名/导出会把内容写进另一张图。排序只能改 _items 后 RefreshGrid。
+            foreach (DataGridViewColumn col in _grid.Columns)
+                col.SortMode = DataGridViewColumnSortMode.NotSortable;
             // 图号/图名列允许编辑（参考插件：这些是可编辑列）
             _grid.Columns["cDn"].ReadOnly = false;
             _grid.Columns["cTitle"].ReadOnly = false;
@@ -443,24 +465,29 @@ namespace MPlot
             }
         }
 
-        /// <summary>按筛选下拉框隐藏不匹配的行（行号与 _items 下标保持一一对应）。</summary>
+        /// <summary>按筛选下拉框隐藏不匹配的行（行号与 _items 下标保持一一对应）。
+        /// ★ 筛选变更必须清掉「被隐藏行的选中态」：否则批量/删除/定位仍会作用于看不见的行，
+        ///   而确认导出时却导出全部，用户完全无感（审计 P1）。</summary>
         private void ApplyFilter()
         {
             if (_filter == null) return;
             HashSet<string> dnDup, fileDup;
             DupSets(out dnDup, out fileDup);
             int mode = _filter.SelectedIndex; // 0 全部 1 重复图号 2 重复文件名 3 文件名为空 4 异常图纸
+            // 隐藏当前单元格所在行会抛异常：先挪开 CurrentCell
+            try { if (_grid.CurrentCell != null) _grid.CurrentCell = null; } catch { }
             for (int i = 0; i < _items.Count && i < _grid.Rows.Count; i++)
             {
                 SheetItem s = _items[i];
-                string d = (s.DrawNo?? "").Trim();
-                string f = (s.FileStem?? "").Trim();
+                string d = (s.DrawNo ?? "").Trim();
+                string f = (s.FileStem ?? "").Trim();
                 bool show = true;
                 if (mode == 1) show = d.Length > 0 && dnDup.Contains(d);
                 else if (mode == 2) show = f.Length > 0 && fileDup.Contains(f);
                 else if (mode == 3) show = f.Length == 0;
                 else if (mode == 4) show = _errorRows.Contains(i);
                 _grid.Rows[i].Visible = show;
+                if (!show) _grid.Rows[i].Selected = false;
             }
         }
 
@@ -492,13 +519,7 @@ namespace MPlot
                     && pn.Trim() == "自定义")
                 {
                     if (s.Config == null) s.Config = new FrameEntry();
-                    s.Config.Paper = new PaperSpec
-                    {
-                        Preset = "自定义",
-                        WidthMm = s.WidthMm,
-                        HeightMm = s.HeightMm,
-                        IsCustom = true
-                    };
+                    s.Config.Paper = MakeCustomPaper(s);
                     // 改纸张，比例就跟回自动（与 ApplyPaperToSelected 同款规则）：
                     // 手动分母清掉，否则 A0 改 A3 后比例还锁在 1:100，整张图打不下、
                     // 只出局部（2026-11-19 真机反馈）。要锁定比例，改完纸张后再填分母。
@@ -584,20 +605,26 @@ namespace MPlot
 
         private void OnCellClick(DataGridViewCellEventArgs e)
         {
-            if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
-            // 行内预览按钮：点一下按当前这行的纸张/比例渲染打印效果看
-            if (e.ColumnIndex == C_PREVIEW)
-            {
-                PreviewRow(e.RowIndex);
-                return;
-            }
-            // 行内删除按钮：单击即删该行（无需先选中）
-            if (e.ColumnIndex == C_DEL)
-            {
-                _items.RemoveAt(e.RowIndex);
-                RefreshGrid();
-                return;
-            }
+            // ★ P0-7：行内按钮已改由 CellMouseDown 处理（只认左键），这里不再做任何动作，
+            //   避免右键点击也触发删除。
+        }
+
+        /// <summary>行内删除按钮：删掉指定行并按新顺序重编序号（序号必须与导出顺序一致）。</summary>
+        private void DeleteRowAt(int row)
+        {
+            if (row < 0 || row >= _items.Count) return;
+            SheetItem s = _items[row];
+            string label = (s.DrawNo ?? "") + " " + (s.Title ?? "");
+            _items.RemoveAt(row);
+            RenumberIndex();
+            RefreshGrid();
+            if (_items.Count == 0) Ui.Warn("清单已空。已删除「" + label.Trim() + "」。");
+        }
+
+        /// <summary>按当前顺序重编 Index（目录/结果/汇总/合并顺序都以它为准）。</summary>
+        private void RenumberIndex()
+        {
+            for (int i = 0; i < _items.Count; i++) _items[i].Index = i + 1;
         }
 
         /// <summary>纸张下拉框改了值：写回该行并重算文件名，比例列跟着纸张变；刷新推迟到当前
@@ -655,27 +682,60 @@ namespace MPlot
             return sel;
         }
 
+        /// <summary>
+        /// 生成一张「自定义」纸张（P0-8）。
+        /// ★ 绝不能直接拿模型实测尺寸当纸张尺寸：s.WidthMm 是「纸张 × 插入比例」的模型尺寸，
+        ///   A0 图框 1:100 插入时它是 118900mm，选「自定义」会变成 118900×84100mm 的「纸」，
+        ///   自动比例约 1:1，预览和导出全错。
+        /// 还原顺序：① 当前纸张就是自定义 → 保留它的尺寸；
+        ///           ② 否则按「模型尺寸 ÷ 当前有效比例分母」还原出真实纸张尺寸；
+        ///           ③ 还原不出来（ScaleToFit / 1:1 等无数字比例）→ 保留当前纸张尺寸。
+        /// </summary>
+        private PaperSpec MakeCustomPaper(SheetItem s)
+        {
+            PaperSpec cur = s.Config == null ? null : s.Config.Paper;
+            if (cur != null && cur.IsCustom && cur.WidthMm > 0 && cur.HeightMm > 0
+                && cur.WidthMm <= 10000 && cur.HeightMm <= 10000)
+                return cur.Clone();
+
+            double den = EffectiveDen(s);
+            if (den > 0 && s.WidthMm > 0 && s.HeightMm > 0)
+            {
+                double w = s.WidthMm / den, h = s.HeightMm / den;
+                if (w > 0 && h > 0 && w <= 10000 && h <= 10000)
+                    return new PaperSpec { Preset = "自定义", WidthMm = w, HeightMm = h, IsCustom = true };
+            }
+
+            PaperSpec fallback = cur != null ? cur.Clone() : PaperPresets.Get("A1");
+            fallback.Preset = "自定义";
+            fallback.IsCustom = true;
+            return fallback;
+        }
+
+        /// <summary>批量操作前的统一确认：明确告诉用户「将改 N 张」，避免点一下就改掉全部可见行。</summary>
+        private bool ConfirmBatch(string action, int count)
+        {
+            if (count <= 0) { Ui.Warn("清单为空"); return false; }
+            return MessageBox.Show("即将" + action + " " + count + " 张图纸，确定继续吗？",
+                "批量操作确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
         private void ApplyPaperToSelected()
         {
             List<int> idx = TargetIndices();
-            if (idx.Count == 0) { Ui.Warn("清单为空"); return;}
+            if (!ConfirmBatch("把纸张改成「" + (_paper.Text ?? "").Trim() + "」", idx.Count)) return;
             string pt = (_paper.Text ?? "").Trim();
             PaperSpec ps = PaperPresets.Get(pt);
             if (ps == null) return;
             foreach (int i in idx)
             {
                 if (_items[i].Config == null) _items[i].Config = new FrameEntry();
-                // 选「自定义」时保留本行实测尺寸，不要重置成 841×594
+                // ★ P0-8：选「自定义」时用还原后的真实纸张尺寸，绝不能用模型实测尺寸
                 if (pt == "自定义")
-                    _items[i].Config.Paper = new PaperSpec
-                    {
-                        Preset = "自定义",
-                        WidthMm = _items[i].WidthMm,
-                        HeightMm = _items[i].HeightMm,
-                        IsCustom = true
-                    };
+                    _items[i].Config.Paper = MakeCustomPaper(_items[i]);
                 else
-                    _items[i].Config.Paper = ps;
+                    // ★ 每行独立一份 PaperSpec：旧实现多行共享同一个对象，改一张串改全部（审计 P2）
+                    _items[i].Config.Paper = ps.Clone();
                 // 改纸张，比例就跟回自动：手动分母清掉，否则 A0 改 A3 后比例还锁在
                 // 1:100，整张图打不下、只出局部（2026-11-19 真机反馈：A0→A3 只打了局部）。
                 // 要锁定比例，改完纸张后再在比例格里填分母（或顶部「应用比例」）。
@@ -685,6 +745,7 @@ namespace MPlot
                 // 否则纸张列变了、文件名还留着旧的 _自定义（2026-11-19 真机反馈）。
                 _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
             }
+            RenumberIndex();
             RefreshGrid();
         }
 
@@ -695,6 +756,7 @@ namespace MPlot
             double den;
             if (!double.TryParse(_den.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out den) || den < 0)
             { Ui.Warn("比例分母请填大于等于 0 的数字，例如 100；填 0 = 清回自动"); return;}
+            if (!ConfirmBatch(den == 0 ? "把比例清回自动" : ("把比例锁定为 1:" + den.ToString("0.####", CultureInfo.InvariantCulture)), idx.Count)) return;
             // 第十一轮：自动模式下填正数分母不生效（行级手动分母不存），提示改模式；
             // 填 0 本来就是清回自动，照常执行（正好清掉旧清单里被锁死的行）。
             if (den > 0 && _cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)
@@ -734,7 +796,7 @@ namespace MPlot
         private void ApplyNamingToSelected()
         {
             List<int> idx = TargetIndices();
-            if (idx.Count == 0) { Ui.Warn("清单为空"); return;}
+            if (!ConfirmBatch("按命名规则重算文件名", idx.Count)) return;
             foreach (int i in idx)
                 _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
             RefreshGrid();
@@ -744,7 +806,11 @@ namespace MPlot
         {
             List<int> idx = SelectedIndices();
             if (idx.Count == 0) { Ui.Warn("请先选中要删除的行"); return;}
+            if (!ConfirmBatch("删除", idx.Count)) return;
+            // ★ 先按下标降序删：按 SelectedRows 的枚举顺序删会删错行（审计 P2）
+            idx.Sort();
             for (int i = idx.Count - 1; i >= 0; i--) _items.RemoveAt(idx[i]);
+            RenumberIndex();
             RefreshGrid();
         }
 
@@ -783,6 +849,7 @@ namespace MPlot
                     }
                 }
             }
+            RenumberIndex();
             RefreshGrid();
             foreach (SheetItem s in sel)
             {
@@ -797,29 +864,8 @@ namespace MPlot
             if (_items.Count <= 1) return;
             List<SheetItem> sel = SelectedItems();
             int mode = _sort.SelectedIndex;
-            if (mode == 1)
-            {
-                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.DrawNo?? "");
-                _items.Clear(); _items.AddRange(sorted);
-            }
-            else if (mode == 2)
-            {
-                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.Title?? "");
-                _items.Clear(); _items.AddRange(sorted);
-            }
-            else if (mode == 3)
-            {
-                _items.Sort(delegate(SheetItem a, SheetItem b)
-                {
-                    int c = PaperArea(a).CompareTo(PaperArea(b));
-                    if (c!= 0) return c;
-                    return string.Compare(PaperDisplay(a), PaperDisplay(b), StringComparison.OrdinalIgnoreCase);
-                });
-            }
-            else
-            {
-                _items.Sort(delegate(SheetItem a, SheetItem b) { return a.Seq.CompareTo(b.Seq);});
-            }
+            SortItemsBy(mode);
+            RenumberIndex();
             RefreshGrid();
             foreach (SheetItem s in sel)
             {
@@ -828,25 +874,70 @@ namespace MPlot
             }
         }
 
-        /// <summary>双击列头快速排序：图号/图名列头 → 同步顶部「排序」下拉并重排；
-        /// 文件名列头 → 直接按文件主干数字感知排序（下拉里没有这项，故单独处理）。
-        /// 纸张/比例列头不参与双击排序：它们的「单击」已用于统一修改，双击会先触发单击导致动作叠加。</summary>
+        /// <summary>真正重排 _items（不改网格、不改选中）。mode：0 默认 1 图号 2 图名 3 纸张 4 文件名。</summary>
+        private void SortItemsBy(int mode)
+        {
+            if (mode == 1)
+            {
+                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.DrawNo ?? "");
+                _items.Clear(); _items.AddRange(sorted);
+            }
+            else if (mode == 2)
+            {
+                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.Title ?? "");
+                _items.Clear(); _items.AddRange(sorted);
+            }
+            else if (mode == 3)
+            {
+                _items.Sort(delegate(SheetItem a, SheetItem b)
+                {
+                    int c = PaperArea(a).CompareTo(PaperArea(b));
+                    if (c != 0) return c;
+                    return string.Compare(PaperDisplay(a), PaperDisplay(b), StringComparison.OrdinalIgnoreCase);
+                });
+            }
+            else if (mode == 4)
+            {
+                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.FileStem ?? "");
+                _items.Clear(); _items.AddRange(sorted);
+            }
+            else
+            {
+                _items.Sort(delegate(SheetItem a, SheetItem b) { return a.Seq.CompareTo(b.Seq); });
+            }
+        }
+
+        /// <summary>
+        /// 点列头排序（唯一允许的排序入口）。
+        /// ★ P0-7：只能改 _items 再 RefreshGrid；网格内置排序必须全程关闭（SortMode=NotSortable）。
+        /// 同值重选也要生效：旧实现靠 _sort.SelectedIndex 触发 SelectedIndexChanged，
+        /// 已经选中的项再点一次不会触发，等于没反应（审计 P2）。
+        /// </summary>
         private void SortByColumn(int columnIndex)
         {
             if (_items.Count <= 1) return;
-            if (columnIndex == C_DN) { _sort.SelectedIndex = 1; return; }      // 触发 SelectedIndexChanged → SortList
-            if (columnIndex == C_TITLE) { _sort.SelectedIndex = 2; return; }
-            if (columnIndex == C_FILE)
+            int mode;
+            if (columnIndex == C_DN) mode = 1;
+            else if (columnIndex == C_TITLE) mode = 2;
+            else if (columnIndex == C_PAPER) mode = 3;
+            else if (columnIndex == C_FILE) mode = 4;
+            else return;   // 序号/预览/版次/状态/方向/删除列不排序
+
+            List<SheetItem> sel = SelectedItems();
+            SortItemsBy(mode);
+            RenumberIndex();
+            // 同步顶部下拉显示（不依赖它的 SelectedIndexChanged）
+            if (_sort != null && _sort.SelectedIndex != mode && mode <= 3)
             {
-                List<SheetItem> sel = SelectedItems();
-                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.FileStem ?? "");
-                _items.Clear(); _items.AddRange(sorted);
-                RefreshGrid();
-                foreach (SheetItem s in sel)
-                {
-                    int idx = _items.IndexOf(s);
-                    if (idx >= 0 && idx < _grid.Rows.Count) _grid.Rows[idx].Selected = true;
-                }
+                _sort.SelectedIndexChanged -= _sortHandler;
+                _sort.SelectedIndex = mode;
+                _sort.SelectedIndexChanged += _sortHandler;
+            }
+            RefreshGrid();
+            foreach (SheetItem s in sel)
+            {
+                int idx = _items.IndexOf(s);
+                if (idx >= 0 && idx < _grid.Rows.Count) _grid.Rows[idx].Selected = true;
             }
         }
 
@@ -1147,6 +1238,17 @@ namespace MPlot
             try { _grid.EndEdit();} catch {}
             for (int i = 0; i < _items.Count; i++) SyncRow(i);
             if (_items.Count == 0) { Ui.Warn("清单为空，没有可导出的图纸"); return;}
+            // ★ 全部被标记为「跳过」时有效张数为 0：旧实现仍会确认导出 0 张，
+            //   合并选项还会写回配置（审计 P1）。这里直接拦截。
+            int valid = 0;
+            foreach (SheetItem s in _items) if (s.Status != SheetStatus.Skipped) valid++;
+            if (valid == 0)
+            {
+                Ui.Warn("清单里 " + _items.Count + " 张全部处于「已跳过」状态，没有可导出的图纸。\r\n"
+                      + "请先在导出前检查里改成「覆盖」或「另存为」，或补填文件名后再导出。");
+                return;
+            }
+            RenumberIndex();   // 序号必须与导出顺序一致
             if (!RunPreflightFlow()) return; // 用户选择回清单修改，或检查未通过
             Confirmed = true;
             // 红框/大数字只是核对用的辅助标记，确认导出后先擦掉，绝不让它混进 PDF

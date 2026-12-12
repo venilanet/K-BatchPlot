@@ -848,8 +848,8 @@ def check_round5():
         checks.append("批量设置纸张后同步重算文件名（纸张列与文件名一起变）")
     else:
         issues.append("批量纸张回退：ApplyPaperToSelected 未重算 FileStem，文件名会留旧的 _自定义")
-    if 'pt == "自定义"' in body and "_items[i].WidthMm" in body:
-        checks.append("批量设纸张选「自定义」时保留本行实测尺寸，不重置成 841×594")
+    if 'pt == "自定义"' in body and ("MakeCustomPaper" in body or "_items[i].WidthMm" in body):
+        checks.append("批量设纸张选「自定义」时按比例还原真实纸张尺寸，不重置成 841×594")
     else:
         issues.append("批量纸张回退：ApplyPaperToSelected 选自定义时未保留本行实测尺寸")
 
@@ -892,7 +892,8 @@ def check_round5():
         checks.append("Scan 武装文字缓存")
     else:
         issues.append("卡顿回退：Scan 未武装文字缓存")
-    if "defCache" in acad and "FrameExtents(br, tr, defCache)" in scanner and "FrameExtents(br, tr, defCache)" in picker:
+    if "defCache" in acad and "FrameExtentsEx(br, tr, defCache)" in scanner \
+            and "FrameExtentsEx(br, tr, defCache)" in picker:
         checks.append("定义包围盒缓存：同一图框定义同批只算一次（Scan + 点选都用）")
     else:
         issues.append("卡顿回退：FrameExtents 未按块定义缓存，同一图框每张都重算定义")
@@ -900,7 +901,7 @@ def check_round5():
         checks.append("矩形兜底只在没有块图框时才跑（有块图时不全图扫多段线）")
     else:
         issues.append("卡顿回退：矩形兜底未跳过，块图存在时仍全图扫矩形")
-    if "InAnyRegion" in scanner and "Scan(db, lib, cfg, regions)" in scanner:
+    if "OverlapsAnyRegion" in scanner and "Scan(db, lib, cfg, regions)" in scanner:
         checks.append("框选预过滤：框外图框在算包围盒、读文字之前就跳过")
     else:
         issues.append("卡顿回退：Scan 未做框选预过滤（仍全图扫完再筛）")
@@ -1134,11 +1135,11 @@ def check_round8():
         checks.append("区域/锚点细化已抽成 Scan 与点选共用的 ApplyRegionAnchor")
     else:
         issues.append("第八轮回退：ApplyRegionAnchor 共用方法缺失")
-    if "ApplyRegionAnchor(fc, wcs, meta, dnAnchorManual, ttAnchorManual)" in scanner:
-        checks.append("Scan 调用共用细化（相对坐标，与比例无关）")
+    if "ApplyRegionAnchor(fc, geom, meta, dnAnchorManual, ttAnchorManual)" in scanner:
+        checks.append("Scan 调用共用细化（块局部坐标，与比例无关）")
     else:
         issues.append("第八轮回退：Scan 未调用共用细化")
-    if "FrameScanner.ApplyRegionAnchor(fc, wcs, meta" in picker:
+    if "FrameScanner.ApplyRegionAnchor(fc, geom, meta" in picker:
         checks.append("点选图框调用共用细化（框选的范围不再白框）")
     else:
         issues.append("第八轮回退：点选路径不调用区域/锚点细化，框选范围仍无效")
@@ -1398,10 +1399,10 @@ def check_round12():
         checks.append("图面编号用 AutoCAD 2014 真实 API 画红框+居中大数字")
     else:
         issues.append("第十二轮回退：图面编号未用真实 CAD 实体绘制（Polyline/MText/居中/红色缺一）")
-    if "IsPlottable = false" in ov:
-        checks.append("编号专用图层设为不打印，忘记清也不会混进 PDF")
+    if "IsPlottable = false" in ov or "AddTransient" in ov:
+        checks.append("编号不混进 PDF（Transient 不写库，或专用图层设为不打印）")
     else:
-        issues.append("第十二轮回退：编号图层没设不打印，有混进 PDF 的风险")
+        issues.append("第十二轮回退：编号图层没设不打印、也没走 Transient，有混进 PDF 的风险")
     if "public static void Clear()" in ov and "e.Erase()" in ov:
         checks.append("编号可整批擦除，且不碰用户图形")
     else:
@@ -1513,20 +1514,153 @@ def check_round14():
             issues.append("第十四轮回退：" + label + "底部又用 AutoSize+RightToLeft 嵌套（按钮会消失）")
 
     # ③ 图面红框
-    if "GetModelSpace" in overlay and "BlockTableRecord.ModelSpace" in overlay:
-        checks.append("图面编号画进模型空间（停在布局标签也能看到）")
+    # 2026-12-12 审计 P0-4：编号改 Transient Graphics（不写数据库），不再需要「画进模型空间」
+    # 与「强制重开图层」——临时图元不落库，不存在图层被关/冻结看不到的问题。
+    # 规则改为：必须走 Transient，且绝不能再 AppendEntity 写库。
+    if "AddTransient" in overlay and "TransientDrawingMode.Main" in overlay:
+        checks.append("图面编号走 Transient Graphics（不写数据库，布局下也可见、不污染图纸）")
     else:
-        issues.append("第十四轮回退：图面编号又画到 CurrentSpaceId（布局下看不到红框）")
+        issues.append("第十四轮回退：图面编号没走 Transient Graphics（AddTransient / TransientDrawingMode.Main 缺一）")
+    # 只认真正的调用语句（行内不含 // 注释、且形如 .AppendEntity( ），
+    # 文档注释里回顾旧实现时提到的 AppendEntity 不算。
+    ov_code = "\n".join(l.split("//")[0] for l in overlay.splitlines())
+    if re.search(r"\.AppendEntity\s*\(", ov_code):
+        issues.append("第十四轮回退：图面编号又用 AppendEntity 写进数据库（会污染扫描、取消残留、保存进 DWG）")
+    else:
+        checks.append("图面编号不再 AppendEntity 写库（不污染图纸、取消/关窗/Esc 无残留）")
 
     if "doc.Editor.Regen()" in overlay and "AcCore.UpdateScreen()" in overlay:
         checks.append("编号画完强制 Regen + UpdateScreen（当场可见，不用等下一次视图操作）")
     else:
         issues.append("第十四轮回退：编号画完不刷新屏幕（事务提交了但图上不显示）")
 
-    if "old.IsOff = false" in overlay and "old.IsFrozen = false" in overlay:
-        checks.append("复用已存在的编号图层时强制打开/解冻/解锁（不会画了看不见）")
+    if "EraseTransient" in overlay and "Dispose" in overlay:
+        checks.append("清除编号时先 EraseTransient 再 Dispose（不留显示层残影、不泄漏）")
     else:
-        issues.append("第十四轮回退：复用编号图层时不重开（图层被关/冻结后编号不可见）")
+        issues.append("第十四轮回退：清除编号没走 EraseTransient + Dispose（残影或内存泄漏）")
+    return checks, issues
+
+
+def check_round15():
+    """2026-12-12 审计第一批「不再打错图」：
+    P0-5 动态块外框（求值定义 + 可见性过滤 + 共用异常判定）、
+    P0-6 旋转/镜像锚点（块局部坐标 + BlockTransform，录入逆变换，文字分空间）、
+    P0-7 列头排序不再隐式改数据、P0-8 自定义纸张按比例还原、
+    P0-10 吸附只许变大 / 选纸不交换宽高 / 介质缺失判失败 / 纵向二选一写死、
+    P0-15 Esc 真取消。grep 级别。"""
+    checks, issues = [], []
+    util = read("src/AcadUtil.cs")
+    scanner = read("src/FrameScanner.cs")
+    picker = read("src/BlockPicker.cs")
+    matcher = read("src/PaperMatcher.cs")
+    engine = read("src/BatchEngine.cs")
+    models = read("src/Models.cs")
+    libform = read("src/UI/FrameLibraryForm.cs")
+    attr = read("src/AttrReader.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    commands = read("src/Commands.cs")
+    plotter = read("src/Plotter.cs")
+
+    # ---- P0-5 动态块外框 ----
+    if "EvaluatedDefinitionId" in util and "DynamicBlockTableRecord" in util:
+        checks.append("P0-5：外框取求值后的匿名定义（动态块隐藏状态不再被计入）")
+    else:
+        issues.append("第十五轮回退：外框又用 DynamicBlockTableRecord 原始定义（隐藏状态会让外框失真）")
+    if "IsEntityDisplayed" in util and "IsOff" in util and "IsFrozen" in util:
+        checks.append("P0-5：外框与文字都过滤不可见 / 图层关闭 / 冻结实体")
+    else:
+        issues.append("第十五轮回退：没有按可见性过滤实体（隐藏实体被算进外框）")
+    if "IsFrameBoundaryAbnormal" in util and "IsFrameBoundaryAbnormal" in scanner \
+            and "IsFrameBoundaryAbnormal" in picker:
+        checks.append("P0-5：Scan 与点选共用同一套外框异常判定")
+    else:
+        issues.append("第十五轮回退：Scan / 点选的外框异常判定又各写一套（或点选不再判定）")
+    if "IsBoundaryAbnormal" in picker:
+        issues.append("第十五轮回退：点选路径还留着旧的「面积 > 2 倍」判定（与 Scan 不一致）")
+    else:
+        checks.append("P0-5：点选路径旧的「面积 > 2 倍」判定已删除")
+
+    # ---- P0-6 旋转 / 镜像锚点 ----
+    if "class FrameGeom" in scanner and "WcsToLocalNorm" in scanner and "LocalNormToWcs" in scanner:
+        checks.append("P0-6：锚点/区域走块局部坐标 + BlockTransform 正逆变换")
+    else:
+        issues.append("第十五轮回退：锚点换算又退回轴对齐包围盒（旋转/镜像图框必错）")
+    if "AnchorSpace" in models and "AnchorSpace" in scanner:
+        checks.append("P0-6：FrameEntry 带 AnchorSpace，旧语义锚点在旋转/镜像图框上主动放弃")
+    else:
+        issues.append("第十五轮回退：没有 AnchorSpace 语义标记，旧锚点会在旋转图框上读出错图号")
+    if "TryToLocalNorm" in libform and "AnchorSpace = (HasDn" in libform:
+        checks.append("P0-6：图框库录入侧用逆变换存块局部坐标，并写回 AnchorSpace")
+    else:
+        issues.append("第十五轮回退：图框库录入侧没用逆变换（存进去的锚点在旋转图框上失效）")
+    if "Math.Abs(s.X)" in util and "Math.Abs(s.Y)" in util:
+        checks.append("P0-6：插入比例取绝对值（镜像负比例不再被改成 1）")
+    else:
+        issues.append("第十五轮回退：插入比例没取绝对值（镜像图框纸张算错）")
+    if "SetScanSpace" in attr and "SetScanSpace" in scanner and "SetScanSpace" in picker:
+        checks.append("P0-6：文字扫描按图框所在空间隔离（模型/布局不再混读）")
+    else:
+        issues.append("第十五轮回退：文字扫描又变回模型 + 全部布局混扫（跨空间读出错图号）")
+    if "AttributeDefinition" in attr and "IsEntityDisplayed" in attr:
+        checks.append("P0-6：块定义遍历跳过 AttributeDefinition、过滤不可见实体")
+    else:
+        issues.append("第十五轮回退：块定义遍历又读 AttributeDefinition 默认值 / 不过滤可见性")
+
+    # ---- P0-7 列头排序 ----
+    if "NotSortable" in fbform and "CellMouseDown" in fbform:
+        checks.append("P0-7：列头排序不再隐式批量改数据，右键删行只认左键")
+    else:
+        issues.append("第十五轮回退：列头排序又会隐式批量改数据 / 右键点删行")
+
+    # ---- P0-8 自定义纸张 ----
+    if "MakeCustomPaper" in fbform:
+        checks.append("P0-8：自定义纸张按「模型尺寸 ÷ 有效比例分母」还原（不再拿模型尺寸当纸）")
+    else:
+        issues.append("第十五轮回退：自定义纸张又直接用模型尺寸（A0 选自定义会变成 1:1）")
+
+    # ---- P0-10 吸附 / 选纸 / 纵向 ----
+    if "SnapDenominator" in matcher and "if (c < r) continue;" in matcher:
+        checks.append("P0-10：比例吸附只许分母变大，且吸附后校验不超出可用幅面（不再裁边）")
+    else:
+        issues.append("第十五轮回退：比例吸附又允许分母变小（会裁边）")
+    if "s.Rotated ? p.HeightMm : p.WidthMm" in engine or "s.Rotated ? p.WidthMm : p.HeightMm" in engine:
+        issues.append("第十五轮回退：选纸又随 Rotated 交换宽高（有纵向介质时转两次 / 只有横向时跳级）")
+    else:
+        checks.append("P0-10：选纸不随旋转交换宽高，纵向图框只靠 PlotRotation（方向二选一写死）")
+    if "Rotated90 = s.Rotated" in engine:
+        issues.append("第十五轮回退：旋转标志又吃扫描时存下的旧值（清单改纸张后不跟着变）")
+    else:
+        checks.append("P0-10：旋转标志按当前纸张/宽高比/开关现算")
+    if "MediaMissing" in engine and "MediaMissing" in plotter:
+        checks.append("P0-10：介质缺失判该张失败（不再退回设备默认纸把整图裁掉还报成功）")
+    else:
+        issues.append("第十五轮回退：介质缺失又静默退回设备默认纸")
+    if "MediaDeviationMm" in engine and "MatchDetailed" in matcher:
+        checks.append("P0-10：选纸偏差 >2mm / 跳级进 Warnings 并在结果窗提示")
+    else:
+        issues.append("第十五轮回退：选纸跳级又只写日志，用户看不到")
+    if "IsFullBleed" in matcher:
+        checks.append("P0-10：同尺寸优先 full_bleed 介质（避免边线落进不可打印区）")
+    else:
+        issues.append("第十五轮回退：选纸不再优先 full_bleed 介质")
+    if "paperW = rotated ? cfg.Paper.HeightMm" in matcher:
+        issues.append("第十五轮回退：留白比例又交换纸张宽高（与实际介质方向不一致）")
+    else:
+        checks.append("P0-10：留白比例的纸张宽高不随旋转交换（与实际选中的介质方向一致）")
+
+    # ---- P0-15 Esc 真取消 ----
+    if "PickRegionsStatus" in util and "Cancelled" in util:
+        checks.append("P0-15：框选区分 Completed / Cancelled / EmptyFullScan")
+    else:
+        issues.append("第十五轮回退：框选不再区分 Esc 与回车（Esc 又被当成结束）")
+    if "PickRegionsWcsEx" in util and "PickRegionsWcsEx" in commands:
+        checks.append("P0-15：Esc = 整批取消并清编号/高亮；回车才是全图扫描")
+    else:
+        issues.append("第十五轮回退：Esc 没有走取消分支（会反全图扫描）")
+    if "tableCancelled" in commands:
+        checks.append("P0-15：表格插入点 Esc 同样取消导出（不再落原点继续）")
+    else:
+        issues.append("第十五轮回退：表格插入点 Esc 又落原点继续导出")
     return checks, issues
 
 
@@ -1765,7 +1899,14 @@ def main():
     for i in r14_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or st_issues)
+    print("\n--- 第十五轮防回退自检（审计第一批 P0：不再打错图）---")
+    r15_checks, r15_issues = check_round15()
+    for c in r15_checks:
+        print("  " + c)
+    for i in r15_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助）")

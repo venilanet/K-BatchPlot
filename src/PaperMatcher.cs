@@ -27,6 +27,10 @@ namespace MPlot
         public bool Rotated { get; set; }
         public double ScaleDenominator { get; set; }
         public string Note { get; set; }
+        /// <summary>选中介质与标称需求的最大单边偏差（mm）。>2mm 说明选纸跳级或介质不匹配，需提示用户。</summary>
+        public double DeviationMm { get; set; }
+        /// <summary>是否跳级选了更大的纸（PC3 里没有能装下需求尺寸的介质）。</summary>
+        public bool Oversized { get; set; }
     }
 
     /// <summary>
@@ -144,6 +148,27 @@ namespace MPlot
         /// </summary>
         public static MediaInfo Match(string device, double needWMm, double needHMm, bool allowRotate, double pad)
         {
+            MediaChoice c = MatchDetailed(device, needWMm, needHMm, allowRotate, pad);
+            return c == null ? null : c.Media;
+        }
+
+        /// <summary>canonical 介质名里带 full_bleed 的是「无边距」介质，优先选它（P0-10）。</summary>
+        public static bool IsFullBleed(MediaInfo m)
+        {
+            if (m == null || string.IsNullOrEmpty(m.CanonicalName)) return false;
+            return m.CanonicalName.IndexOf("full_bleed", StringComparison.OrdinalIgnoreCase) >= 0
+                || m.CanonicalName.IndexOf("fullbleed", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Match 的完整版：同时返回偏差与是否跳级，供 BuildRequest 决定「进 Warnings」还是「判失败」。
+        /// ★ P0-10 两处修正：
+        ///   ① 同尺寸优先 full_bleed 介质——普通介质可打印边距常 >2mm，图框边线会落进不可打印区被裁；
+        ///   ② 装不下时不再只写日志：把跳级事实与偏差带回调用方，偏差 >2mm 必须提示用户。
+        /// </summary>
+        public static MediaChoice MatchDetailed(string device, double needWMm, double needHMm,
+                                                bool allowRotate, double pad)
+        {
             List<MediaInfo> all = ListMedia(device);
             if (all.Count == 0) return null;
 
@@ -162,15 +187,63 @@ namespace MPlot
             MediaInfo fit = candidates
                 .Where(m => m.WidthMm >= nw && m.HeightMm >= nh)
                 .OrderBy(m => (m.WidthMm - nw) + (m.HeightMm - nh))
+                .ThenBy(m => IsFullBleed(m) ? 0 : 1)          // ★ 同尺寸优先 full_bleed
                 .ThenBy(m => m.WidthMm * m.HeightMm)
                 .FirstOrDefault();
-            if (fit != null) return fit;
+            if (fit != null)
+            {
+                MediaChoice ok = new MediaChoice();
+                ok.Media = fit;
+                ok.Oversized = false;
+                ok.DeviationMm = Math.Max(Math.Abs(fit.WidthMm - needWMm), Math.Abs(fit.HeightMm - needHMm));
+                ok.Note = "";
+                return ok;
+            }
 
-            // 装不下：取面积最接近且尽量大的一张，并在日志里明确说明会留白/缩放
+            // 装不下：取面积最接近且尽量大的一张，并明确报告跳级与偏差（不再静默）
             MediaInfo largest = candidates.OrderByDescending(m => m.WidthMm * m.HeightMm).FirstOrDefault();
-            Logger.Warn(string.Format("PC3 里没有能容纳 {0:0.#}×{1:0.#}mm 的纸张，改用最大纸张 {2}；建议给该 PC3 添加自定义图纸尺寸。",
-                needWMm, needHMm, largest == null ? "(无)" : largest.CanonicalName));
-            return largest;
+            if (largest == null) return null;
+            MediaChoice over = new MediaChoice();
+            over.Media = largest;
+            over.Oversized = true;
+            over.DeviationMm = Math.Max(Math.Abs(largest.WidthMm - needWMm), Math.Abs(largest.HeightMm - needHMm));
+            over.Note = string.Format("PC3 里没有能容纳 {0:0.#}×{1:0.#}mm 的纸张，改用最大纸张 {2}；建议给该 PC3 添加自定义图纸尺寸。",
+                needWMm, needHMm, largest.CanonicalName);
+            Logger.Warn(over.Note);
+            return over;
+        }
+
+        /// <summary>
+        /// 吸附常见出图比例（P0-10）。
+        /// ★ 旧实现容差 1.5% 且可上可下：A1 短边留白因子只有约 0.68%，实测 101.4 吸附到 100
+        ///   后分母偏小、内容高约 598mm > A1 纸高 594mm，上下各裁约 2mm——直接裁边。
+        /// 现在两条硬规则：
+        ///   ① 只许吸附到「更大的分母」（内容只会更小，绝不超出纸张）；
+        ///   ② 容差收到 0.3%，并且吸附后校验「打印尺寸 ≤ 纸张 − 2×留白」，不满足就退回原值。
+        /// </summary>
+        private static double SnapDenominator(double r, double maxContentW, double maxContentH,
+                                              double paperW, double paperH, double marginMm)
+        {
+            if (r <= 0) return 1;
+            double[] common = { 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50,
+                                75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 1000, 1500, 2000, 5000 };
+            const double Tol = 0.003;   // 0.3%，远小于 A1 短边 0.68% 的留白余量
+            double best = r, bestDiff = double.MaxValue;
+            foreach (double c in common)
+            {
+                if (c < r) continue;                       // 规则①：只许变大
+                if (Math.Abs(r - c) / c >= Tol) continue;  // 规则②：容差 0.3%
+                // 吸附后校验：内容打印尺寸必须落在「纸张 − 2×留白」之内
+                if (paperW > 0 && paperH > 0)
+                {
+                    double availW = paperW - 2 * marginMm, availH = paperH - 2 * marginMm;
+                    if (availW <= 0 || availH <= 0) continue;
+                    if (maxContentW / c > availW + 1e-6 || maxContentH / c > availH + 1e-6) continue;
+                }
+                double d = c - r;
+                if (d < bestDiff) { bestDiff = d; best = c; }
+            }
+            return Math.Round(best, 4);
         }
 
         /// <summary>
@@ -191,27 +264,26 @@ namespace MPlot
             double r = Math.Max(rx, ry);        // 取较保守的一个，保证四周都能装下
             if (r < 0.01) r = 1;
 
-            // 吸附到常见出图比例，避免 1:97.31 这种因为图框画得不够精确产生的怪值
-            double[] common = { 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50,
-                                75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 1000, 1500, 2000, 5000 };
-            foreach (double c in common)
-                if (Math.Abs(r - c) / c < 0.015) return c;
-            return Math.Round(r, 4);
+            // 吸附到常见出图比例（只许变大 + 校验不超纸，见 SnapDenominator）
+            return SnapDenominator(r, modelW, modelH, paperW, paperH, 0);
         }
 
         /// <summary>
         /// 「四边留白」专用比例分母：纸张保持标称尺寸不变，把内容按比例缩小，
         /// 使图框四周在纸上各留 marginMm。避免传统做法「外扩打印窗口」导致纸张跳级、白边巨大。
         /// 公式：可用幅面 = 标称纸张 - 2×留白；比例 = 图框实际尺寸 ÷ 可用幅面。
-        /// 与 ComputeScaleDenominator 一样吸附常见比例，避免 1:97.3 这种怪值。
+        /// ★ 吸附同样遵守「只许变大 + 打印尺寸不超过可用幅面」，否则会裁掉留白甚至裁边。
+        /// ★ P0-10：纸张宽高**不随 rotated 交换**——选纸一律按标称宽高挑横向介质，
+        ///   纵向图框靠 PlotRotation 旋转 90° 装进同一张横向纸（见 BatchEngine.BuildRequest）。
+        ///   旧实现在这里交换纸张宽高，与实际选中的介质方向不一致，留白与吸附校验都会算错。
         /// </summary>
         public static double ComputeScaleDenominatorWithMargin(double bboxWMm, double bboxHMm,
                                                                FrameEntry cfg, bool rotated, double marginMm)
         {
             double baseDen = ComputeScaleDenominator(bboxWMm, bboxHMm, cfg, rotated);
             if (cfg == null || cfg.Paper == null || marginMm <= 0) return baseDen;
-            double paperW = rotated ? cfg.Paper.HeightMm : cfg.Paper.WidthMm;
-            double paperH = rotated ? cfg.Paper.WidthMm : cfg.Paper.HeightMm;
+            double paperW = cfg.Paper.WidthMm;
+            double paperH = cfg.Paper.HeightMm;
             if (paperW <= 2 * marginMm || paperH <= 2 * marginMm) return baseDen;
 
             // 内容必须缩到 (纸张-2margin) 内：在原有比例基础上再放大 纸张/(纸张-2margin) 倍
@@ -220,12 +292,9 @@ namespace MPlot
             double den = baseDen * Math.Max(fx, fy);
             if (den < 0.01) den = 1;
 
-            // 只有接近标准比例时才吸附；留白本来就会产生零点几的非标偏差，不强吸附到整数
-            double[] common = { 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50,
-                                75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 1000, 1500, 2000, 5000 };
-            foreach (double c in common)
-                if (Math.Abs(den - c) / c < 0.004) return c;
-            return Math.Round(den, 4);
+            double modelW = rotated ? bboxHMm : bboxWMm;
+            double modelH = rotated ? bboxWMm : bboxHMm;
+            return SnapDenominator(den, modelW, modelH, paperW, paperH, marginMm);
         }
 
         /// <summary>给设置面板用：把库里登记的纸张转成 PC3 里可用的 canonical 名。</summary>

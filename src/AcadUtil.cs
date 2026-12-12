@@ -198,20 +198,45 @@ namespace MPlot
             }
         }
 
-        /// <summary>块参照的插入比例（X/Y）。同一图框常以 1:100、1:150 插入，实测尺寸是纸张 × 比例；
-        /// 纸张识别必须先除以插入比例还原，否则 A1 会被认成 84100mm 的自定义纸。取不到/非法时返回 1。</summary>
+        /// <summary>块参照的插入比例（X/Y，取绝对值）。同一图框常以 1:100、1:150 插入，实测尺寸是纸张 × 比例；
+        /// 纸张识别必须先除以插入比例还原，否则 A1 会被认成 84100mm 的自定义纸。取不到/非法时返回 1。
+        /// ★ 镜像块的比例是负数：旧代码把负值直接改成 1，镜像图框的纸张会被算成 84100mm 这种离谱值
+        ///   （2026-12-12 审计 P0-6）。纸张还原只关心倍率，必须取绝对值；
+        ///   方向（旋转/镜像）由 BlockTransform 负责，不要用比例符号去推断。</summary>
         public static Scale3d InsertionScale(BlockReference br)
         {
             if (br == null) return new Scale3d(1, 1, 1);
             try
             {
                 Scale3d s = br.ScaleFactors;
-                double x = s.X, y = s.Y;
+                double x = Math.Abs(s.X), y = Math.Abs(s.Y);
                 if (x <= 0 || double.IsNaN(x) || double.IsInfinity(x)) x = 1;
                 if (y <= 0 || double.IsNaN(y) || double.IsInfinity(y)) y = 1;
                 return new Scale3d(x, y, 1);
             }
             catch { return new Scale3d(1, 1, 1); }
+        }
+
+        /// <summary>
+        /// 块参照是否带旋转或镜像（锚点换算必须走 BlockTransform，不能用轴对齐包围盒近似）。
+        /// 旋转角不是 0/90/180/270 的整数倍，或 X/Y 比例为负（镜像）时返回 true。
+        /// </summary>
+        public static bool IsRotatedOrMirrored(BlockReference br)
+        {
+            if (br == null) return false;
+            try
+            {
+                Scale3d s = br.ScaleFactors;
+                if (s.X < 0 || s.Y < 0) return true;
+                double rot = br.Rotation;
+                double quarter = Math.PI / 2.0;
+                double k = rot / quarter;
+                if (Math.Abs(k - Math.Round(k)) > 1e-6) return true;   // 非 90° 整数倍
+                long q = (long)Math.Round(k) % 4;
+                if (q != 0) return true;                                // 90/180/270 也会让锚点换角
+            }
+            catch { }
+            return false;
         }
         #endregion
 
@@ -247,6 +272,64 @@ namespace MPlot
         }
 
         /// <summary>
+        /// 动态块的「当前求值后的定义」。★ 这是 P0-5 的核心：
+        /// br.BlockTableRecord 指向的是按当前可见性状态求值出来的匿名定义（*U123），
+        /// 只含当前真正显示的实体；br.DynamicBlockTableRecord 指向的是原始定义，
+        /// 含所有可见性状态下的实体（A1/A3 两种外框都在里面）。
+        /// 旧代码对动态块一律取 DynamicBlockTableRecord，当前显示 A3、定义里还有 A1 外框，
+        /// 窗口被撑大、纸张认错、锚点偏移——直接违反「外框标准、绝不外扩」。
+        /// 块名仍然用 DynamicBlockTableRecord（EffectiveBlockName），几何必须用 BlockTableRecord。
+        /// </summary>
+        public static ObjectId EvaluatedDefinitionId(BlockReference br)
+        {
+            if (br == null) return ObjectId.Null;
+            try
+            {
+                // 非动态块两者相同；动态块必须用 BlockTableRecord（求值后的匿名定义）
+                return br.BlockTableRecord;
+            }
+            catch { return ObjectId.Null; }
+        }
+
+        /// <summary>
+        /// 实体当前是否真正参与显示：自身 Visible + 所在图层未关闭/未冻结。
+        /// 块定义遍历时必须按这个过滤，否则动态块里被隐藏的另一种可见性状态、
+        /// 关闭图层上的辅助线都会把外框撑大。
+        /// </summary>
+        public static bool IsEntityDisplayed(Entity e, Transaction tr)
+        {
+            if (e == null) return false;
+            try { if (!e.Visible) return false; } catch { }
+            try
+            {
+                ObjectId lid = e.LayerId;
+                if (lid.IsNull) return true;
+                LayerTableRecord ltr = tr.GetObject(lid, OpenMode.ForRead) as LayerTableRecord;
+                if (ltr == null) return true;
+                if (ltr.IsOff || ltr.IsFrozen) return false;
+            }
+            catch { }
+            return true;
+        }
+
+        /// <summary>
+        /// 图框外框范围的来源与完整性（P0-5：Scan 与点选共用同一套异常判定）。
+        /// Source：Definition=块定义几何×块变换（准）；Reference=退回参照自身 extents（可能含属性文字，偏大）。
+        /// </summary>
+        public sealed class FrameExtentsInfo
+        {
+            public Extents3d Extents;
+            /// <summary>来源：true=块定义法；false=退回参照 extents。</summary>
+            public bool FromDefinition;
+            /// <summary>定义法是否完整（所有实体都取到了范围，没有因异常被跳过）。</summary>
+            public bool Complete;
+            /// <summary>定义遍历时因不可见/关闭/冻结被跳过的实体数（>0 说明外框可能偏小，需提示）。</summary>
+            public int SkippedHidden;
+            /// <summary>定义遍历时取不到范围（天正代理对象等）被跳过的实体数。</summary>
+            public int SkippedFailed;
+        }
+
+        /// <summary>
         /// 图框外框范围。优先用「块定义几何 × 块变换」而不是 BlockReference.GeometricExtents：
         /// 后者会把属性文字（会签栏、外部附注）算进去，导致打印窗口偏大、图框被缩放。
         /// 块定义法失败（天正自定义对象、xref、代理）时退回参照自身的 extents。
@@ -260,10 +343,21 @@ namespace MPlot
 
         public static Extents3d? FrameExtents(BlockReference br, Transaction tr, Dictionary<ObjectId, Extents3d> defCache)
         {
+            FrameExtentsInfo info = FrameExtentsEx(br, tr, defCache);
+            if (info == null) return null;
+            return info.Extents;
+        }
+
+        /// <summary>FrameExtents 的完整版：同时返回来源与完整性，供 Scan / 点选做异常判定。</summary>
+        public static FrameExtentsInfo FrameExtentsEx(BlockReference br, Transaction tr,
+                                                       Dictionary<ObjectId, Extents3d> defCache)
+        {
             if (br == null || tr == null) return null;
+            FrameExtentsInfo info = new FrameExtentsInfo();
             try
             {
-                ObjectId defId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+                // ★ 动态块必须用「求值后的匿名定义」，不能用 DynamicBlockTableRecord（原始定义）
+                ObjectId defId = EvaluatedDefinitionId(br);
                 if (!defId.IsNull)
                 {
                     BlockTableRecord def = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
@@ -271,7 +365,8 @@ namespace MPlot
                     {
                         Extents3d local = new Extents3d();
                         bool haveLocal = false;
-                        if (defCache != null && defCache.TryGetValue(defId, out local)) haveLocal = true;
+                        bool cached = false;
+                        if (defCache != null && defCache.TryGetValue(defId, out local)) { haveLocal = true; cached = true; }
                         else
                         {
                             double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
@@ -279,9 +374,13 @@ namespace MPlot
                             foreach (ObjectId id in def)
                             {
                                 Entity e = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                                if (e == null || e is AttributeDefinition) continue;   // 属性定义不计入外框
+                                if (e == null) continue;
+                                if (e is AttributeDefinition) continue;   // 属性定义不计入外框
+                                // ★ 隐藏/关闭/冻结的实体不计入外框：动态块里另一种可见性状态的外框
+                                //   就在这里被挡掉（2026-12-12 审计 P0-5）。
+                                if (!IsEntityDisplayed(e, tr)) { info.SkippedHidden++; continue; }
                                 Extents3d? ex = TryExtents(e);
-                                if (ex == null) continue;
+                                if (ex == null) { info.SkippedFailed++; continue; }
                                 Extents3d v = ex.Value;
                                 minX = Math.Min(minX, v.MinPoint.X); minY = Math.Min(minY, v.MinPoint.Y);
                                 maxX = Math.Max(maxX, v.MaxPoint.X); maxY = Math.Max(maxY, v.MaxPoint.Y);
@@ -309,13 +408,57 @@ namespace MPlot
                                 bx = Math.Max(bx, p.X); by = Math.Max(by, p.Y);
                             }
                             // AutoCAD 2014 R19.1 实测：Extents3d 只有 (Point3d,Point3d) 与 () 两个构造，没有 6 参重载。
-                            return new Extents3d(new Point3d(ax, ay, 0), new Point3d(bx, by, 0));
+                            info.Extents = new Extents3d(new Point3d(ax, ay, 0), new Point3d(bx, by, 0));
+                            info.FromDefinition = true;
+                            // 缓存命中时跳过数无从统计，按「完整」处理（同一批里第一次已统计过）
+                            info.Complete = cached || info.SkippedFailed == 0;
+                            return info;
                         }
                     }
                 }
             }
             catch (Exception ex) { Logger.Verbose("块定义范围计算失败，改用参照范围：" + ex.Message); }
-            return TryExtents(br);
+            Extents3d? refEx = TryExtents(br);
+            if (!refEx.HasValue) return null;
+            info.Extents = refEx.Value;
+            info.FromDefinition = false;
+            info.Complete = false;
+            return info;
+        }
+
+        /// <summary>
+        /// 图框外框是否异常（P0-5：Scan 与点选共用同一套判定）。
+        /// 判据：① 定义法不完整；② 定义法与参照显示范围在「宽或高任一维度」上偏差超阈值。
+        /// 旧实现只在点选路径按「面积 > 2 倍」判，且 Scan 路径完全不核对——
+        /// 大图框套小图框（宽高同比例差 30%）面积只差 1.7 倍会被漏判。
+        /// 反方向（显示比定义大）是常态：属性文字在框外，不算异常。
+        /// </summary>
+        public static bool IsFrameBoundaryAbnormal(FrameExtentsInfo info, BlockReference br, out string reason)
+        {
+            reason = "";
+            if (info == null) { reason = "取不到图框范围"; return true; }
+            if (!info.FromDefinition) { reason = "块定义范围不可用，已退回参照显示范围（可能含属性文字，偏大）"; return true; }
+            if (info.SkippedFailed > 0) { reason = "块定义里有 " + info.SkippedFailed + " 个实体取不到范围（天正代理对象）"; return true; }
+            try
+            {
+                Extents3d? geo = TryExtents(br);
+                if (!geo.HasValue) return false;   // 显示范围取不到，无从核对，不标异常
+                double fw = info.Extents.MaxPoint.X - info.Extents.MinPoint.X;
+                double fh = info.Extents.MaxPoint.Y - info.Extents.MinPoint.Y;
+                double gw = geo.Value.MaxPoint.X - geo.Value.MinPoint.X;
+                double gh = geo.Value.MaxPoint.Y - geo.Value.MinPoint.Y;
+                if (gw <= 0 || gh <= 0 || fw <= 0 || fh <= 0) return false;
+                // 定义法比显示法大 = 有隐藏实体被算进来了（外框失真）
+                double rw = fw / gw, rh = fh / gh;
+                if (rw > 1.05 || rh > 1.05)
+                {
+                    reason = "块定义范围比图上显示范围大（宽×" + rw.ToString("0.00") + " 高×" + rh.ToString("0.00")
+                           + "），疑似动态块隐藏状态被计入，外框可能失真";
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         /// <summary>
@@ -445,18 +588,6 @@ namespace MPlot
             catch (Exception ex) { Logger.Verbose("视图缩放失败（不影响返回清单）：" + ex.Message); }
         }
 
-        /// <summary>让用户点一个插入点（生成 CAD 原生 TABLE 目录时用）。</summary>
-        public static Point3d? PickPoint(string prompt)
-        {
-            Editor ed = Ed;
-            if (ed == null) return null;
-            PromptPointOptions ppo = new PromptPointOptions("\n" + prompt);
-            ppo.AllowNone = true;
-            PromptPointResult r = ed.GetPoint(ppo);
-            if (r.Status == PromptStatus.OK) return r.Value;
-            return null;
-        }
-
         /// <summary>UCS(1) → WCS(0)：SelectCrossingWindow 要求 WCS 坐标，而 GetPoint 给的是 UCS。</summary>
         public static Point3d UcsToWcs(Point3d ucs)
         {
@@ -480,31 +611,96 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 在模型空间连续框选矩形范围，返回 WCS 的 Extents2d 列表。回车 / ESC 结束。
-        /// 手动框选批量打印、录入图框时点取区域都走这里。allowMany=false 时只取一个。
-        /// 第二角点回车/右键 = 放弃「当前这一个」继续框下一个（不再把前面已框的全部作废）。
+        /// 连续框选的结束方式。人类习惯全插件统一：Enter = 确认/结束，Esc = 取消。
+        /// EmptyFullScan = 用户一个范围都没框就直接回车（= 不框选，扫描全图）。
         /// </summary>
-        public static List<Extents2d> PickRegionsWcs(string firstPrompt, string nextPrompt, bool allowMany)
+        public enum PickRegionsStatus { Completed, Cancelled, EmptyFullScan }
+
+        public sealed class PickRegionsResult
         {
-            List<Extents2d> res = new List<Extents2d>();
+            public PickRegionsStatus Status;
+            public List<Extents2d> Regions = new List<Extents2d>();
+            public bool Cancelled { get { return Status == PickRegionsStatus.Cancelled; } }
+        }
+
+        /// <summary>
+        /// 在模型空间连续框选矩形范围，返回 WCS 的 Extents2d 列表。allowMany=false 时只取一个。
+        ///
+        /// ★ Esc / Enter 语义（2026-12-12 审计 P0-15，硬性要求）：
+        ///   · 第一角点 Esc        → Cancelled：整批取消，绝不能偷偷改成「扫描全图」
+        ///   · 第一角点 Enter      → 结束；一个都没框 = EmptyFullScan（不框选、扫全图）
+        ///   · 第二角点 Enter      → 放弃「当前这一个」，继续框下一个（前面已框的保留）
+        ///   · 第二角点 Esc        → Cancelled：整批取消（与第一角点 Esc 一致）
+        /// 旧实现把第一角点的 Esc 和 Enter 都当「结束」，Esc 后会静默全图扫描，
+        /// 用户以为取消了、结果整张图被打出来——必须改。
+        /// </summary>
+        public static PickRegionsResult PickRegionsWcsEx(string firstPrompt, string nextPrompt, bool allowMany)
+        {
+            PickRegionsResult res = new PickRegionsResult();
             Editor ed = Ed;
-            if (ed == null) return res;
+            if (ed == null) { res.Status = PickRegionsStatus.Cancelled; return res; }
             while (true)
             {
-                PromptPointOptions ppo = new PromptPointOptions("\n" + (res.Count == 0 ? firstPrompt : nextPrompt));
+                PromptPointOptions ppo = new PromptPointOptions("\n" + (res.Regions.Count == 0 ? firstPrompt : nextPrompt));
                 ppo.AllowNone = true;
                 PromptPointResult p1 = ed.GetPoint(ppo);
-                if (p1.Status != PromptStatus.OK) break;     // 第一角点回车 / ESC = 结束整个框选
-                PromptCornerOptions pco = new PromptCornerOptions("\n指定另一角点（回车放弃本个范围）: ", p1.Value);
+                // Esc（Cancel）= 整批取消；Enter（None）= 结束；Error 同样按取消处理，不猜。
+                if (p1.Status == PromptStatus.Cancel || p1.Status == PromptStatus.Error)
+                { res.Status = PickRegionsStatus.Cancelled; res.Regions.Clear(); return res; }
+                if (p1.Status != PromptStatus.OK)
+                {
+                    res.Status = res.Regions.Count == 0 ? PickRegionsStatus.EmptyFullScan : PickRegionsStatus.Completed;
+                    return res;
+                }
+                PromptCornerOptions pco = new PromptCornerOptions("\n指定另一角点（回车放弃本个范围，Esc 取消整批）: ", p1.Value);
                 PromptPointResult p2 = ed.GetCorner(pco);
-                if (p2.Status != PromptStatus.OK) continue;  // 第二角点回车 = 放弃本个，继续框下一个
+                if (p2.Status == PromptStatus.Cancel || p2.Status == PromptStatus.Error)
+                { res.Status = PickRegionsStatus.Cancelled; res.Regions.Clear(); return res; }
+                if (p2.Status != PromptStatus.OK) continue;   // 第二角点回车 = 放弃本个，继续框下一个
                 Point3d a = UcsToWcs(p1.Value), b = UcsToWcs(p2.Value);
                 double x0 = Math.Min(a.X, b.X), x1 = Math.Max(a.X, b.X);
                 double y0 = Math.Min(a.Y, b.Y), y1 = Math.Max(a.Y, b.Y);
-                if (x1 - x0 > 1e-9 && y1 - y0 > 1e-9) res.Add(new Extents2d(x0, y0, x1, y1));
+                if (x1 - x0 > 1e-9 && y1 - y0 > 1e-9) res.Regions.Add(new Extents2d(x0, y0, x1, y1));
                 if (!allowMany) break;
             }
+            res.Status = res.Regions.Count == 0 ? PickRegionsStatus.EmptyFullScan : PickRegionsStatus.Completed;
             return res;
+        }
+
+        /// <summary>
+        /// 旧签名（保留兼容）：只返回区域列表。
+        /// ★ 新代码请用 PickRegionsWcsEx —— 旧签名无法区分「Esc 取消」与「回车全图扫描」。
+        /// </summary>
+        public static List<Extents2d> PickRegionsWcs(string firstPrompt, string nextPrompt, bool allowMany)
+        {
+            return PickRegionsWcsEx(firstPrompt, nextPrompt, allowMany).Regions;
+        }
+
+        /// <summary>
+        /// 让用户点一个插入点（生成 CAD 原生 TABLE 目录时用）。
+        /// ★ 返回值：OK=有坐标；null=用户回车（用原点）；Esc 由 PickPointEx 的 out cancelled 报告。
+        /// </summary>
+        public static Point3d? PickPoint(string prompt)
+        {
+            bool cancelled;
+            return PickPointEx(prompt, out cancelled);
+        }
+
+        /// <summary>
+        /// PickPoint 的完整版：区分「回车（用原点）」与「Esc（整批取消）」。
+        /// 旧实现两者都返回 null，调用方一律当原点继续导出——Esc 拦不住。
+        /// </summary>
+        public static Point3d? PickPointEx(string prompt, out bool cancelled)
+        {
+            cancelled = false;
+            Editor ed = Ed;
+            if (ed == null) { cancelled = true; return null; }
+            PromptPointOptions ppo = new PromptPointOptions("\n" + prompt);
+            ppo.AllowNone = true;
+            PromptPointResult r = ed.GetPoint(ppo);
+            if (r.Status == PromptStatus.OK) return r.Value;
+            if (r.Status == PromptStatus.Cancel || r.Status == PromptStatus.Error) cancelled = true;
+            return null;
         }
 
         /// <summary>

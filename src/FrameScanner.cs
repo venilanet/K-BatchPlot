@@ -97,23 +97,137 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 区域/锚点细化（Scan 与点选图框共用）：若图框库里点取过图号/图名范围或锚点，
-        /// 按每张图框的实际包围盒换算出 WCS 区域/锚点读当前图的文字。区域/锚点读取优先于
-        /// 属性读取（位置是用户明确指定的），仍读不到才保留属性值。人工锚点来源标「点选确认」，
-        /// 本批学到的锚点标「自动定位」。wcs 是本张图框的实际包围盒；dnAnchorManual /
-        /// ttAnchorManual 表示锚点是否来自图框库人工点取（是则永远优先，否则是本批学到的，
-        /// 在属性已读到像样值时不覆盖）。
-        /// 区域/锚点是相对图框的归一化坐标（0~1），所以同一图框以 1:100、1:150 插入时
-        /// 读的都是同一相对位置，与比例无关。
+        /// 一张图框的几何上下文（P0-6：锚点/区域必须按块局部坐标换算，不能用轴对齐包围盒近似）。
+        ///
+        /// 旧实现把锚点存成「相对 WCS 轴对齐包围盒的归一化坐标」，应用时只做 x0 + anchorX * fw：
+        ///   · 图框旋转 90° → 标题栏换到另一个角，锚点指错位置；
+        ///   · 任意角度旋转 → 轴对齐包围盒宽高失真，锚点与纸张同时错；
+        ///   · 镜像（负比例）→ 旧代码还把负比例改成 1，方向信息彻底丢失。
+        /// 现在锚点一律相对「块定义局部包围盒」归一化，换算走 BlockTransform，
+        /// 录入走逆变换——旋转、镜像、任意角度都正确。
         /// </summary>
-        internal static void ApplyRegionAnchor(FrameEntry fc, Extents2d wcs, SheetMeta meta,
+        public sealed class FrameGeom
+        {
+            /// <summary>轴对齐 WCS 包围盒：打印窗口仍然用它（外框标准、绝不外扩）。</summary>
+            public Extents2d Wcs;
+            /// <summary>块定义局部包围盒（未变换）。</summary>
+            public Extents3d LocalBox;
+            /// <summary>局部 → WCS 的块变换。</summary>
+            public Matrix3d ToWcs;
+            public bool HasTransform;
+            public bool RotatedOrMirrored;
+
+            /// <summary>局部包围盒归一化点 → WCS 点。</summary>
+            public Point3d LocalNormToWcs(double nx, double ny)
+            {
+                double lw = LocalBox.MaxPoint.X - LocalBox.MinPoint.X;
+                double lh = LocalBox.MaxPoint.Y - LocalBox.MinPoint.Y;
+                if (lw <= 0 || lh <= 0) return new Point3d(Wcs.MinPoint.X, Wcs.MinPoint.Y, 0);
+                Point3d local = new Point3d(LocalBox.MinPoint.X + nx * lw, LocalBox.MinPoint.Y + ny * lh, 0);
+                if (!HasTransform) return local;
+                try { return local.TransformBy(ToWcs); }
+                catch { return local; }
+            }
+
+            /// <summary>局部包围盒归一化矩形 → WCS 轴对齐包围盒（旋转后取包络）。</summary>
+            public Extents2d LocalNormRectToWcs(double x0, double y0, double x1, double y1)
+            {
+                Point3d a = LocalNormToWcs(x0, y0), b = LocalNormToWcs(x1, y1);
+                return new Extents2d(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y),
+                                     Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
+            }
+
+            /// <summary>WCS 点 → 局部包围盒归一化坐标（录入时用，逆变换）。</summary>
+            public bool WcsToLocalNorm(Point3d p, out double nx, out double ny)
+            {
+                nx = 0; ny = 0;
+                double lw = LocalBox.MaxPoint.X - LocalBox.MinPoint.X;
+                double lh = LocalBox.MaxPoint.Y - LocalBox.MinPoint.Y;
+                if (lw <= 0 || lh <= 0) return false;
+                Point3d local = p;
+                if (HasTransform)
+                {
+                    try { local = p.TransformBy(ToWcs.Inverse()); }
+                    catch { return false; }
+                }
+                nx = (local.X - LocalBox.MinPoint.X) / lw;
+                ny = (local.Y - LocalBox.MinPoint.Y) / lh;
+                return true;
+            }
+        }
+
+        /// <summary>构建一张图框的几何上下文（Scan / 点选 / 录入共用）。</summary>
+        public static FrameGeom BuildGeom(BlockReference br, Transaction tr, Extents2d wcs)
+        {
+            FrameGeom g = new FrameGeom();
+            g.Wcs = wcs;
+            g.LocalBox = new Extents3d(new Point3d(0, 0, 0), new Point3d(1, 1, 0));
+            if (br == null || tr == null) return g;
+            try
+            {
+                g.ToWcs = br.BlockTransform;
+                g.HasTransform = true;
+                g.RotatedOrMirrored = AcadUtil.IsRotatedOrMirrored(br);
+            }
+            catch { g.HasTransform = false; }
+            try
+            {
+                // 局部包围盒：按「当前求值后的定义」里真实显示的实体算（P0-5 同源）
+                ObjectId defId = AcadUtil.EvaluatedDefinitionId(br);
+                if (!defId.IsNull)
+                {
+                    BlockTableRecord def = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
+                    if (def != null)
+                    {
+                        double minX = double.MaxValue, minY = double.MaxValue;
+                        double maxX = double.MinValue, maxY = double.MinValue;
+                        bool any = false;
+                        foreach (ObjectId id in def)
+                        {
+                            Entity e = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                            if (e == null || e is AttributeDefinition) continue;
+                            if (!AcadUtil.IsEntityDisplayed(e, tr)) continue;
+                            Extents3d? ex = AcadUtil.TryExtents(e);
+                            if (ex == null) continue;
+                            Extents3d v = ex.Value;
+                            minX = Math.Min(minX, v.MinPoint.X); minY = Math.Min(minY, v.MinPoint.Y);
+                            maxX = Math.Max(maxX, v.MaxPoint.X); maxY = Math.Max(maxY, v.MaxPoint.Y);
+                            any = true;
+                        }
+                        if (any) g.LocalBox = new Extents3d(new Point3d(minX, minY, 0), new Point3d(maxX, maxY, 0));
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("构建图框几何上下文失败：" + ex.Message); }
+            return g;
+        }
+
+        /// <summary>
+        /// 区域/锚点细化（Scan 与点选图框共用）：若图框库里点取过图号/图名范围或锚点，
+        /// 按每张图框的实际几何换算出 WCS 区域/锚点读当前图的文字。区域/锚点读取优先于
+        /// 属性读取（位置是用户明确指定的），仍读不到才保留属性值。人工锚点来源标「点选确认」，
+        /// 本批学到的锚点标「自动定位」。dnAnchorManual / ttAnchorManual 表示锚点是否来自
+        /// 图框库人工点取（是则永远优先，否则是本批学到的，在属性已读到像样值时不覆盖）。
+        ///
+        /// ★ P0-6：换算一律走 FrameGeom（块局部坐标 + BlockTransform），不再用轴对齐包围盒近似。
+        ///   AnchorSpace=0 的存量条目（按旧语义录入）在旋转/镜像图框上不做换算——
+        ///   宁可退回属性/标题栏，也不用数学上错误的锚点读出错图号。
+        /// </summary>
+        internal static void ApplyRegionAnchor(FrameEntry fc, FrameGeom geom, SheetMeta meta,
                                                bool dnAnchorManual, bool ttAnchorManual)
         {
-            if (fc == null || meta == null) return;
+            if (fc == null || meta == null || geom == null) return;
             if (!fc.HasDrawNoRegion && !fc.HasTitleRegion && !fc.HasDnAnchor && !fc.HasTtAnchor) return;
-            double x0 = wcs.MinPoint.X, y0 = wcs.MinPoint.Y;
-            double fw = wcs.MaxPoint.X - x0, fh = wcs.MaxPoint.Y - y0;
+            double fw = geom.Wcs.MaxPoint.X - geom.Wcs.MinPoint.X;
+            double fh = geom.Wcs.MaxPoint.Y - geom.Wcs.MinPoint.Y;
             if (fw <= 0 || fh <= 0) return;
+            // 旧语义锚点 + 旋转/镜像图框 = 数学上不可用，直接放弃锚点与区域
+            bool legacy = fc.AnchorSpace == 0;
+            if (legacy && geom.RotatedOrMirrored)
+            {
+                Logger.Verbose("锚点跳过：旧版按轴对齐包围盒录入的锚点，在旋转/镜像图框上不可用，退回属性/标题栏。");
+                return;
+            }
             string attrDn = meta.DrawNo ?? "", attrTt = meta.Title ?? "";
             // 图号：优先按锚点找最近文字（最准），读不到再回退到区域内打分猜。
             if (fc.HasDrawNoRegion || fc.HasDnAnchor)
@@ -122,17 +236,18 @@ namespace MPlot
                 bool fromAnchor = false;
                 if (fc.HasDnAnchor)
                 {
-                    // 有人工区域时按区域尺寸定容差；只有学到的锚点时取图框较大边的 3%
+                    Point3d ap = AnchorPointWcs(fc, geom, true);
+                    // 容差按图框实际尺寸算（相对量），不再用「+50 图纸单位」这种绝对值：
+                    // 单位是米或 1:1 插入时 50 个单位能覆盖半张图，锚点形同虚设（审计 P1）。
                     double tol = fc.HasDrawNoRegion
-                        ? Math.Max(Math.Abs(fc.DnX1 - fc.DnX0) * fw,
-                                   Math.Abs(fc.DnY1 - fc.DnY0) * fh) * 1.5 + 50
+                        ? Math.Max(fc.DnX1 - fc.DnX0, fc.DnY1 - fc.DnY0) * Math.Max(fw, fh) * 1.5
                         : Math.Max(fw, fh) * 0.03;
+                    if (tol <= 0) tol = Math.Max(fw, fh) * 0.03;
                     double nearestDist;
-                    v = AttrReader.ReadAtNearestDetailed(x0 + fc.DnAnchorX * fw,
-                        y0 + fc.DnAnchorY * fh, tol, true, out nearestDist);
+                    v = AttrReader.ReadAtNearestDetailed(ap.X, ap.Y, tol, true, out nearestDist);
                     // 锚点离最近文字太远 → 同名图块在另一张图里标题栏布局变了，
                     // 锚点已失效：不信任读到的值，清空后走区域/属性回退。
-                    if (!string.IsNullOrEmpty(v) && nearestDist > Math.Max(tol * 0.25, 50))
+                    if (!string.IsNullOrEmpty(v) && nearestDist > tol * 0.25)
                     {
                         Logger.Verbose("锚点失效：图号锚点离最近文字 "
                             + nearestDist.ToString("0") + "（容差 " + tol.ToString("0")
@@ -156,8 +271,7 @@ namespace MPlot
                 }
                 if (string.IsNullOrEmpty(v) && fc.HasDrawNoRegion)
                 {
-                    Extents2d r = new Extents2d(x0 + fc.DnX0 * fw, y0 + fc.DnY0 * fh,
-                                                x0 + fc.DnX1 * fw, y0 + fc.DnY1 * fh);
+                    Extents2d r = RegionWcs(fc, geom, true);
                     v = AttrReader.ReadRegionValue(r, "drawno");
                     if (!string.IsNullOrEmpty(v) && v.Trim().Length < 2) v = "";
                 }
@@ -169,8 +283,8 @@ namespace MPlot
                         : (fc.HasDrawNoRegion ? "点选确认" : meta.Source);
                     if (fromAnchor)
                     {
-                        meta.DrawNoPos = new Point3d(x0 + fc.DnAnchorX * fw,
-                                                     y0 + fc.DnAnchorY * fh, 0);
+                        Point3d ap = AnchorPointWcs(fc, geom, true);
+                        meta.DrawNoPos = new Point3d(ap.X, ap.Y, 0);
                         meta.DrawNoFrom = "锚点";
                     }
                     else if (fc.HasDrawNoRegion)
@@ -184,16 +298,16 @@ namespace MPlot
                 bool fromAnchor = false;
                 if (fc.HasTtAnchor)
                 {
+                    Point3d ap = AnchorPointWcs(fc, geom, false);
                     double tol = fc.HasTitleRegion
-                        ? Math.Max(Math.Abs(fc.TtX1 - fc.TtX0) * fw,
-                                   Math.Abs(fc.TtY1 - fc.TtY0) * fh) * 1.5 + 50
+                        ? Math.Max(fc.TtX1 - fc.TtX0, fc.TtY1 - fc.TtY0) * Math.Max(fw, fh) * 1.5
                         : Math.Max(fw, fh) * 0.03;
+                    if (tol <= 0) tol = Math.Max(fw, fh) * 0.03;
                     double nearestDist;
-                    v = AttrReader.ReadAtNearestDetailed(x0 + fc.TtAnchorX * fw,
-                        y0 + fc.TtAnchorY * fh, tol, false, out nearestDist);
+                    v = AttrReader.ReadAtNearestDetailed(ap.X, ap.Y, tol, false, out nearestDist);
                     // 同图号锚点：离得太远说明布局变了，不信任；自动定位的锚点在
                     // 属性已读到像样图名时不覆盖（"26-56" 这类设计号当图名只有 3 分）。
-                    if (!string.IsNullOrEmpty(v) && nearestDist > Math.Max(tol * 0.25, 50))
+                    if (!string.IsNullOrEmpty(v) && nearestDist > tol * 0.25)
                     {
                         Logger.Verbose("锚点失效：图名锚点离最近文字 "
                             + nearestDist.ToString("0") + "（容差 " + tol.ToString("0")
@@ -213,8 +327,7 @@ namespace MPlot
                 }
                 if (string.IsNullOrEmpty(v) && fc.HasTitleRegion)
                 {
-                    Extents2d r = new Extents2d(x0 + fc.TtX0 * fw, y0 + fc.TtY0 * fh,
-                                                x0 + fc.TtX1 * fw, y0 + fc.TtY1 * fh);
+                    Extents2d r = RegionWcs(fc, geom, false);
                     v = AttrReader.ReadRegionValue(r, "title");
                     if (!string.IsNullOrEmpty(v) && v.Trim().Length < 2) v = "";
                 }
@@ -226,8 +339,8 @@ namespace MPlot
                         : (fc.HasTitleRegion ? "点选确认" : meta.Source);
                     if (fromAnchor)
                     {
-                        meta.TitlePos = new Point3d(x0 + fc.TtAnchorX * fw,
-                                                    y0 + fc.TtAnchorY * fh, 0);
+                        Point3d ap = AnchorPointWcs(fc, geom, false);
+                        meta.TitlePos = new Point3d(ap.X, ap.Y, 0);
                         meta.TitleFrom = "锚点";
                     }
                     else if (fc.HasTitleRegion)
@@ -237,29 +350,63 @@ namespace MPlot
             Logger.Verbose("图号细化：属性图号=" + attrDn + " 最终图号=" + meta.DrawNo
                 + "；属性图名=" + attrTt + " 最终图名=" + meta.Title + "；来源=" + meta.Source);
         }
+
+        /// <summary>
+        /// 锚点归一化坐标 → WCS 点。
+        /// AnchorSpace=1（新语义）：相对块定义局部包围盒，走 BlockTransform，旋转/镜像都正确。
+        /// AnchorSpace=0（存量旧数据）：相对 WCS 轴对齐包围盒——只在非旋转非镜像图框上数学成立，
+        /// 调用方（ApplyRegionAnchor）已保证那种情况不会走到这里。
+        /// </summary>
+        internal static Point3d AnchorPointWcs(FrameEntry fc, FrameGeom geom, bool drawNo)
+        {
+            double ax = drawNo ? fc.DnAnchorX : fc.TtAnchorX;
+            double ay = drawNo ? fc.DnAnchorY : fc.TtAnchorY;
+            if (fc.AnchorSpace != 0 && geom != null) return geom.LocalNormToWcs(ax, ay);
+            double x0 = geom.Wcs.MinPoint.X, y0 = geom.Wcs.MinPoint.Y;
+            double fw = geom.Wcs.MaxPoint.X - x0, fh = geom.Wcs.MaxPoint.Y - y0;
+            return new Point3d(x0 + ax * fw, y0 + ay * fh, 0);
+        }
+
+        /// <summary>区域归一化坐标 → WCS 矩形（语义同 AnchorPointWcs）。</summary>
+        internal static Extents2d RegionWcs(FrameEntry fc, FrameGeom geom, bool drawNo)
+        {
+            double x0 = drawNo ? fc.DnX0 : fc.TtX0, y0 = drawNo ? fc.DnY0 : fc.TtY0;
+            double x1 = drawNo ? fc.DnX1 : fc.TtX1, y1 = drawNo ? fc.DnY1 : fc.TtY1;
+            if (fc.AnchorSpace != 0 && geom != null) return geom.LocalNormRectToWcs(x0, y0, x1, y1);
+            double ox = geom.Wcs.MinPoint.X, oy = geom.Wcs.MinPoint.Y;
+            double fw = geom.Wcs.MaxPoint.X - ox, fh = geom.Wcs.MaxPoint.Y - oy;
+            return new Extents2d(ox + x0 * fw, oy + y0 * fh, ox + x1 * fw, oy + y1 * fh);
+        }
         public static ScanResult Scan(Database db, FrameLibrary lib, GlobalConfig cfg)
         {
             return Scan(db, lib, cfg, null);
         }
 
         /// <summary>regions：用户框选的范围（MP_FRAME 框选定范围）；只扫框内图框，
-        /// 框外在算包围盒、读文字之前就跳过。null/空 = 全图扫描。</summary>
+        /// 框外在算包围盒、读文字之前就跳过。null/空 = 全图扫描。
+        /// ★ 文字缓存的武装/解除用 try/finally 包住：旧实现中途抛异常会把旧缓存留在静态字段里，
+        ///   下一次扫描读到上一张图的文字（审计 P1）。</summary>
         public static ScanResult Scan(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions)
         {
             ScanResult res = new ScanResult();
             if (db == null || lib == null) return res;
-            // 武装全图文字缓存：本次扫描内标题栏/锚点/区域读值共用一次全图遍历；
-            // 扫描结束时解除（平时点取走实时遍历，不留过期缓存）。Begin 只武装不建缓存，
-            // 第一次读值时才建，所以属性就能读完的扫描一分钱不花。
             AttrReader.BeginTextCache(db);
+            try { return ScanCore(db, lib, cfg, regions); }
+            finally { AttrReader.EndTextCache(); }
+        }
+
+        private static ScanResult ScanCore(Database db, FrameLibrary lib, GlobalConfig cfg, List<Extents2d> regions)
+        {
+            ScanResult res = new ScanResult();
 
             double mmPerUnit = AcadUtil.MmPerUnit(db);
             // 留白改为「纸张不放大、内容按比例缩小」实现，打印窗口就用图框原尺寸，不再外扩。
             // （外扩会把 A1 撑过 841mm 导致跳到 A0，产生巨大白边；见 README / 工作日志）
             double marginUnits = 0;
             HashSet<string> unmatched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> abnormalBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int seq = 0;
-            // 同批扫描内学到的图名/图号锚点（按块名），只在当次扫描内复用
+            // 同批扫描内学到的图名/图号锚点（按块名+布局+纸张+方向+动态状态），只在当次扫描内复用
             Dictionary<string, LearnedAnchor> learnedAnchors =
                 new Dictionary<string, LearnedAnchor>(StringComparer.OrdinalIgnoreCase);
             // 同批扫描内按块定义缓存局部包围盒：同一图框插 10 次只算 1 次定义
@@ -301,6 +448,8 @@ namespace MPlot
                     {
                         BlockReference br = tr.GetObject(id, OpenMode.ForRead) as BlockReference;
                         if (br == null) continue;
+                        // ★ 本插件自己画在图上的编号标记（旧版本写进数据库的残留）绝不能当图框扫进来
+                        if (IsOverlayEntity(br)) continue;
 
                         string name = AcadUtil.EffectiveBlockName(br, tr);
                         FrameEntry f = FindConfig(lib, name);
@@ -311,26 +460,31 @@ namespace MPlot
 
                         // 框选预过滤：框外的图框直接跳过，不算包围盒、不读文字
                         // （以前是全图扫完再筛，框选不省时间；大图上这是卡顿主因之一）。
+                        // ★ 判据由「图框中心是否在框内」改为「交叠面积占图框面积的比例」：
+                        //   框住 80% 但不含中心会漏选，中心在框内而大半在框外会误选（审计 P1）。
                         if (regions != null && regions.Count > 0)
                         {
                             Extents3d? rough = AcadUtil.TryExtents(br);
                             if (rough.HasValue)
                             {
-                                Point3d rc = new Point3d(
-                                    (rough.Value.MinPoint.X + rough.Value.MaxPoint.X) / 2,
-                                    (rough.Value.MinPoint.Y + rough.Value.MaxPoint.Y) / 2, 0);
-                                if (!InAnyRegion(rc, regions)) continue;
+                                Extents2d rr = new Extents2d(rough.Value.MinPoint.X, rough.Value.MinPoint.Y,
+                                                            rough.Value.MaxPoint.X, rough.Value.MaxPoint.Y);
+                                if (!OverlapsAnyRegion(rr, regions, cfg.RegionOverlapRatio)) continue;
                             }
                             // 粗范围取不到时不跳过，交给后面的精确过滤
                         }
 
-                        Extents3d? ex = AcadUtil.FrameExtents(br, tr, defCache);
-                        if (!ex.HasValue)
+                        AcadUtil.FrameExtentsInfo fex = AcadUtil.FrameExtentsEx(br, tr, defCache);
+                        if (fex == null)
                         {
                             res.Warnings.Add("图框「" + name + "」无法取得包围盒，已跳过（可能是天正代理对象）");
                             continue;
                         }
-                        Extents3d e = ex.Value;
+                        string abnormalReason;
+                        bool boundaryAbnormal = AcadUtil.IsFrameBoundaryAbnormal(fex, br, out abnormalReason);
+                        if (boundaryAbnormal) abnormalBlocks.Add(name);
+
+                        Extents3d e = fex.Extents;
                         double x0 = e.MinPoint.X - marginUnits, y0 = e.MinPoint.Y - marginUnits;
                         double x1 = e.MaxPoint.X + marginUnits, y1 = e.MaxPoint.Y + marginUnits;
                         if (x1 - x0 <= 0 || y1 - y0 <= 0) continue;
@@ -339,57 +493,65 @@ namespace MPlot
                         double wMm = (x1 - x0) * mmPerUnit;
                         double hMm = (y1 - y0) * mmPerUnit;
 
+                        // 几何上下文：锚点/区域换算必须走块局部坐标 + BlockTransform（P0-6）
+                        FrameGeom geom = BuildGeom(br, tr, wcs);
+
                         // 每张图单独一份配置：纸张按「插入比例还原后的尺寸」自动识别，锚点按本批学习结果补齐。
                         // 库内原条目不动；同一块名不同可见性/不同比例时，各张按各自还原尺寸出纸。
-                        // 同一图框以 1:100、1:150 插入时实测尺寸是纸张 × 比例，必须先除以插入比例还原，
-                        // 否则 A1 会被认成 84100mm 的自定义纸（2026-11-19 真机回归）。
+                        // ★ P0-6：纸张由「块局部宽高 × abs(scaleX/scaleY)」得出，
+                        //   不再用旋转后的轴对齐包围盒（任意角度旋转时宽高失真，A1 会被认成自定义）。
                         FrameEntry fc = f.Clone();
                         bool paperAuto = false;
                         Scale3d sc = AcadUtil.InsertionScale(br);
-                        double cw = wMm / sc.X, ch = hMm / sc.Y;
+                        double lwMm = (geom.LocalBox.MaxPoint.X - geom.LocalBox.MinPoint.X) * mmPerUnit;
+                        double lhMm = (geom.LocalBox.MaxPoint.Y - geom.LocalBox.MinPoint.Y) * mmPerUnit;
+                        double cw = lwMm > 0 ? lwMm * sc.X : wMm / sc.X;
+                        double ch = lhMm > 0 ? lhMm * sc.Y : hMm / sc.Y;
                         if (fc.Paper == null || !PaperMatches(fc.Paper, cw, ch) || fc.Paper.IsCustom)
                         {
-                            PaperSpec g = PaperPresets.GuessScaled(wMm, hMm, sc.X, sc.Y,
+                            PaperSpec g = PaperPresets.GuessScaled(cw, ch, 1, 1,
                                 fc.Paper == null ? "" : fc.Paper.Preset);
                             if (g != null && !g.IsCustom) { fc.Paper = g; paperAuto = true; }
                             // 猜不到标准幅面时保留库纸张，绝不拿「自定义 84100mm」覆盖它。
                         }
                         bool dnAnchorManual = f.HasDnAnchor, ttAnchorManual = f.HasTtAnchor;
+                        // ★ 学习键加布局 + 纸张 + 方向 + 动态状态：旧实现只按块名记第一张，
+                        //   第一张错就带偏整批（审计 P1）。本批学到的锚点一律按局部坐标存（AnchorSpace=1）。
+                        string learnKey = name + "|" + (space.Item2 ?? "") + "|"
+                            + (fc.Paper == null ? "" : fc.Paper.Preset) + "|"
+                            + (geom.RotatedOrMirrored ? "R" : "N") + "|" + (br.IsDynamicBlock ? "D" : "S");
                         LearnedAnchor learned;
-                        if (learnedAnchors.TryGetValue(name, out learned))
+                        if (learnedAnchors.TryGetValue(learnKey, out learned))
                         {
                             if (!fc.HasDnAnchor && learned.HasDn) { fc.DnAnchorX = learned.DnX; fc.DnAnchorY = learned.DnY; }
                             if (!fc.HasTtAnchor && learned.HasTt) { fc.TtAnchorX = learned.TtX; fc.TtAnchorY = learned.TtY; }
+                            if ((learned.HasDn || learned.HasTt) && fc.AnchorSpace == 0 && !geom.RotatedOrMirrored)
+                                fc.AnchorSpace = 1;   // 本批学到的锚点按局部坐标存
                         }
 
                         bool rotated = NeedsRotation(wMm, hMm, fc.Paper, cfg.RotateToBestFit);
 
+                        // ★ P0-6：文字只在本图框所在空间里读（模型/布局分开），
+                        //   否则模型图框会读到布局里同坐标的无关文字，图号张冠李戴。
+                        AttrReader.SetScanSpace(btr.ObjectId);
                         SheetMeta meta = AttrReader.Read(br, tr, fc, wcs, cfg.TitleBarTextFallback);
                         // 区域/锚点细化（与点选图框共用，见 ApplyRegionAnchor）：按每张图框的
-                        // 实际包围盒换算出 WCS 区域读当前图的文字；相对坐标与比例无关，
-                        // 同一图框 1:100、1:150 读的都是同一相对位置。
-                        ApplyRegionAnchor(fc, wcs, meta, dnAnchorManual, ttAnchorManual);
+                        // 块局部坐标 + BlockTransform 换算出 WCS 区域读当前图的文字。
+                        ApplyRegionAnchor(fc, geom, meta, dnAnchorManual, ttAnchorManual);
 
-                        // 学习锚点：本次读到的图号/图名位置（归一化到图框）记下来，供同批后续同名图框用。
-                        // 同名图框位置理应一致，只记第一次读到的（后续不再覆盖，避免一张坏图带偏整批）。
+                        // 学习锚点：本次读到的图号/图名位置换算回块局部归一化坐标记下来，供同批后续同名图框用。
                         if (meta.DrawNoPos.HasValue || meta.TitlePos.HasValue)
                         {
-                            double fw = x1 - x0, fh = y1 - y0;
                             LearnedAnchor la;
-                            if (!learnedAnchors.TryGetValue(name, out la)) la = new LearnedAnchor();
-                            if (meta.DrawNoPos.HasValue && !la.HasDn)
-                            {
-                                la.HasDn = true;
-                                la.DnX = (meta.DrawNoPos.Value.X - x0) / fw;
-                                la.DnY = (meta.DrawNoPos.Value.Y - y0) / fh;
-                            }
-                            if (meta.TitlePos.HasValue && !la.HasTt)
-                            {
-                                la.HasTt = true;
-                                la.TtX = (meta.TitlePos.Value.X - x0) / fw;
-                                la.TtY = (meta.TitlePos.Value.Y - y0) / fh;
-                            }
-                            learnedAnchors[name] = la;
+                            if (!learnedAnchors.TryGetValue(learnKey, out la)) la = new LearnedAnchor();
+                            double nx, ny;
+                            if (meta.DrawNoPos.HasValue && !la.HasDn
+                                && geom.WcsToLocalNorm(meta.DrawNoPos.Value, out nx, out ny))
+                            { la.HasDn = true; la.DnX = nx; la.DnY = ny; }
+                            if (meta.TitlePos.HasValue && !la.HasTt
+                                && geom.WcsToLocalNorm(meta.TitlePos.Value, out nx, out ny))
+                            { la.HasTt = true; la.TtX = nx; la.TtY = ny; }
+                            learnedAnchors[learnKey] = la;
                         }
                         SheetItem item = new SheetItem
                         {
@@ -409,9 +571,9 @@ namespace MPlot
                             Rev = meta.Rev ?? "",
                             MetaSource = (meta.Source ?? "")
                                 + (!string.IsNullOrEmpty(meta.DrawNo) && !string.IsNullOrEmpty(meta.DrawNoFrom) ? "；图号←" + meta.DrawNoFrom : "")
-                                + (paperAuto ? "；纸张自动" : "")
                                 + (paperAuto ? "；纸张自动；实测" + ((int)Math.Round(cw)).ToString() + "×" + ((int)Math.Round(ch)).ToString() + "mm" + ScaleNote(sc) : "")
-                                + ((meta.DrawNoPos.HasValue || meta.TitlePos.HasValue) ? "；位置自动" : ""),
+                                + ((meta.DrawNoPos.HasValue || meta.TitlePos.HasValue) ? "；位置自动" : "")
+                                + (boundaryAbnormal ? "；边界异常" : ""),
                             PaperAutoDetected = paperAuto,
                             PosAutoDetected = meta.DrawNoPos.HasValue || meta.TitlePos.HasValue,
                             Center = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0)
@@ -434,7 +596,7 @@ namespace MPlot
                     res.Warnings.Add("未找到任何已录入的图框块，已用「矩形图框兜底」识别到 " + rects.Count + " 张；建议把图框做成块以启用图号图名属性。");
             }
 
-            // ---- 嵌套 / 重叠图框去重 ----
+            // ---- 嵌套 / 重叠图框去重（★ 按布局分组：多布局同坐标同尺寸的图会被误删，审计 P1）----
             res.Sheets = Deduplicate(res.Sheets, cfg.DuplicateIouThreshold);
 
             // ---- 排序 ----
@@ -449,18 +611,50 @@ namespace MPlot
             }
 
             res.UnmatchedBlockNames = unmatched.OrderBy(x => x).ToList();
-            AttrReader.EndTextCache();
+            if (abnormalBlocks.Count > 0)
+                res.Warnings.Add("有 " + abnormalBlocks.Count + " 种图框的外框异常（动态块隐藏状态/代理对象），"
+                    + "外框可能失真，请核对：" + string.Join("、", abnormalBlocks.Take(8).ToArray())
+                    + (abnormalBlocks.Count > 8 ? " …" : ""));
             return res;
         }
 
-        /// <summary>点是否落在任一框选区域内（框选预过滤用）。</summary>
-        private static bool InAnyRegion(Point3d p, List<Extents2d> regions)
+        /// <summary>
+        /// 本插件自己画的图面编号标记（旧版本写进数据库的残留）。扫描与矩形兜底必须排除，
+        /// 否则会把红框当成图框、会把编号数字当成图号读进去（审计 P0-4）。
+        /// 新版本改用 Transient Graphics 不写数据库，这条只是清理历史残留用。
+        /// </summary>
+        internal static bool IsOverlayEntity(Entity e)
         {
-            if (regions == null) return true;
+            if (e == null) return false;
+            try
+            {
+                string layer = e.Layer;
+                if (!string.IsNullOrEmpty(layer)
+                    && string.Equals(layer, SheetOrderOverlay.LayerName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// 图框与任一框选范围的交叠面积是否达到图框自身面积的比例阈值。
+        /// 语义：框住图框的一半以上才算选中（默认 0.5，可在设置里改）。
+        /// 旧实现按「图框中心是否落在框内」判定：框住 80% 但不含中心会漏选，
+        /// 中心在框内而大半在框外会误选（审计 P1）。
+        /// </summary>
+        private static bool OverlapsAnyRegion(Extents2d frame, List<Extents2d> regions, double ratio)
+        {
+            if (regions == null || regions.Count == 0) return true;
+            double fa = (frame.MaxPoint.X - frame.MinPoint.X) * (frame.MaxPoint.Y - frame.MinPoint.Y);
+            if (fa <= 0) return true;   // 退化图框不预过滤，交给后面精确处理
+            if (ratio <= 0) ratio = 0.5;
             foreach (Extents2d r in regions)
             {
-                if (p.X >= r.MinPoint.X && p.X <= r.MaxPoint.X &&
-                    p.Y >= r.MinPoint.Y && p.Y <= r.MaxPoint.Y) return true;
+                double iw = Math.Min(frame.MaxPoint.X, r.MaxPoint.X) - Math.Max(frame.MinPoint.X, r.MinPoint.X);
+                double ih = Math.Min(frame.MaxPoint.Y, r.MaxPoint.Y) - Math.Max(frame.MinPoint.Y, r.MinPoint.Y);
+                if (iw <= 0 || ih <= 0) continue;
+                if ((iw * ih) / fa >= ratio) return true;
             }
             return false;
         }
@@ -479,26 +673,19 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 图框型「框选打印范围」：扫描时就只处理框内图框（预过滤），扫完再按图框中心复核一次。
+        /// 图框型「框选打印范围」：扫描时就只处理框内图框（预过滤），扫完再按交叠面积复核一次。
         /// 区域为空 / null = 不过滤（全图）。用于复刻参考插件「执行命令后选择要打印的图框」。
+        /// ★ 复核判据与预过滤统一为「交叠面积占图框面积 ≥ 阈值」，不再用「中心是否在框内」。
         /// </summary>
         public static ScanResult ScanInRegions(Database db, FrameLibrary lib, GlobalConfig cfg,
                                                List<Extents2d> regions)
         {
             ScanResult res = Scan(db, lib, cfg, regions);
             if (res == null || regions == null || regions.Count == 0) return res;
+            double ratio = cfg == null ? 0.5 : cfg.RegionOverlapRatio;
             List<SheetItem> kept = new List<SheetItem>();
             foreach (SheetItem s in res.Sheets)
-            {
-                Point3d c = s.Center;
-                bool hit = false;
-                foreach (Extents2d r in regions)
-                {
-                    if (c.X >= r.MinPoint.X && c.X <= r.MaxPoint.X &&
-                        c.Y >= r.MinPoint.Y && c.Y <= r.MaxPoint.Y) { hit = true; break; }
-                }
-                if (hit) kept.Add(s);
-            }
+                if (OverlapsAnyRegion(s.WindowWcs, regions, ratio)) kept.Add(s);
             res.Sheets = kept;
             // 过滤后重排序号与文件名，避免序号跳号
             for (int i = 0; i < res.Sheets.Count; i++)
@@ -570,19 +757,30 @@ namespace MPlot
         }
 
         // ---------------------------------------------------------------- 去重
+        /// <summary>
+        /// 嵌套 / 重叠图框去重。★ 按布局分组后再比：旧实现只看 WindowWcs 重叠，
+        /// 多布局里同坐标同尺寸的两张图会被误删成一张（审计 P1）。
+        /// 阈值语义是「交叠面积 / 较小者面积」，大框套小框必然命中——这是有意为之
+        /// （嵌套图框只保留外层），但只在同一布局内比较。
+        /// </summary>
         private static List<SheetItem> Deduplicate(List<SheetItem> items, double threshold)
         {
             List<SheetItem> result = new List<SheetItem>();
-            foreach (SheetItem s in items.OrderBy(x => x.Config == null ? 999 : x.Config.Priority)
-                                        .ThenByDescending(x => x.WidthMm * x.HeightMm))
+            foreach (var grp in items.GroupBy(x => x.LayoutId))
             {
-                bool dup = false;
-                foreach (SheetItem k in result)
+                List<SheetItem> local = new List<SheetItem>();
+                foreach (SheetItem s in grp.OrderBy(x => x.Config == null ? 999 : x.Config.Priority)
+                                            .ThenByDescending(x => x.WidthMm * x.HeightMm))
                 {
-                    double ratio = OverlapRatio(s.WindowWcs, k.WindowWcs);
-                    if (ratio >= threshold) { dup = true; break; }
+                    bool dup = false;
+                    foreach (SheetItem k in local)
+                    {
+                        double ratio = OverlapRatio(s.WindowWcs, k.WindowWcs);
+                        if (ratio >= threshold) { dup = true; break; }
+                    }
+                    if (!dup) local.Add(s);
                 }
-                if (!dup) result.Add(s);
+                result.AddRange(local);
             }
             return result;
         }
@@ -683,6 +881,13 @@ namespace MPlot
                 {
                     Polyline pl = tr.GetObject(id, OpenMode.ForRead) as Polyline;
                     if (pl == null || !pl.Closed || pl.NumberOfVertices < 4 || pl.NumberOfVertices > 8) continue;
+                    // ★ 本插件自己的编号红框（旧版残留）不是图框，必须排除（审计 P0-4）
+                    if (IsOverlayEntity(pl)) continue;
+                    // ★ 隐藏/关闭/冻结图层上的东西不参与显示，不可能是要打的图框
+                    if (!AcadUtil.IsEntityDisplayed(pl, tr)) continue;
+                    // ★ 必须是真的直角闭合矩形：旧实现只看顶点数与闭合，
+                    //   斜四边形、圆角多段线、任意闭合多段线都会被当成图框（审计 P1）。
+                    if (!IsAxisAlignedRect(pl)) continue;
                     Extents3d? ex = AcadUtil.TryExtents(pl);
                     if (!ex.HasValue) continue;
                     Extents3d e = ex.Value;
@@ -702,20 +907,23 @@ namespace MPlot
 
                         Extents2d wcs = new Extents2d(e.MinPoint.X - marginUnits, e.MinPoint.Y - marginUnits,
                                                       e.MaxPoint.X + marginUnits, e.MaxPoint.Y + marginUnits);
+                        // ★ 每张必须 Clone：旧实现直接把库条目对象塞进 SheetItem.Config，
+                        //   改一张会串改其他张和图框库本身（审计 P1）。
+                        FrameEntry fc = f.Clone();
                         SheetMeta meta = cfg.TitleBarTextFallback
-                            ? AttrReader.ReadTitleBarTexts(wcs, f)
+                            ? AttrReader.ReadTitleBarTexts(wcs, fc)
                             : new SheetMeta { DrawNo = "", Title = "", Rev = "" };
                         result.Add(new SheetItem
                         {
                             Seq = ++seq,
                             BlockName = "(矩形图框)",
-                            Config = f,
+                            Config = fc,
                             LayoutId = ms.LayoutId,
                             LayoutName = BlockTableRecord.ModelSpace,
                             WindowWcs = wcs,
                             WindowDcs = AcadUtil.WcsRectToDcs(wcs),
                             WidthMm = w, HeightMm = h,
-                            Rotated = NeedsRotation(w, h, f.Paper, cfg.RotateToBestFit),
+                            Rotated = NeedsRotation(w, h, fc.Paper, cfg.RotateToBestFit),
                             DrawNo = meta.DrawNo ?? "", Title = meta.Title ?? "", Rev = meta.Rev ?? "",
                             MetaSource = (string.IsNullOrEmpty(meta.DrawNo + meta.Title) ? "" : "标题栏文字")
                                 + (!string.IsNullOrEmpty(meta.DrawNo) && !string.IsNullOrEmpty(meta.DrawNoFrom) ? "；图号←" + meta.DrawNoFrom : "")
@@ -729,6 +937,44 @@ namespace MPlot
                 tr.Commit();
             }
             return result;
+        }
+
+        /// <summary>
+        /// 多段线是否构成一个轴对齐的直角矩形（四条边、每条边都是水平或垂直、无圆弧）。
+        /// 矩形兜底只认真正的图框：斜四边形、圆角框、任意闭合多段线一律不收。
+        /// </summary>
+        private static bool IsAxisAlignedRect(Polyline pl)
+        {
+            if (pl == null || !pl.Closed) return false;
+            int n = pl.NumberOfVertices;
+            if (n < 4 || n > 5) return false;   // 4 个顶点；5 个时允许一个重复的闭合点
+            try
+            {
+                List<Point2d> pts = new List<Point2d>();
+                for (int i = 0; i < n; i++)
+                {
+                    // 有圆弧（凸度非 0）的直接排除：圆角框不是标准图框外框
+                    if (Math.Abs(pl.GetBulgeAt(i)) > 1e-9) return false;
+                    pts.Add(pl.GetPoint2dAt(i));
+                }
+                if (pts.Count == 5)
+                {
+                    if (pts[0].GetDistanceTo(pts[4]) > 1e-6) return false;
+                    pts.RemoveAt(4);
+                }
+                if (pts.Count != 4) return false;
+                double tol = Math.Max(
+                    Math.Max(Math.Abs(pts[0].X - pts[2].X), Math.Abs(pts[0].Y - pts[2].Y)), 1e-9) * 1e-6;
+                for (int i = 0; i < 4; i++)
+                {
+                    Point2d a = pts[i], b = pts[(i + 1) % 4];
+                    bool horiz = Math.Abs(a.Y - b.Y) <= tol;
+                    bool vert = Math.Abs(a.X - b.X) <= tol;
+                    if (!horiz && !vert) return false;   // 斜边
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         // ---------------------------------------------------------------- 通用型：布局清单

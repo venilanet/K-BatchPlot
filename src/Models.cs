@@ -329,10 +329,19 @@ namespace MPlot
         public string TitleBarHint { get; set; }
 
         /// <summary>
+        /// 锚点/区域归一化坐标的参照系（P0-6）。
+        /// 0 = 存量旧语义：相对「WCS 轴对齐包围盒」。只在非旋转、非镜像图框上数学成立。
+        /// 1 = 新语义：相对「块定义局部包围盒」，应用时走 BlockTransform，旋转/镜像/任意角度都正确。
+        /// 缺省 0：老图框库读进来就是 0，行为不变；新录入一律写 1。
+        /// </summary>
+        public int AnchorSpace { get; set; }
+
+        /// <summary>
         /// 「点取图号 / 图名范围」存的区域，用相对图框外框的归一化坐标 (0~1)：
         /// (DnX0,DnY0)-(DnX1,DnY1)=图号，(TtX0,TtY0)-(TtX1,TtY1)=图名。
-        /// -1 表示未点取。批打时按每张图框的实际包围盒换算回 WCS 区域读当前图的文字，
+        /// -1 表示未点取。批打时按每张图框的实际几何换算回 WCS 区域读当前图的文字，
         /// 所以每张图纸号/图名各不相同、不会撞名。同时兼容块属性和普通文字两种形式。
+        /// 参照系见 AnchorSpace。
         /// </summary>
         public double DnX0 { get; set; }
         public double DnY0 { get; set; }
@@ -570,6 +579,12 @@ namespace MPlot
         public AttrReadMode AttrReadMode { get; set; }
         public bool IgnoreEmptyNames { get; set; }
         public double DuplicateIouThreshold { get; set; } // 嵌套/重叠图框去重阈值
+        /// <summary>
+        /// 框选范围命中图框的判据：交叠面积 ÷ 图框面积 ≥ 该值才算选中。
+        /// 默认 0.5（框住一半以上）。旧实现按「图框中心是否落在框内」判定，
+        /// 框住 80% 但不含中心会漏选、中心在框内而大半在框外会误选（审计 P1）。
+        /// </summary>
+        public double RegionOverlapRatio { get; set; }
         public bool DisableBackgroundPlot { get; set; }
         public string DefaultPrinter { get; set; }        // 批打到纸张用
         public int PaperCopies { get; set; }
@@ -666,6 +681,7 @@ namespace MPlot
             AttrReadMode = AttrReadMode.DisplayText;
             IgnoreEmptyNames = false;
             DuplicateIouThreshold = 0.90;
+            RegionOverlapRatio = 0.50;
             DisableBackgroundPlot = true;
             DefaultPrinter = "";
             PaperCopies = 1;

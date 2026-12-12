@@ -388,8 +388,13 @@ namespace MPlot
                 {
                     // 第十一轮：自动模式下行级手动分母不生效（见 BuildRequest 同款注释），
                     // 永远按当前纸张+图框重算，保证图框布满纸张。
+                    // ★ P0-10：旋转标志与 BuildRequest 同款现算（不吃扫描时的旧值），
+                    //   否则预检通过的比例与实际导出的不是同一个。
+                    bool rotated = (s.Config != null && s.Config.Paper != null)
+                        ? FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, s.Config.Paper, cfg.RotateToBestFit)
+                        : false;
                     den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
-                              s.Config, s.Rotated, cfg.WindowMarginMm);
+                              s.Config, rotated, cfg.WindowMarginMm);
                 }
                 else if (s.Config != null && s.Config.ScaleDenominator > 0)
                 {
@@ -436,16 +441,26 @@ namespace MPlot
         {
             string stem = toFile ? UniqueStem(Path.Combine(outDir, s.FileStem ?? ("图纸_" + (index + 1).ToString("00"))),
                                                s.AllowOverwrite || cfg.OverwriteExisting) : "";
-            MediaInfo media = null;
-            if (s.Config != null && s.Config.Paper != null && !preserveLayout)
+
+            // ★ P0-10 纵向方向二选一写死：横向介质 + 旋转 90°。
+            //   旧实现 Rotated 时交换宽高去选纵向介质，:511 又设 Rotated90 —— 有纵向 A1 时转两次
+            //   （图转回正向、比例全错），PC3 只有横向 A1 时跳到 A0 半张白边。
+            //   现在选纸一律按标称宽高挑「横向介质」，纵向图框只靠 PlotRotation 旋转装进同一张纸，
+            //   两者永不同时发生。旋转标志按当前纸张/宽高比/开关现算，不吃扫描时存下的旧值。
+            bool rotated = false;
+            PaperSpec paper = (s.Config != null) ? s.Config.Paper : null;
+            if (paper != null)
+                rotated = FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, paper, cfg.RotateToBestFit);
+
+            MediaChoice choice = null;
+            if (paper != null && !preserveLayout)
             {
-                PaperSpec p = s.Config.Paper;
                 // 用标称尺寸选纸，且容差取负值：否则「841 + 1.5」装不下 A1 自己会跳到 A0，白边巨大。
                 // 留白由比例缩小实现（见下方 ComputeScaleDenominatorWithMargin），纸张始终不放大。
-                media = PaperMatcher.Match(device,
-                    s.Rotated ? p.HeightMm : p.WidthMm,
-                    s.Rotated ? p.WidthMm : p.HeightMm, false, -0.5);
+                // ★ 不再随 rotated 交换宽高：介质方向固定横向，旋转交给 PlotRotation。
+                choice = PaperMatcher.MatchDetailed(device, paper.WidthMm, paper.HeightMm, false, -0.5);
             }
+            MediaInfo media = choice == null ? null : choice.Media;
 
             double num = 1, den = 1;
             ScaleMode mode = forceScale ?? cfg.ScaleMode;
@@ -459,7 +474,7 @@ namespace MPlot
             {
                 // 四边留白：纸张不放大，改为按比例缩小内容留白（避免大一号纸的白边）
                 den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
-                          s.Config, s.Rotated, cfg.WindowMarginMm);
+                          s.Config, rotated, cfg.WindowMarginMm);
                 if (forceDen > 0) den = forceDen;
             }
             // 第十一轮（2026-11-19 真机反馈：图没布满、图框边线被裁）：
@@ -498,6 +513,12 @@ namespace MPlot
             {
                 Device = device,
                 MediaName = media == null ? "" : media.CanonicalName,
+                // ★ P0-10：介质缺失必须判失败（否则退回设备默认纸，A4 打 A1 整图被裁还报成功）；
+                //   偏差 >2mm / 跳级由调用方进 Warnings 并在结果窗提示。
+                MediaMissing = (paper != null && !preserveLayout && media == null),
+                MediaDeviationMm = choice == null ? 0 : choice.DeviationMm,
+                MediaOversized = choice != null && choice.Oversized,
+                MediaNote = choice == null ? "" : (choice.Note ?? ""),
                 OutputStem = stem,
                 LayoutId = s.LayoutId,
                 WindowDcs = windowDcs,
@@ -508,7 +529,7 @@ namespace MPlot
                 StyleSheet = EffectiveStyleSheet(cfg),
                 PlotWithPlotStyles = cfg.PlotWithPlotStyles,
                 PlotWithLineweights = cfg.PlotWithLineweights,
-                Rotated90 = s.Rotated && cfg.RotateToBestFit,
+                Rotated90 = rotated,
                 OriginX = cfg.PlotOffsetX,
                 OriginY = cfg.PlotOffsetY,
                 PlotToFile = toFile,
@@ -696,6 +717,31 @@ namespace MPlot
                     PlotRequest req = BuildRequest(s, i, cfg, device, toFile, preserveLayout,
                                                    outDir, forceScale, forceDen);
                     req.ShowProgress = total == 1;
+
+                    // ★ P0-10：介质缺失判该张失败——绝不让 Plotter 退回设备默认纸
+                    //   （A4 打 A1 比例整图被裁还报成功）。
+                    if (req.MediaMissing)
+                    {
+                        s.Plotted = false;
+                        s.PdfPath = "";
+                        s.TempPdfPath = "";
+                        s.Error = "打印设备「" + device + "」里找不到可用纸张（" + label + "），已跳过该张，未生成 PDF";
+                        s.Status = SheetStatus.Failed;
+                        res.Failed++;
+                        res.Warnings.Add("第 " + (i + 1) + " 张 · " + label + "：找不到可用纸张介质，已判失败（请给该 PC3 添加对应图纸尺寸）");
+                        Logger.Warn("FAIL " + label + "：介质缺失");
+                        continue;
+                    }
+                    // 选纸偏差 >2mm / 跳级：进 Warnings，由结果窗提示（不阻断导出）
+                    if (req.MediaOversized || req.MediaDeviationMm > 2.0)
+                    {
+                        string msg = "第 " + (i + 1) + " 张 · " + label + "：实际纸张与标称偏差 "
+                                   + req.MediaDeviationMm.ToString("0.#") + "mm"
+                                   + (req.MediaOversized ? "（PC3 里没有能装下标称尺寸的纸张，已跳级）" : "")
+                                   + "，请核对 PDF 幅面与留白";
+                        res.Warnings.Add(msg);
+                        Logger.Warn(msg);
+                    }
 
                     // 单张先落任务临时目录，校验通过后再移到最终文件名：
                     // 失败/取消都不会在输出目录里留下半成品，单张失败也不污染其他已成功的 PDF。

@@ -459,12 +459,16 @@ namespace MPlot
         private double _ttX0 = -1, _ttY0 = -1, _ttX1 = -1, _ttY1 = -1;
         // 人工点选确认的锚点（归一化）+ 样例值
         private double _dnAx = -1, _dnAy = -1, _ttAx = -1, _ttAy = -1;
+        /// <summary>★ P0-6：本次录入的锚点语义（0=旧轴对齐包围盒，1=块局部包围盒）。</summary>
+        private int _anchorSpace = 0;
         private string _dnSample = "", _ttSample = "";
         // 是否启用点选识别（参考图2每个点取项后的复选框）
         private readonly CheckBox _useDn, _useTt;
         private readonly DataGridView _attrs = new DataGridView();
         private List<AttrInfo> _pickedAttrs = new List<AttrInfo>();
         private Extents2d? _pickedWcs;
+        /// <summary>★ P0-6：点取范围/锚点时选中的图框块参照，录入侧要用它做逆变换。</summary>
+        private ObjectId _pickedId = ObjectId.Null;
 
         public FrameEntry Result { get; private set; }
 
@@ -595,6 +599,7 @@ namespace MPlot
             _dnX0 = f.DnX0; _dnY0 = f.DnY0; _dnX1 = f.DnX1; _dnY1 = f.DnY1;
             _ttX0 = f.TtX0; _ttY0 = f.TtY0; _ttX1 = f.TtX1; _ttY1 = f.TtY1;
             _dnAx = f.DnAnchorX; _dnAy = f.DnAnchorY; _ttAx = f.TtAnchorX; _ttAy = f.TtAnchorY;
+            _anchorSpace = f.AnchorSpace;
             _dnSample = f.DnSample ?? ""; _ttSample = f.TtSample ?? "";
             _useDn.Checked = f.HasDnAnchor; _useTt.Checked = f.HasTtAnchor;
             _blockShown.Text = "图框对应的图块：" + (f.BlockName ?? "（未填）");
@@ -621,6 +626,7 @@ namespace MPlot
                 {
                     BlockReference br = tr.GetObject(id, OpenMode.ForRead) as BlockReference;
                     if (br == null) { Ui.Warn("选中的不是块参照"); return; }
+                    _pickedId = id;
                     string name = AcadUtil.EffectiveBlockName(br, tr);
                     _block.Text = name;
                     _blockShown.Text = "图框对应的图块：" + name;
@@ -754,15 +760,24 @@ namespace MPlot
             string val = AskPickText(label, cands, out chosen);
             if (val == null) { _conf.Text = "已取消点选"; return; }   // 用户取消
 
-            double x0 = (r.MinPoint.X - frame.MinPoint.X) / fw;
-            double y0 = (r.MinPoint.Y - frame.MinPoint.Y) / fh;
-            double x1 = (r.MaxPoint.X - frame.MinPoint.X) / fw;
-            double y1 = (r.MaxPoint.Y - frame.MinPoint.Y) / fh;
-            x0 = Math.Max(0, Math.Min(1, x0)); x1 = Math.Max(0, Math.Min(1, x1));
-            y0 = Math.Max(0, Math.Min(1, y0)); y1 = Math.Max(0, Math.Min(1, y1));
-            double ax = (chosen.X - frame.MinPoint.X) / fw;
-            double ay = (chosen.Y - frame.MinPoint.Y) / fh;
-            ax = Math.Max(0, Math.Min(1, ax)); ay = Math.Max(0, Math.Min(1, ay));
+            // ★ P0-6：区域与锚点一律存「块定义局部包围盒的归一化坐标」，录入走逆变换。
+            //   旧实现存的是相对 WCS 轴对齐包围盒的归一化坐标：图框旋转 90° 标题栏换角、
+            //   任意角度旋转包围盒宽高失真、镜像时方向全丢，批打时锚点会指错位置。
+            //   换算不了（取不到块参照/几何）时保留旧语义（AnchorSpace=0），
+            //   ApplyRegionAnchor 对旧语义 + 旋转/镜像图框会主动放弃锚点，不会读出错图号。
+            double x0, y0, x1, y1, ax, ay;
+            bool localOk = TryToLocalNorm(r, chosen, out x0, out y0, out x1, out y1, out ax, out ay);
+            if (!localOk)
+            {
+                double fw2 = frame.MaxPoint.X - frame.MinPoint.X, fh2 = frame.MaxPoint.Y - frame.MinPoint.Y;
+                x0 = Math.Max(0, Math.Min(1, (r.MinPoint.X - frame.MinPoint.X) / fw2));
+                y0 = Math.Max(0, Math.Min(1, (r.MinPoint.Y - frame.MinPoint.Y) / fh2));
+                x1 = Math.Max(0, Math.Min(1, (r.MaxPoint.X - frame.MinPoint.X) / fw2));
+                y1 = Math.Max(0, Math.Min(1, (r.MaxPoint.Y - frame.MinPoint.Y) / fh2));
+                ax = Math.Max(0, Math.Min(1, (chosen.X - frame.MinPoint.X) / fw2));
+                ay = Math.Max(0, Math.Min(1, (chosen.Y - frame.MinPoint.Y) / fh2));
+            }
+            _anchorSpace = localOk ? 1 : 0;
 
             if (field == "drawno")
             {
@@ -775,7 +790,63 @@ namespace MPlot
                 _ttAx = ax; _ttAy = ay; _ttSample = val; _useTt.Checked = true;
             }
             UpdateRegionInfo();
-            _conf.Text = "已确认" + label + "：\"" + val + "\"，位置已记住（批打时按同一位置识别每张图）";
+            _conf.Text = "已确认" + label + "：\"" + val + "\"，位置已记住（批打时按同一位置识别每张图）"
+                + (localOk ? "" : "；注意：未能换算到块局部坐标，已按旧语义保存，旋转/镜像图框上不生效");
+        }
+
+        /// <summary>
+        /// 把 WCS 下的区域矩形与锚点换算成「块定义局部包围盒的归一化坐标」（P0-6 录入侧逆变换）。
+        /// 成功返回 true；取不到块参照/几何时返回 false，由调用方退回旧语义。
+        /// </summary>
+        private bool TryToLocalNorm(Extents2d region, Point3d anchor,
+                                    out double x0, out double y0, out double x1, out double y1,
+                                    out double ax, out double ay)
+        {
+            x0 = y0 = x1 = y1 = ax = ay = 0;
+            if (_pickedId.IsNull) return false;
+            var doc = AcCore.DocumentManager.MdiActiveDocument;
+            if (doc == null) return false;
+            try
+            {
+                using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    BlockReference br = tr.GetObject(_pickedId, OpenMode.ForRead) as BlockReference;
+                    if (br == null) return false;
+                    Extents2d wcs = new Extents2d(region.MinPoint.X, region.MinPoint.Y,
+                                                  region.MaxPoint.X, region.MaxPoint.Y);
+                    FrameScanner.FrameGeom geom = FrameScanner.BuildGeom(br, tr, wcs);
+                    double lw = geom.LocalBox.MaxPoint.X - geom.LocalBox.MinPoint.X;
+                    double lh = geom.LocalBox.MaxPoint.Y - geom.LocalBox.MinPoint.Y;
+                    if (lw <= 0 || lh <= 0) return false;
+
+                    // 区域两个角点分别逆变换，再取包络（旋转后区域不再是轴对齐矩形）
+                    Point3d a = new Point3d(region.MinPoint.X, region.MinPoint.Y, 0);
+                    Point3d b = new Point3d(region.MaxPoint.X, region.MaxPoint.Y, 0);
+                    Point3d c = new Point3d(region.MinPoint.X, region.MaxPoint.Y, 0);
+                    Point3d d = new Point3d(region.MaxPoint.X, region.MinPoint.Y, 0);
+                    double n1x, n1y, n2x, n2y, n3x, n3y, n4x, n4y;
+                    if (!geom.WcsToLocalNorm(a, out n1x, out n1y)) return false;
+                    if (!geom.WcsToLocalNorm(b, out n2x, out n2y)) return false;
+                    if (!geom.WcsToLocalNorm(c, out n3x, out n3y)) return false;
+                    if (!geom.WcsToLocalNorm(d, out n4x, out n4y)) return false;
+                    x0 = Math.Max(0, Math.Min(1, Math.Min(Math.Min(n1x, n2x), Math.Min(n3x, n4x))));
+                    x1 = Math.Max(0, Math.Min(1, Math.Max(Math.Max(n1x, n2x), Math.Max(n3x, n4x))));
+                    y0 = Math.Max(0, Math.Min(1, Math.Min(Math.Min(n1y, n2y), Math.Min(n3y, n4y))));
+                    y1 = Math.Max(0, Math.Min(1, Math.Max(Math.Max(n1y, n2y), Math.Max(n3y, n4y))));
+
+                    double nax, nay;
+                    if (!geom.WcsToLocalNorm(anchor, out nax, out nay)) return false;
+                    ax = Math.Max(0, Math.Min(1, nax));
+                    ay = Math.Max(0, Math.Min(1, nay));
+                    tr.Commit();
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Verbose("锚点换算到块局部坐标失败：" + ex.Message);
+                return false;
+            }
         }
 
         /// <summary>候选文字点选窗：列出框选区域内的全部文字，用户点一个确认，返回其文字与中心点。</summary>
@@ -925,6 +996,7 @@ namespace MPlot
                 TtX1 = HasTt ? _ttX1 : -1, TtY1 = HasTt ? _ttY1 : -1,
                 DnAnchorX = HasDn ? _dnAx : -1, DnAnchorY = HasDn ? _dnAy : -1,
                 TtAnchorX = HasTt ? _ttAx : -1, TtAnchorY = HasTt ? _ttAy : -1,
+                AnchorSpace = (HasDn || HasTt) ? _anchorSpace : 0,
                 DnSample = HasDn ? _dnSample : "", TtSample = HasTt ? _ttSample : ""
             };
             DialogResult = DialogResult.OK;

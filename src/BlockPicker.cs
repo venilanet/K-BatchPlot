@@ -84,11 +84,14 @@ namespace MPlot
                         fc.Paper = null;
                     }
 
-                    Extents3d? ex = AcadUtil.FrameExtents(br, tr, defCache);
+                    // ★ P0-5：与 Scan 共用 FrameExtentsEx + IsFrameBoundaryAbnormal，
+                    //   动态块用求值后的匿名定义、隐藏/关闭/冻结实体不计入外框，
+                    //   异常判据由「面积 > 2 倍」改为「宽或高任一维度 > 1.05 倍」。
+                    AcadUtil.FrameExtentsInfo fex = AcadUtil.FrameExtentsEx(br, tr, defCache);
                     bool boundaryAbnormal = false;
                     Extents2d wcs;
                     double wMm = 0, hMm = 0;
-                    if (!ex.HasValue)
+                    if (fex == null)
                     {
                         // 取不到框：行照样保留（不丢弃用户明确选中的图框），窗口留空，
                         // 导出前检查会报「图纸打印范围无效」，请用户删掉或处理该行。
@@ -97,9 +100,11 @@ namespace MPlot
                     }
                     else
                     {
-                        Extents3d e = ex.Value;
+                        Extents3d e = fex.Extents;
                         double x0 = e.MinPoint.X, y0 = e.MinPoint.Y;
                         double x1 = e.MaxPoint.X, y1 = e.MaxPoint.Y;
+                        string abnormalReason;
+                        boundaryAbnormal = AcadUtil.IsFrameBoundaryAbnormal(fex, br, out abnormalReason);
                         if (x1 - x0 <= 0 || y1 - y0 <= 0)
                         {
                             wcs = new Extents2d(0, 0, 0, 0);
@@ -110,29 +115,40 @@ namespace MPlot
                             wcs = new Extents2d(x0, y0, x1, y1);
                             wMm = (x1 - x0) * mmPerUnit;
                             hMm = (y1 - y0) * mmPerUnit;
-                            boundaryAbnormal = IsBoundaryAbnormal(ex.Value, br);
                         }
                     }
+
+                    // ★ P0-6：几何上下文（块局部坐标 + BlockTransform），锚点/区域/纸张都走它
+                    FrameScanner.FrameGeom geom = FrameScanner.BuildGeom(br, tr, wcs);
+
+                    // ★ P0-6：文字只在本图框所在空间里读（模型/布局分开）
+                    try
+                    {
+                        BlockTableRecord ownerBtr = tr.GetObject(br.OwnerId, OpenMode.ForRead) as BlockTableRecord;
+                        if (ownerBtr != null) AttrReader.SetScanSpace(ownerBtr.ObjectId);
+                    }
+                    catch { }
 
                     SheetMeta meta = AttrReader.Read(br, tr, fc, wcs, cfg.TitleBarTextFallback);
 
                     // 区域/锚点细化（与 Scan 同一套，见 FrameScanner.ApplyRegionAnchor）：
-                    // 用户在图框库里框选过图号/图名范围或点取过锚点的，按每张图框的实际包围盒
-                    // 换算回 WCS 读当前图的文字。相对坐标与比例无关，同一图框 1:100、1:150
-                    // 读的都是同一相对位置；读不到才保留属性值。以前本路径不套用这套机制，
-                    // 框选的范围白框了，属性里带 J 的旧值就一直赢——第八轮已改。
-                    FrameScanner.ApplyRegionAnchor(fc, wcs, meta, fc.HasDnAnchor, fc.HasTtAnchor);
+                    // 用户在图框库里框选过图号/图名范围或点取过锚点的，按每张图框的块局部坐标
+                    // + BlockTransform 换算回 WCS 读当前图的文字（旋转/镜像同样正确）。
+                    FrameScanner.ApplyRegionAnchor(fc, geom, meta, fc.HasDnAnchor, fc.HasTtAnchor);
 
                     bool paperAuto = false;
                     // 只有实测尺寸有效时才按尺寸定纸张；取不到框的行保持原纸张（临时条目为空），
-                    // 不拿 0×0 去猜一张假纸张。同一图框以 1:100、1:150 插入时先除以插入比例还原，
-                    // 再识别（与 Scan 同一逻辑）；猜不到标准幅面时保留库纸张，绝不拿自定义覆盖。
+                    // 不拿 0×0 去猜一张假纸张。★ P0-6：纸张由「块局部宽高 × abs(插入比例)」得出，
+                    // 不再用旋转后的轴对齐包围盒（任意角度旋转时宽高失真，A1 会被认成自定义）。
                     Scale3d sc = AcadUtil.InsertionScale(br);
-                    double cw = wMm / sc.X, ch = hMm / sc.Y;
-                    if (wMm > 0 && hMm > 0
+                    double lwMm = (geom.LocalBox.MaxPoint.X - geom.LocalBox.MinPoint.X) * mmPerUnit;
+                    double lhMm = (geom.LocalBox.MaxPoint.Y - geom.LocalBox.MinPoint.Y) * mmPerUnit;
+                    double cw = lwMm > 0 ? lwMm * sc.X : wMm / sc.X;
+                    double ch = lhMm > 0 ? lhMm * sc.Y : hMm / sc.Y;
+                    if (cw > 0 && ch > 0
                         && (fc.Paper == null || !FrameScanner.PaperMatches(fc.Paper, cw, ch) || fc.Paper.IsCustom))
                     {
-                        PaperSpec g = PaperPresets.GuessScaled(wMm, hMm, sc.X, sc.Y,
+                        PaperSpec g = PaperPresets.GuessScaled(cw, ch, 1, 1,
                             fc.Paper == null ? "" : fc.Paper.Preset);
                         if (g != null && !g.IsCustom) { fc.Paper = g; paperAuto = true; }
                     }
@@ -185,6 +201,8 @@ namespace MPlot
                 }
                 tr.Commit();
             }
+            // ★ P0-6：本路径不走文字缓存，结束时必须复位空间限定，否则会污染后续读值
+            AttrReader.SetScanSpace(ObjectId.Null);
 
             if (res.Added.Count > 0)
                 res.Notes.Add("已加入 " + res.Added.Count + " 张图框。");
@@ -199,28 +217,6 @@ namespace MPlot
             if (res.Added.Count == 0 && skippedDup == 0 && skippedNonBlock == 0)
                 res.Notes.Add("没有加入任何图框。");
             return res;
-        }
-
-        /// <summary>
-        /// 边界交叉核对：定义法（FrameExtents，含隐藏实体）面积超过显示法
-        /// （参照自身 GeometricExtents）2 倍，即认为定义法不可信，标边界异常。
-        /// 显示法取不到时无法核对，不标（FrameExtents 本身已成功，Scan 同样会用它）。
-        /// 反方向（显示比定义大）是常态：属性文字在框外，不算异常。
-        /// </summary>
-        private static bool IsBoundaryAbnormal(Extents3d frameEx, BlockReference br)
-        {
-            try
-            {
-                Extents3d? geo = AcadUtil.TryExtents(br);
-                if (!geo.HasValue) return false;
-                double areaF = (frameEx.MaxPoint.X - frameEx.MinPoint.X)
-                             * (frameEx.MaxPoint.Y - frameEx.MinPoint.Y);
-                double areaG = (geo.Value.MaxPoint.X - geo.Value.MinPoint.X)
-                             * (geo.Value.MaxPoint.Y - geo.Value.MinPoint.Y);
-                if (areaG <= 0) return false;
-                return areaF > areaG * 2.0;
-            }
-            catch { return false; }
         }
 
         /// <summary>点选行的备注：来源「点选」+ 图号来源 + 纸张自动/实测 + 位置自动 + 待补充/边界异常。

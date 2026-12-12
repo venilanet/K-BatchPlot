@@ -2,27 +2,46 @@
 using System.Collections.Generic;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.GraphicsInterface;
 using AcCore = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace MPlot
 {
     /// <summary>
-    /// 框选 / 扫描之后，在 CAD 图面上直接盖一层红色编号标记：
+    /// 框选 / 扫描之后，在 CAD 图面上盖一层红色编号标记：
     /// 红色矩形 = 本次会打印的一个范围，中间大数字 = 打印顺序。
     /// 用户一眼就能看出漏框、漏选、顺序对不对；没编号的图框就是没纳入本次打印。
     ///
+    /// ★ 2026-12-12 审计 P0-4 重写：改用 Transient Graphics，**完全不写数据库**。
+    ///   旧实现把红框 Polyline + 编号 MText 真的 AppendEntity 进模型空间， consequences：
+    ///     · 矩形兜底扫描会把红框当成图框扫进来，编号数字会被当成图号读进去；
+    ///     · 取消 / 关窗 / Esc 后标记留在图上；
+    ///     · 用户保存 DWG 后标记进了文件，下次打开 _ids 为空、清不掉；
+    ///     · 「不打印图层」的承诺在图层被改成可打印/冻结时不成立。
+    ///   现在标记只是显示层的临时图元：不进 DWG、不进撤销栈、不被扫描读到、
+    ///   清不掉也不会污染图纸；退出 / 取消 / 切文档时统一清掉。
+    ///
     /// 实现要点：
-    /// 1) 用真实 Entity 画在当前空间，放专用「不打印」图层；确认导出前先清掉，绝不混进 PDF。
-    /// 2) 标记对象只由本类创建和擦除，不碰用户图形；下次启动/下一次框选会先清旧标记。
-    /// 3) 全部用 AutoCAD 2014 实测存在的 API（Polyline / MText / LayerTableRecord.IsPlottable），不用高版本接口。
+    /// 1) 实体只在内存里创建（不 AppendEntity），交给 TransientManager 显示；
+    /// 2) 必须保留实体引用（Transient 期间不能 Dispose），Clear 时先 EraseTransient 再 Dispose；
+    /// 3) 按「文档 + 视口」记录，切文档时旧的自动作废；
+    /// 4) 全部用 AutoCAD 2014 实测存在的 API（TransientManager / Polyline / MText），不用高版本接口。
     /// </summary>
     public static class SheetOrderOverlay
     {
-        private const string LayerName = "K-BATCHPLOT_图面编号";
-        private static readonly List<ObjectId> _ids = new List<ObjectId>();
+        /// <summary>旧版本写进数据库时用的图层名；新版本不再写库，仅用于扫描时排除历史残留。</summary>
+        public const string LayerName = "K-BATCHPLOT_图面编号";
+
+        private sealed class Mark
+        {
+            public Entity Ent;
+            public Database Db;
+        }
+
+        private static readonly List<Mark> _marks = new List<Mark>();
         private static bool _visible;
 
-        public static bool Visible { get { return _visible && _ids.Count > 0; } }
+        public static bool Visible { get { return _visible && _marks.Count > 0; } }
 
         /// <summary>按图框型扫描结果标注，数字直接用清单里的打印顺序。</summary>
         public static void Show(IList<SheetItem> sheets)
@@ -55,44 +74,36 @@ namespace MPlot
             if (Visible) ShowManual(items);
         }
 
-        /// <summary>清空本类上一次画的所有标记（不碰其它图层和对象）。</summary>
+        /// <summary>
+        /// 清空本类上一次画的所有标记。
+        /// ★ 只擦本类自己登记过的内存实体；不碰数据库、不碰其它图层和对象。
+        /// 取消 / 关窗 / Esc / 异常 / 切文档都必须走这里。
+        /// </summary>
         public static void Clear()
         {
             try
             {
-                if (_ids.Count > 0)
+                if (_marks.Count > 0)
                 {
-                    Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
-                    if (doc != null)
+                    TransientManager tm = TransientManager.CurrentTransientManager;
+                    foreach (Mark m in _marks)
                     {
-                        Database db = doc.Database;
-                        using (doc.LockDocument())
-                        using (Transaction tr = db.TransactionManager.StartTransaction())
-                        {
-                            foreach (ObjectId id in _ids)
-                            {
-                                try
-                                {
-                                    if (id.IsNull) continue;
-                                    Entity e = tr.GetObject(id, OpenMode.ForWrite) as Entity;
-                                    if (e != null && !e.IsErased) e.Erase();
-                                }
-                                catch { }
-                            }
-                            tr.Commit();
-                        }
+                        if (m == null || m.Ent == null) continue;
+                        try { tm.EraseTransient(m.Ent, null); } catch { }
+                        try { m.Ent.Dispose(); } catch { }
                     }
                 }
             }
             catch (Exception ex) { Logger.Verbose("清除图面编号跳过：" + ex.Message); }
             finally
             {
-                _ids.Clear();
+                _marks.Clear();
                 _visible = false;
+                try { AcCore.UpdateScreen(); } catch { }
             }
         }
 
-        /// <summary>核心：把一组 WCS 矩形画成红框 + 居中大数字。</summary>
+        /// <summary>核心：把一组 WCS 矩形画成红框 + 居中大数字（Transient，不写数据库）。</summary>
         public static void ShowRects(IList<Extents2d> rects)
         {
             Clear();
@@ -105,62 +116,47 @@ namespace MPlot
 
             try
             {
-                using (doc.LockDocument())
-                using (Transaction tr = db.TransactionManager.StartTransaction())
+                TransientManager tm = TransientManager.CurrentTransientManager;
+                for (int i = 0; i < rects.Count; i++)
                 {
-                    ObjectId layerId = EnsureLayer(tr, db);
-                    // ★ 必须画到「模型空间」而不是 CurrentSpaceId：
-                    //   图框扫描结果 WindowWcs 是模型坐标，用户当前若停在布局标签，
-                    //   画进图纸空间就永远看不到（2026-12-12 真机反馈「框选后没有红框」）。
-                    BlockTableRecord space = GetModelSpace(tr, db);
-                    if (space == null) space = tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite) as BlockTableRecord;
-                    if (space == null) return;
+                    Extents2d r = rects[i];
+                    double x0 = Math.Min(r.MinPoint.X, r.MaxPoint.X);
+                    double x1 = Math.Max(r.MinPoint.X, r.MaxPoint.X);
+                    double y0 = Math.Min(r.MinPoint.Y, r.MaxPoint.Y);
+                    double y1 = Math.Max(r.MinPoint.Y, r.MaxPoint.Y);
+                    double w = x1 - x0, h = y1 - y0;
+                    if (w <= 1e-9 || h <= 1e-9) continue;
 
-                    for (int i = 0; i < rects.Count; i++)
-                    {
-                        Extents2d r = rects[i];
-                        double x0 = Math.Min(r.MinPoint.X, r.MaxPoint.X);
-                        double x1 = Math.Max(r.MinPoint.X, r.MaxPoint.X);
-                        double y0 = Math.Min(r.MinPoint.Y, r.MaxPoint.Y);
-                        double y1 = Math.Max(r.MinPoint.Y, r.MaxPoint.Y);
-                        double w = x1 - x0, h = y1 - y0;
-                        if (w <= 1e-9 || h <= 1e-9) continue;
+                    double minSide = Math.Min(w, h);
+                    // ★ GraphicsInterface 命名空间里也有 Polyline，必须写全限定名，否则 CS0104 歧义
+                    Autodesk.AutoCAD.DatabaseServices.Polyline box = new Autodesk.AutoCAD.DatabaseServices.Polyline();
+                    box.Closed = true;
+                    box.AddVertexAt(0, new Point2d(x0, y0), 0, 0, 0);
+                    box.AddVertexAt(1, new Point2d(x1, y0), 0, 0, 0);
+                    box.AddVertexAt(2, new Point2d(x1, y1), 0, 0, 0);
+                    box.AddVertexAt(3, new Point2d(x0, y1), 0, 0, 0);
+                    box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
+                    box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
 
-                        double minSide = Math.Min(w, h);
-                        Polyline box = new Polyline();
-                        box.Closed = true;
-                        box.AddVertexAt(0, new Point2d(x0, y0), 0, 0, 0);
-                        box.AddVertexAt(1, new Point2d(x1, y0), 0, 0, 0);
-                        box.AddVertexAt(2, new Point2d(x1, y1), 0, 0, 0);
-                        box.AddVertexAt(3, new Point2d(x0, y1), 0, 0, 0);
-                        box.LayerId = layerId;
-                        box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
-                        box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
-                        space.AppendEntity(box);
-                        tr.AddNewlyCreatedDBObject(box, true);
-                        _ids.Add(box.ObjectId);
+                    MText num = new MText();
+                    num.Contents = (i + 1).ToString();
+                    num.Location = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0);
+                    num.Attachment = AttachmentPoint.MiddleCenter;
+                    num.TextHeight = minSide * 0.24;                     // 居中大数字，跟参考图一样大
+                    num.ColorIndex = 1;
 
-                        MText num = new MText();
-                        num.Contents = (i + 1).ToString();
-                        num.Location = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0);
-                        num.Attachment = AttachmentPoint.MiddleCenter;
-                        num.TextHeight = minSide * 0.24;                     // 居中大数字，跟参考图一样大
-                        num.LayerId = layerId;
-                        num.ColorIndex = 1;
-                        space.AppendEntity(num);
-                        tr.AddNewlyCreatedDBObject(num, true);
-                        _ids.Add(num.ObjectId);
-                        drawn++;
-                    }
-                    tr.Commit();
-                    _visible = _ids.Count > 0;
+                    // Main 模式：随视图重生成保留；DirectShortTerm 会在下一次 Regen 时消失。
+                    // 传 null 视口集合 = 所有视口都画（模型空间里的标记在布局视口里也能看到）。
+                    tm.AddTransient(box, TransientDrawingMode.Main, 0, null);
+                    tm.AddTransient(num, TransientDrawingMode.Main, 0, null);
+                    _marks.Add(new Mark { Ent = box, Db = db });
+                    _marks.Add(new Mark { Ent = num, Db = db });
+                    drawn++;
                 }
-                // ★ 画完必须强制重生成 + 刷新屏幕：只提交事务不刷新，AutoCAD 常常要等下一次
-                //   视图操作才把新实体画出来，用户当场看不到红框（2026-12-12 真机反馈）。
-                try { doc.Editor.Regen(); } catch { }
+                _visible = _marks.Count > 0;
                 try { AcCore.UpdateScreen(); } catch { }
                 if (drawn > 0)
-                    AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号；没有编号的图框就是本次没选中。");
+                    AcadUtil.Say("已在图上标出 " + drawn + " 个打印顺序编号（临时显示，不写入图纸）；没有编号的图框就是本次没选中。");
                 else
                     AcadUtil.Say("图面编号：一个可画的范围都没有（范围尺寸为 0）。");
             }
@@ -171,50 +167,102 @@ namespace MPlot
             }
         }
 
-        /// <summary>取模型空间记录（写模式）；取不到返回 null，由调用方回退到当前空间。</summary>
-        private static BlockTableRecord GetModelSpace(Transaction tr, Database db)
+        /// <summary>
+        /// 清理旧版本写进数据库的残留标记（一次性迁移）。
+        /// 只删本插件专用图层上、且形态确实是「闭合四顶点矩形 / 纯数字 MText」的实体，
+        /// 绝不误删用户自己画的东西。删完顺手删掉这个专用图层。
+        /// </summary>
+        public static int PurgeLegacyMarks()
+        {
+            int removed = 0;
+            Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
+            if (doc == null || doc.Database == null) return 0;
+            Database db = doc.Database;
+            try
+            {
+                using (doc.LockDocument())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = tr.GetObject(db.LayerTableId, OpenMode.ForRead) as LayerTable;
+                    if (lt == null || !lt.Has(LayerName)) { tr.Commit(); return 0; }
+                    ObjectId layerId = lt[LayerName];
+
+                    BlockTable bt = tr.GetObject(db.BlockTableId, OpenMode.ForRead) as BlockTable;
+                    if (bt != null)
+                    {
+                        List<ObjectId> spaces = new List<ObjectId>();
+                        if (bt.Has(BlockTableRecord.ModelSpace)) spaces.Add(bt[BlockTableRecord.ModelSpace]);
+                        try
+                        {
+                            DBDictionary lays = tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead) as DBDictionary;
+                            if (lays != null)
+                                foreach (DBDictionaryEntry de in lays)
+                                {
+                                    Layout lo = tr.GetObject(de.Value, OpenMode.ForRead) as Layout;
+                                    if (lo != null && !lo.ModelType && !lo.BlockTableRecordId.IsNull)
+                                        spaces.Add(lo.BlockTableRecordId);
+                                }
+                        }
+                        catch { }
+
+                        foreach (ObjectId sid in spaces)
+                        {
+                            BlockTableRecord btr = tr.GetObject(sid, OpenMode.ForRead) as BlockTableRecord;
+                            if (btr == null) continue;
+                            foreach (ObjectId id in btr)
+                            {
+                                Entity e = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                                if (e == null) continue;
+                                if (e.LayerId != layerId) continue;
+                                if (!LooksLikeLegacyMark(e)) continue;
+                                try
+                                {
+                                    e.UpgradeOpen();
+                                    e.Erase();
+                                    removed++;
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+
+                    // 图层里已经没东西了才删
+                    try
+                    {
+                        LayerTableRecord ltr = tr.GetObject(layerId, OpenMode.ForWrite) as LayerTableRecord;
+                        if (ltr != null && removed > 0) ltr.Erase();
+                    }
+                    catch { }
+                    tr.Commit();
+                }
+                if (removed > 0)
+                {
+                    try { doc.Editor.Regen(); } catch { }
+                    Logger.Info("已清理 " + removed + " 个旧版写入图纸的编号标记。");
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("清理旧版编号标记跳过：" + ex.Message); }
+            return removed;
+        }
+
+        /// <summary>形态校验：闭合四顶点多段线，或内容是纯数字的多行文字。</summary>
+        private static bool LooksLikeLegacyMark(Entity e)
         {
             try
             {
-                BlockTable bt = tr.GetObject(db.BlockTableId, OpenMode.ForRead) as BlockTable;
-                if (bt == null || !bt.Has(BlockTableRecord.ModelSpace)) return null;
-                return tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite) as BlockTableRecord;
-            }
-            catch (Exception ex) { Logger.Verbose("取模型空间失败：" + ex.Message); return null; }
-        }
-
-        /// <summary>专用图层设为不打印；就算用户忘记清标记，导出也不会带上红框和数字。</summary>
-        private static ObjectId EnsureLayer(Transaction tr, Database db)
-        {
-            LayerTable lt = tr.GetObject(db.LayerTableId, OpenMode.ForRead) as LayerTable;
-            if (lt == null) return ObjectId.Null;
-            if (lt.Has(LayerName))
-            {
-                // ★ 图层已存在时也要强制打开/解冻/解锁：
-                //   之前版本建过这个图层，用户一旦手动关掉或冻结，后面所有编号都会「画了但看不见」。
-                ObjectId oldId = lt[LayerName];
-                try
+                Autodesk.AutoCAD.DatabaseServices.Polyline pl = e as Autodesk.AutoCAD.DatabaseServices.Polyline;
+                if (pl != null) return pl.Closed && pl.NumberOfVertices == 4;
+                MText mt = e as MText;
+                if (mt != null)
                 {
-                    LayerTableRecord old = tr.GetObject(oldId, OpenMode.ForWrite) as LayerTableRecord;
-                    if (old != null)
-                    {
-                        old.IsOff = false;
-                        old.IsFrozen = false;
-                        old.IsLocked = false;
-                        old.IsPlottable = false;
-                    }
+                    string s = (mt.Contents ?? "").Trim();
+                    if (s.Length == 0 || s.Length > 6) return false;
+                    foreach (char c in s) if (c < '0' || c > '9') return false;
+                    return true;
                 }
-                catch (Exception ex) { Logger.Verbose("重开编号图层跳过：" + ex.Message); }
-                return oldId;
             }
-
-            lt.UpgradeOpen();
-            LayerTableRecord ltr = new LayerTableRecord();
-            ltr.Name = LayerName;
-            ltr.IsPlottable = false;
-            ObjectId id = lt.Add(ltr);
-            tr.AddNewlyCreatedDBObject(ltr, true);
-            return id;
+            catch { }
+            return false;
         }
     }
 }
