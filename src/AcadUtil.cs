@@ -929,34 +929,94 @@ namespace MPlot
                 return false;
             }
 
-            // 2) 复制到用户的 plotter 目录（AutoCAD 扫描这里）
+            // 2) 目标目录：先读当前 AutoCAD 轮廓的 PrinterConfigDir（注册表里写着真正生效的目录），
+            //    ★ 2026-12-12 实测：本机这个目录根本不存在（从没手动加过打印机），
+            //    旧逻辑只枚举「已存在的 Plotters 目录」→ 一个都找不到 → 补装直接失败。
+            //    现在按注册表拿到目录并创建，实在读不到才用默认路径兜底。
             List<string> targets = new List<string>();
             try
             {
-                string appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                string acadRoot = Path.Combine(appdata, "Autodesk");
-                if (Directory.Exists(acadRoot))
+                using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.Registry.CurrentUser
+                    .OpenSubKey(@"Software\Autodesk\AutoCAD"))
                 {
-                    foreach (string prod in Directory.GetDirectories(acadRoot, "AutoCAD *"))
-                        foreach (string rel in Directory.GetDirectories(prod, "R*"))
-                            foreach (string loc in Directory.GetDirectories(rel))
+                    if (root != null)
+                        foreach (string ver in root.GetSubKeyNames())
+                        {
+                            using (Microsoft.Win32.RegistryKey vk = root.OpenSubKey(ver))
                             {
-                                string pl = Path.Combine(loc, "Plotters");
-                                if (Directory.Exists(pl)) targets.Add(pl);
+                                if (vk == null) continue;
+                                foreach (string prod in vk.GetSubKeyNames())
+                                {
+                                    if (!prod.StartsWith("ACAD-", StringComparison.OrdinalIgnoreCase)) continue;
+                                    using (Microsoft.Win32.RegistryKey pk = vk.OpenSubKey(prod + @"\Profiles"))
+                                    {
+                                        if (pk == null) continue;
+                                        foreach (string pn in pk.GetSubKeyNames())
+                                        {
+                                            using (Microsoft.Win32.RegistryKey g = pk.OpenSubKey(pn + @"\General"))
+                                            {
+                                                if (g == null) continue;
+                                                object v = g.GetValue("PrinterConfigDir");
+                                                if (v == null) continue;
+                                                string dir = v.ToString();
+                                                if (!string.IsNullOrEmpty(dir) && !targets.Contains(dir)) targets.Add(dir);
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                        }
                 }
             }
-            catch (Exception ex) { Logger.Verbose("枚举 plotter 目录失败：" + ex.Message); }
+            catch (Exception ex) { Logger.Verbose("读注册表 PrinterConfigDir 失败：" + ex.Message); }
+
+            // 注册表读不到时兜底：按 AutoCAD 版本号拼默认 profile 目录
+            if (targets.Count == 0)
+            {
+                try
+                {
+                    string appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    string acadRoot = Path.Combine(appdata, "Autodesk");
+                    if (Directory.Exists(acadRoot))
+                    {
+                        foreach (string prod in Directory.GetDirectories(acadRoot, "AutoCAD *"))
+                            foreach (string rel in Directory.GetDirectories(prod, "R*"))
+                                foreach (string loc in Directory.GetDirectories(rel))
+                                    targets.Add(Path.Combine(loc, "Plotters"));
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("枚举 plotter 目录失败：" + ex.Message); }
+            }
 
             bool copied = false;
+            string tplStyles = Path.Combine(Path.GetDirectoryName(template), "Plot Styles");
             foreach (string t in targets)
             {
                 try
                 {
+                    // 目录不存在就建（AutoCAD 允许在 profile 目录里放 PC3）
+                    if (!Directory.Exists(t)) Directory.CreateDirectory(t);
                     string dst = Path.Combine(t, "DWG To PDF.pc3");
                     if (!File.Exists(dst)) File.Copy(template, dst, false);
                     copied = true;
                     Logger.Info("已补装 DWG To PDF.pc3 → " + t);
+
+                    // ★ 顺带补打印样式表：本机 plotter 目录是空的，连 monochrome.ctb 都没有，
+                    //   日志里 `SetCurrentStyleSheet 调用跳过：eInvalidInput` 就是它缺了。
+                    //   缺 CTB 时颜色/线宽按默认走，视觉上「不是我要的黑白」。
+                    if (Directory.Exists(tplStyles))
+                    {
+                        string dstStyles = Path.Combine(t, "Plot Styles");
+                        if (!Directory.Exists(dstStyles)) Directory.CreateDirectory(dstStyles);
+                        foreach (string f in Directory.GetFiles(tplStyles))
+                        {
+                            string ext = Path.GetExtension(f).ToLowerInvariant();
+                            if (ext != ".ctb" && ext != ".stb") continue;
+                            string d2 = Path.Combine(dstStyles, Path.GetFileName(f));
+                            try { if (!File.Exists(d2)) File.Copy(f, d2, false); } catch { }
+                        }
+                        Logger.Info("已补齐打印样式表 → " + dstStyles);
+                    }
                 }
                 catch (Exception ex) { Logger.Verbose("复制 PC3 失败：" + t + "：" + ex.Message); }
             }
