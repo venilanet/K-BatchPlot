@@ -32,7 +32,6 @@ namespace MPlot
     {
         private readonly List<SheetItem> _items;
         private readonly DataGridView _grid = new DataGridView();
-        private readonly Label _hint;
         private readonly ComboBox _paper = Ui.D(PaperPresets.Names, 170,
         PaperPresets.Names.Contains("A3")? 3: 0);
         private readonly TextBox _den = Ui.T("0", 70); // 0 = 用自动/已配置比例
@@ -70,24 +69,23 @@ namespace MPlot
             Text = "批打 PDF —— 确认图纸清单";
             Font = Ui.Font9;
             StartPosition = FormStartPosition.CenterScreen;
+            // ★ 第三轮：原版声明 dpiAware=true，界面按系统 DPI 整体缩放，所以在 125%/150% 缩放下也不压字。
+            //   WinForms 默认不缩放（AutoScaleDimensions 为空），高分屏上控件会挤在一起。
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             ClientSize = new Size(1120, 700);
             MinimumSize = new Size(900, 560);
 
-            // ★ 第三批：日常只留一句话。原来的两大段说明把第一次用的人淹没了，
-            //   而且大部分在讲「高级」里才有的功能。详细说明挪到「高级」面板展开后可见。
-            // ★ 2026-12-12 真机第二次反馈：仍然压字。根因不是文字太长，而是
-            //   「AutoSize 的 FlowLayoutPanel → AutoSize 的 Panel → AutoSize 的 Flow」三层嵌套，
-            //   换行 Label 的运行时高度算不回来，Dock=Top 拿到的还是旧高度，内容溢出盖到表格上。
-            //   现在改成：一行固定高度短提示 + 固定高度高级面板（超高可滚动），不再靠 AutoSize 撑。
-            _hint = Ui.L("图上红框 = 要打的图，序号 = 打印顺序。核对无误点右下角「导出 PDF」；框错了点「重新框选」，图号图名读错了点「定位图名/图号」。", 0);
-            _hint.AutoSize = false;
-            _hint.Height = 26;
-            _hint.Width = 1090;
-            _hint.Padding = new Padding(0, 2, 4, 2);
+            // ★ 第三轮（参照原版）：清单窗不再有任何顶部说明文字。
+            //   原版主对话框是「清单占 73% + 底部两行」，用户看图不看字；
+            //   旧版两轮压字都源于这段会换行的长提示。说明只在状态行给一句、其余进右键菜单和「使用说明.txt」。
 
-            _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 130, 0);
+            // ★ 第三轮（参照原版「序号、顺序设置」）：排序方式二选一为主 ——
+            //   按图框优先级+图号 / 按图中位置（上到下、行内左到右）；另保留图名、纸张两种。
+            //   选过就记住（写回 cfg.SortMode），下次打开还是上次的方式。
+            _filter = Ui.D(new[] { "全部图纸", "重复图号", "重复文件名", "文件名为空", "异常图纸"}, 118, 0);
             _filter.SelectedIndexChanged += delegate { ApplyFilter();};
-            _sort = Ui.D(new[] { "默认顺序", "按图号排序", "按图名排序", "按纸张排序"}, 130, 0);
+            _sort = Ui.D(new[] { "按图框优先级+图号", "按图号", "按图中位置", "按布局顺序", "按图名", "按纸张"}, 132, SortIndexOf(_cfg.SortMode));
             _sortHandler = delegate { SortList(); };
             _sort.SelectedIndexChanged += _sortHandler;
             _mergePdf = Ui.C("合并导出为一个 PDF", _cfg.MergePdf);
@@ -152,129 +150,114 @@ namespace MPlot
             };
             _grid.RowPostPaint += delegate(object s, DataGridViewRowPostPaintEventArgs e) { PaintRowNo(e);};
 
-            FlowLayoutPanel top = new FlowLayoutPanel
+            // ================================================================
+            // 界面布局（第三轮，按 MSteel 原版比例重做）
+            //
+            // 原版主对话框 543×292 对话单位：清单 ListView 占 529×212（约 73% 高度），
+            // 下面只有两行 —— 设置行（打印样式/输出格式/合并/存储路径）+ 按钮行（打印/取消）。
+            // 没有说明段落、没有高级折叠、没有顶部按钮墙，所以怎么拉都不压字。
+            //
+            // 旧版把 226px 的顶部提示 + 152px 的高级面板堆在列表上面，列表只剩一半高度，
+            // 换行文字还算不准高度，压字压了两轮。现在：
+            //   · 列表 Fill 占主体（约 85%）
+            //   · 底部固定 88px：设置行（筛选/排序/批量纸张/比例/合并）+ 按钮行
+            //   · 批量工具（命名规则/图号重排/纸张统计/导出 CSV/清编号/图框库/上移下移…）
+            //     全部收进列表右键菜单 —— 不常用的东西不占界面。
+            // ================================================================
+            Panel bottom = new Panel { Dock = DockStyle.Bottom, Height = 88, Padding = new Padding(10, 2, 10, 4) };
+
+            // 按钮行：Dock=Bottom，高 42。左半边是查看类操作，右半边是「取消 / 导出」。
+            Panel btnBar = new Panel { Dock = DockStyle.Bottom, Height = 42, Padding = new Padding(0, 4, 0, 2) };
+            FlowLayoutPanel btnLeft = new FlowLayoutPanel
             {
-                FlowDirection = FlowDirection.TopDown, Dock = DockStyle.Top,
-                AutoSize = false, Height = 226,        // 固定高度：内容再长也不会压到表格上
-                WrapContents = false,
-                Padding = new Padding(10, 8, 10, 4)
+                Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false, AutoSize = false, Padding = new Padding(0)
             };
-            top.Controls.Add(_hint);
-
-            // ★ 第二轮：用户明确「高级里面的还是不用隐藏吧」——默认展开，按钮初始就是「收起高级」。
-            //   每次打开都默认展开（不记上次状态，避免有人收起后再也找不到），用户可手动收起。
-            Button advBtn = null;
-            // ★ 2026-12-12 真机第二次反馈：高级区仍然压字（按钮行盖住彼此、说明盖住筛选行）。
-            //   三层 AutoSize 嵌套高度不可靠 → 改成固定高度面板 + 可滚动，内容实在长就滚动，绝不再压字。
-            Panel adv = new Panel
-            {
-                AutoSize = false, Height = 152, Width = 1090,
-                Visible = true, Padding = new Padding(0, 2, 0, 0),
-                AutoScroll = true
-            };
-            FlowLayoutPanel advFlow = new FlowLayoutPanel
-            {
-                FlowDirection = FlowDirection.TopDown, AutoSize = false,
-                Height = 150, Width = 1066, WrapContents = false,
-                Padding = new Padding(0)
-            };
-            // ★ 原来这里是一段 200 多字的说明，换行后高度不可控，正是压字的直接原因。
-            //   压成一行短提示；完整说明留在「使用说明.txt」里。
-            advFlow.Controls.Add(Ui.L("纸张列可单张下拉改；比例自动=实测÷纸张；多行选中后点按钮可批量改。", 0, 1040));
-            advFlow.Controls.Add(Ui.Row(
-            Ui.L("筛选", 40), _filter,
-            Ui.L("排序", 40), _sort,
-            Ui.L("「异常图纸」= 导出前检查会报错的行", 0, 320)));
-            advFlow.Controls.Add(Ui.Row(
-            Ui.L("批量纸张", 70), _paper,
-            Ui.L("比例分母(0=自动)", 110), _den,
-            Ui.B("应用纸张", delegate { ApplyPaperToSelected();}, 96),
-            Ui.B("应用比例", delegate { ApplyDenToSelected();}, 96),
-            Ui.B("应用命名规则", delegate { ApplyNamingToSelected();}, 110),
-            Ui.B("定位选中图纸", delegate { LocateSelected();}, 110),
-            Ui.B("图号重排", delegate { Renumber();}, 96)));
-            advFlow.Controls.Add(Ui.Row(
-            Ui.B("删除选中", delegate { DeleteSelected();}, 96),
-            Ui.B("清空清单", delegate { ClearList();}, 96),
-            Ui.B("纸张统计", delegate { ShowStat();}, 96),
-            Ui.B("导出目录CSV", delegate { ExportCsv();}, 120),
-            Ui.B("清编号", delegate { SheetOrderOverlay.Clear();}, 76),
-            Ui.B("管理图框库", delegate { ManageLibrary();}, 110)));
-            adv.Controls.Add(advFlow);
-
-            advBtn = Ui.B("收起高级", null, 90);
-            advBtn.Click += delegate
-            {
-                adv.Visible = !adv.Visible;
-                advBtn.Text = adv.Visible ? "收起高级" : "展开高级";
-                top.Height = adv.Visible ? 226 : 76;
-            };
-            // ★ 第二轮：日常行按用户实际用法排 ——
-            //   预览（选中/全部）、回图上看编号、定位图名图号、重新框选，全部放在这一行，
-            //   不再藏进折叠的高级里（用户原话：打印预览找不到了、不知道选了哪些、指南入口太远）。
-            top.Controls.Add(Ui.Row(
-            Ui.B("上移", delegate { MoveRow(-1);}, 64),
-            Ui.B("下移", delegate { MoveRow(1);}, 64),
-            Ui.B("预览选中", delegate { PreviewSelected();}, 92),
-            Ui.B("预览全部", delegate { PreviewAll();}, 92),
-            Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 118),
-            Ui.B("定位图名/图号", delegate { LocateFields();}, 126),
-            Ui.B("点选图框", delegate { PickBlocks();}, 96),
-            Ui.B("重新框选", delegate { Reselect();}, 92),
-            advBtn));
-            top.Controls.Add(adv);
-
-            // 宽度随窗体走：窗口拉宽 / 缩窄时，提示行与高级面板跟着变，不会固定 1090 在窄窗里溢出。
-            EventHandler fitWidth = delegate
-            {
-                try
-                {
-                    int w = Math.Max(520, ClientSize.Width - 30);
-                    _hint.Width = w;
-                    adv.Width = w;
-                    advFlow.Width = Math.Max(480, w - 24);
-                }
-                catch { }
-            };
-            Resize += fitWidth;
-
-            _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
-            // ★ 底部两行必须用「固定高度 Panel + 明确 Dock」，不能用 AutoSize 的 RightToLeft 嵌套：
-            //   AutoSize 的 FlowLayoutPanel 在 RightToLeft 下算宽度会塌成 0，按钮直接被裁掉看不见
-            //   （2026-12-12 真机截图：底部只剩统计文字，「确认导出 PDF」和「取消」整个消失）。
-            Panel bottom = new Panel { Dock = DockStyle.Bottom, Height = 84, Padding = new Padding(10, 4, 10, 6) };
-
-            // 统计文字：Fill。★ 必须最先 Add —— WinForms 按「最后加入的子控件先停靠」排布，
-            //   Fill 先加才会排在最后、拿到剩余空间；先加 Top/Right 的话 Fill 会把整块吃掉。
-            _stat.Dock = DockStyle.Fill;
-            _stat.TextAlign = ContentAlignment.MiddleLeft;
-            _stat.Padding = new Padding(0, 4, 8, 0);
-            bottom.Controls.Add(_stat);
-
-            // 按钮行：右对齐固定宽度条，按钮从右往左排，宽度写死不会塌。
-            FlowLayoutPanel btnRow = new FlowLayoutPanel
+            btnLeft.Controls.Add(Ui.B("预览选中", delegate { PreviewSelected();}, 92));
+            btnLeft.Controls.Add(Ui.B("预览全部", delegate { PreviewAll();}, 92));
+            btnLeft.Controls.Add(Ui.B("定位图名/图号", delegate { LocateFields();}, 126));
+            btnLeft.Controls.Add(Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 118));
+            btnLeft.Controls.Add(Ui.B("生成目录", delegate { ExportCsv();}, 90));
+            FlowLayoutPanel btnRight = new FlowLayoutPanel
             {
                 Dock = DockStyle.Right, Width = 300, FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = false, AutoSize = false, Padding = new Padding(0, 4, 0, 0)
+                WrapContents = false, AutoSize = false, Padding = new Padding(0)
             };
-            btnRow.Controls.Add(_confirmBtn);
-            btnRow.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
-            bottom.Controls.Add(btnRow);
+            _confirmBtn = Ui.B("导出 PDF (" + _items.Count + " 张)", delegate { Confirm();}, 190);
+            btnRight.Controls.Add(_confirmBtn);
+            btnRight.Controls.Add(Ui.B("取消", delegate { Close();}, 90));
+            // 先后顺序：先加 Fill、后加 Right（WinForms 最后加入的先停靠）
+            btnBar.Controls.Add(btnLeft);
+            btnBar.Controls.Add(btnRight);
 
-            FlowLayoutPanel mergeRow = new FlowLayoutPanel
+            // 设置行：Dock=Top，高 40，一行放完。宽度不够时自动换行也不会压字（容器固定高 + 内部可滚）。
+            FlowLayoutPanel setRow = new FlowLayoutPanel
             {
-                Dock = DockStyle.Top, Height = 32, FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false, AutoSize = false
+                Dock = DockStyle.Top, Height = 40, FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false, AutoSize = false, Padding = new Padding(0, 2, 0, 0),
+                AutoScroll = true
             };
-            mergeRow.Controls.Add(_mergePdf);
-            mergeRow.Controls.Add(Ui.L("合集文件名", 80));
-            mergeRow.Controls.Add(_mergedName);
-            mergeRow.Controls.Add(Ui.L("不用写 .pdf；留空 = 图纸合集.pdf；确认后写回打印设置", 400));
-            bottom.Controls.Add(mergeRow);
+            _filter.Width = 118;
+            _sort.Width = 132;
+            _paper.Width = 140;
+            _mergedName.Width = 150;
+            setRow.Controls.Add(Ui.L("筛选", 38));
+            setRow.Controls.Add(_filter);
+            setRow.Controls.Add(Ui.L("排序", 38));
+            setRow.Controls.Add(_sort);
+            setRow.Controls.Add(Ui.L("纸张", 38));
+            setRow.Controls.Add(_paper);
+            setRow.Controls.Add(Ui.B("应用", delegate { ApplyPaperToSelected();}, 54));
+            setRow.Controls.Add(Ui.L("比例", 38));
+            setRow.Controls.Add(_den);
+            setRow.Controls.Add(Ui.B("应用", delegate { ApplyDenToSelected();}, 54));
+            setRow.Controls.Add(_mergePdf);
+            setRow.Controls.Add(_mergedName);
+            bottom.Controls.Add(setRow);
+            bottom.Controls.Add(btnBar);
 
-            Controls.Add(_grid);
-            Controls.Add(top);
-            Controls.Add(bottom);
+            // ================================================================
+            // 右键菜单：原版把「序号排序 / 生成目录 / 中断打印」放在按钮行，
+            // 其余批量操作靠列头点击。我们保留常用三个在按钮行，其余全进右键菜单 ——
+            // 界面干净，功能不丢，也不会再出现「按钮墙压字」。
+            // ================================================================
+            ContextMenuStrip menu = new ContextMenuStrip { Font = Ui.Font9 };
+            menu.Items.Add("预览选中行", null, delegate { PreviewSelected();});
+            menu.Items.Add("预览全部", null, delegate { PreviewAll();});
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("定位图名 / 图号（就地校准）", null, delegate { LocateFields();});
+            menu.Items.Add("在图上高亮选中图纸", null, delegate { LocateSelected();});
+            menu.Items.Add("回图上看编号", null, delegate { ShowOrderMarks();});
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("上移", null, delegate { MoveRow(-1);});
+            menu.Items.Add("下移", null, delegate { MoveRow(1);});
+            menu.Items.Add("图号重排", null, delegate { Renumber();});
+            menu.Items.Add("序号格式…（位数/起始/前缀）", null, delegate { EditIndexFormat();});
+            menu.Items.Add("应用命名规则", null, delegate { ApplyNamingToSelected();});
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("删除选中行", null, delegate { DeleteSelected();});
+            menu.Items.Add("清空清单", null, delegate { ClearList();});
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("纸张统计", null, delegate { ShowStat();});
+            menu.Items.Add("导出目录 CSV", null, delegate { ExportCsv();});
+            menu.Items.Add("管理图框库", null, delegate { ManageLibrary();});
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("点选图框追加", null, delegate { PickBlocks();});
+            menu.Items.Add("重新框选（回图上重选）", null, delegate { Reselect();});
+            menu.Items.Add("清除图上编号", null, delegate { SheetOrderOverlay.Clear();});
+            _grid.ContextMenuStrip = menu;
+
+            // 状态行：贴窗体最底（WinForms 规则：最后加入的子控件最先停靠）。
+            // 只显示一张统计/提示，不进按钮区，也不占列表高度。
+            _stat.Dock = DockStyle.Bottom;
+            _stat.AutoSize = false;
+            _stat.Height = 24;
+            _stat.TextAlign = ContentAlignment.MiddleLeft;
+            _stat.Padding = new Padding(12, 0, 0, 0);
+
+            Controls.Add(_grid);      // Fill：最后停靠，拿剩余高度（约 85%）
+            Controls.Add(bottom);     // Bottom：设置行 + 按钮行
+            Controls.Add(_stat);      // Bottom：贴最底的状态行
             // ★ 无论确认导出、取消还是异常关闭，临时编号与高亮都不能留在图上（审计 P0-4）。
             FormClosing += delegate
             {
@@ -286,6 +269,19 @@ namespace MPlot
                     try { if (File.Exists(p)) File.Delete(p); } catch { }
                 }
                 _previewTemp.Clear();
+            };
+            // 屏幕约束：DPI 放大后窗体可能超出工作区，显示时按可用区域收一下（列表仍 Fill 自适应）。
+            Shown += delegate
+            {
+                try
+                {
+                    Rectangle wa = Screen.FromControl(this).WorkingArea;
+                    int maxW = Math.Max(880, wa.Width - 40);
+                    int maxH = Math.Max(520, wa.Height - 60);
+                    if (Width > maxW || Height > maxH)
+                        Size = new Size(Math.Min(Width, maxW), Math.Min(Height, maxH));
+                }
+                catch { }
             };
             RefreshGrid();
         }
@@ -1021,22 +1017,64 @@ namespace MPlot
                 int idx = _items.IndexOf(s);
                 if (idx >= 0 && idx < _grid.Rows.Count) _grid.Rows[idx].Selected = true;
             }
+            // ★ 第三轮：原版「序号、顺序设置」选完就记住。0~3 是全局偏好，写回配置；
+            //   4/5 是本清单临时视图，不污染全局设置。
+            if (mode >= 0 && mode <= 3)
+            {
+                SortMode want = SortModeOfIndex(mode);
+                if (_cfg.SortMode != want)
+                {
+                    _cfg.SortMode = want;
+                    try { _cfg.Save(); } catch (Exception ex) { Logger.Verbose("记住排序方式失败：" + ex.Message); }
+                }
+            }
+            // ★ 排序变了，图上红框里的数字必须跟着变（原版要求：红框数字 = 最终打印顺序）。
+            try { SheetOrderOverlay.RefreshIfVisible(_items); } catch (Exception ex) { Logger.Verbose("排序后刷新编号失败：" + ex.Message); }
         }
 
-        /// <summary>真正重排 _items（不改网格、不改选中）。mode：0 默认 1 图号 2 图名 3 纸张 4 文件名。</summary>
+        /// <summary>下拉索引 ↔ 配置里的 SortMode（只覆盖 0~3；4 图名 / 5 纸张 / 6 文件名是清单局部排序）。</summary>
+        internal static int SortIndexOf(SortMode m)
+        {
+            if (m == SortMode.DrawNo) return 1;
+            if (m == SortMode.BlockPosition) return 2;
+            if (m == SortMode.LayoutOrder) return 3;
+            return 0;
+        }
+
+        private static SortMode SortModeOfIndex(int i)
+        {
+            if (i == 1) return SortMode.DrawNo;
+            if (i == 2) return SortMode.BlockPosition;
+            if (i == 3) return SortMode.LayoutOrder;
+            return SortMode.Priority;
+        }
+
+        /// <summary>真正重排 _items（不改网格、不改选中）。
+        /// mode：0~3 走 FrameScanner.Sort（与原版两种排序规则一致）；4 图名；5 纸张；6 文件名（仅列头用）。</summary>
         private void SortItemsBy(int mode)
         {
-            if (mode == 1)
+            if (mode >= 0 && mode <= 3)
             {
-                List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.DrawNo ?? "");
-                _items.Clear(); _items.AddRange(sorted);
+                // ★ 复用扫描器里的排序内核（含图框优先级 / 图中位置两种原版规则），
+                //   不在这里重写一遍，避免两处规则不一致。
+                SortMode keep = _cfg.SortMode;
+                List<SheetItem> sorted;
+                try
+                {
+                    _cfg.SortMode = SortModeOfIndex(mode);
+                    sorted = FrameScanner.Sort(_items, _cfg);
+                }
+                finally { _cfg.SortMode = keep; }
+                _items.Clear();
+                _items.AddRange(sorted);
+                return;
             }
-            else if (mode == 2)
+            if (mode == 4)
             {
                 List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.Title ?? "");
                 _items.Clear(); _items.AddRange(sorted);
             }
-            else if (mode == 3)
+            else if (mode == 5)
             {
                 _items.Sort(delegate(SheetItem a, SheetItem b)
                 {
@@ -1045,7 +1083,7 @@ namespace MPlot
                     return string.Compare(PaperDisplay(a), PaperDisplay(b), StringComparison.OrdinalIgnoreCase);
                 });
             }
-            else if (mode == 4)
+            else if (mode == 6)
             {
                 List<SheetItem> sorted = FrameScanner.NaturalSort(_items, x => x.FileStem ?? "");
                 _items.Clear(); _items.AddRange(sorted);
@@ -1067,16 +1105,17 @@ namespace MPlot
             if (_items.Count <= 1) return;
             int mode;
             if (columnIndex == C_DN) mode = 1;
-            else if (columnIndex == C_TITLE) mode = 2;
-            else if (columnIndex == C_PAPER) mode = 3;
-            else if (columnIndex == C_FILE) mode = 4;
+            else if (columnIndex == C_TITLE) mode = 4;
+            else if (columnIndex == C_PAPER) mode = 5;
+            else if (columnIndex == C_FILE) mode = 6;
             else return;   // 序号/预览/版次/状态/方向/删除列不排序
 
             List<SheetItem> sel = SelectedItems();
             SortItemsBy(mode);
             RenumberIndex();
-            // 同步顶部下拉显示（不依赖它的 SelectedIndexChanged）
-            if (_sort != null && _sort.SelectedIndex != mode && mode <= 3)
+            // 同步下拉显示（不依赖它的 SelectedIndexChanged）。本清单独有的图名/纸张/文件名排序，
+            // 下拉里没有对应项时保持原选择，也不写回配置。
+            if (_sort != null && mode <= 3 && _sort.SelectedIndex != mode)
             {
                 _sort.SelectedIndexChanged -= _sortHandler;
                 _sort.SelectedIndex = mode;
@@ -1088,6 +1127,44 @@ namespace MPlot
                 int idx = _items.IndexOf(s);
                 if (idx >= 0 && idx < _grid.Rows.Count) _grid.Rows[idx].Selected = true;
             }
+            try { SheetOrderOverlay.RefreshIfVisible(_items); } catch (Exception ex) { Logger.Verbose("排序后刷新编号失败：" + ex.Message); }
+        }
+
+        /// <summary>
+        /// ★ 第三轮（参照原版「序号、顺序设置」）：序号格式小窗 —— 位数 / 起始 / 前缀 / 后缀。
+        /// 改完立刻重算全清单文件名，并把设置写回配置（下次打开还是这套格式）。
+        /// 因为会覆盖手工改过的文件名，所以先明确告知会重算几张、用户点确定才动手。
+        /// </summary>
+        private void EditIndexFormat()
+        {
+            try { _grid.EndEdit(); } catch { }
+            int digits, startNum; string pre, suf;
+            using (IndexFormatForm f = new IndexFormatForm(_cfg))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+                digits = f.Digits; startNum = f.StartValue; pre = f.Prefix; suf = f.Suffix;
+            }
+            bool changed = digits != _cfg.IndexDigits || startNum != _cfg.IndexStart
+                || (pre ?? "") != (_cfg.IndexPrefix ?? "") || (suf ?? "") != (_cfg.IndexSuffix ?? "");
+            if (!changed) return;
+            if (_items.Count > 0)
+            {
+                DialogResult ok = MessageBox.Show(
+                    "序号格式会应用到清单里全部 " + _items.Count + " 张图纸，\r\n"
+                    + "包括你在表格里手工改过的文件名（会被重新生成）。\r\n\r\n继续吗？",
+                    "序号格式", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                if (ok != DialogResult.Yes) return;
+            }
+            _cfg.IndexDigits = digits;
+            _cfg.IndexStart = startNum;
+            _cfg.IndexPrefix = pre;
+            _cfg.IndexSuffix = suf;
+            try { _cfg.Save(); } catch (Exception ex) { Logger.Verbose("保存序号格式失败：" + ex.Message); }
+            for (int i = 0; i < _items.Count; i++)
+                _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
+            MarkDuplicates();
+            RefreshGrid();
+            UpdateStat();
         }
 
         /// <summary>图号重排：按当前顺序给目标行（选中行，没选就全部可见行）重新编号为 图号前缀+序号。</summary>

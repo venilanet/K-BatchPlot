@@ -21,7 +21,7 @@
 -->
 <ApplicationPackage
     SchemaVersion="1.0"
-    AppVersion="3.1.1"
+    AppVersion="3.2.0"
     ProductCode="{9F2B6C41-7A8D-4E35-B1C0-3D6E5A2F8B70}"
     Name="K-批量打印"
     Description="图框型批量打印到 PDF、图纸目录、PDF 合集"

@@ -660,6 +660,14 @@ namespace MPlot
         public bool SortDescending { get; set; }
         public string ProjectPrefix { get; set; }
         public string DateFormat { get; set; }
+        /// <summary>★ 第三轮：文件名里 {序号} 的位数（1~6，默认 2 → 01、02…）。</summary>
+        public int IndexDigits { get; set; }
+        /// <summary>★ 第三轮：{序号} 的起始值（默认 1；从 0 或 100 起编号都支持）。</summary>
+        public int IndexStart { get; set; }
+        /// <summary>★ 第三轮：{序号} 前面固定加的字符（如 "DWG-"）。空 = 不加。</summary>
+        public string IndexPrefix { get; set; }
+        /// <summary>★ 第三轮：{序号} 后面固定加的字符（如 "_"）。空 = 不加。</summary>
+        public string IndexSuffix { get; set; }
         /// <summary>命名模板符号 → 字段。默认 A=图号 B=版次 C=图名 T=版次(兼容别名) N=序号 D=日期 P=项目前缀</summary>
         public Dictionary<string, string> TokenMap { get; set; }
 
@@ -792,6 +800,12 @@ namespace MPlot
             SortDescending = false;
             ProjectPrefix = "";
             DateFormat = "yyyyMMdd";
+            // ★ 第三轮（参照原版「序号、顺序设置」）：序号位数 / 起始 / 前后缀独立设置。
+            //   默认 2 位、从 1 开始、无前后缀 → 输出 "01" "02"…，与旧版完全一致（不改变已有习惯）。
+            IndexDigits = 2;
+            IndexStart = 1;
+            IndexPrefix = "";
+            IndexSuffix = "";
             TokenMap = new Dictionary<string, string>
             {
                 { "A", "图号" }, { "B", "版次" }, { "C", "图名" },

@@ -89,7 +89,7 @@ namespace MPlot
                     return s == null || s.Config == null || s.Config.Paper == null
                         ? "" : (s.Config.Paper.Preset ?? "");
                 case "序号": case "n": case "index": case "no":
-                    return index.ToString("00");
+                    return FormatIndex(index, cfg);
                 case "日期": case "d": case "date":
                     return DateTime.Now.ToString(string.IsNullOrWhiteSpace(cfg.DateFormat) ? "yyyyMMdd" : cfg.DateFormat);
                 case "项目前缀": case "p": case "project": case "prefix":
@@ -103,6 +103,53 @@ namespace MPlot
                 default:
                     return "";   // 未知字段按空处理，不让配置文件里的笔误污染文件名
             }
+        }
+
+        /// <summary>
+        /// ★ 第三轮（参照原版「序号、顺序设置」）：序号统一在这里格式化。
+        /// index 是 1 基的排序序号，起始值只影响显示、不影响排序本身。
+        /// 默认 2 位 + 从 1 起 + 无前后缀 → "01" "02"…，与旧版输出完全一致，老用户不会发现变化。
+        /// 出问题时绝不抛异常：任何异常都退回默认格式，不能因为一个空配置就让文件名变空。
+        /// </summary>
+        public static string FormatIndex(int index, GlobalConfig cfg)
+        {
+            int digits = 2, start = 1;
+            string pre = "", suf = "";
+            try
+            {
+                if (cfg != null)
+                {
+                    digits = cfg.IndexDigits;
+                    start = cfg.IndexStart;
+                    pre = cfg.IndexPrefix ?? "";
+                    suf = cfg.IndexSuffix ?? "";
+                }
+            }
+            catch { }
+            return FormatIndex(index, digits, start, pre, suf);
+        }
+
+        /// <summary>同上，直接给四个参数（「序号格式」小窗做实时示例用，不依赖配置实例）。</summary>
+        public static string FormatIndex(int index, int digits, int start, string pre, string suf)
+        {
+            if (digits < 1) digits = 1;
+            if (digits > 6) digits = 6;      // 再宽就不是"序号"了，防止手滑写成 20 位把文件名拉爆
+            if (start < 0) start = 0;
+            int num = start + (index - 1);
+            if (num < 0) num = 0;
+            return (pre ?? "") + num.ToString("D" + digits.ToString()) + (suf ?? "");
+        }
+
+        /// <summary>「序号格式」小窗里的实时示例（如 01 02 03 / DWG-001_）。</summary>
+        public static string IndexSample(GlobalConfig cfg, int count)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 1; i <= Math.Max(1, count); i++)
+            {
+                if (sb.Length > 0) sb.Append("  ");
+                sb.Append(FormatIndex(i, cfg));
+            }
+            return sb.ToString();
         }
 
         /// <summary>给「录入新图框」窗口做模板实时预览。</summary>

@@ -149,6 +149,98 @@ namespace MPlot
         }
     }
 
+    // ================================================================ 序号格式
+    /// <summary>
+    /// ★ 第三轮（参照原版「序号、顺序设置」窗）：序号格式小窗 —— 位数 / 起始值 / 前缀 / 后缀 + 实时示例。
+    ///
+    /// 为什么单独开小窗而不是塞进清单顶部：原版就是这么分的（清单只放清单，格式另开一个窗）。
+    /// 塞在清单顶部会第三次造成"按钮墙压字"，而且这些设置一年改一次，不该占常驻位置。
+    /// </summary>
+    public sealed class IndexFormatForm : Form
+    {
+        private readonly NumericUpDown _digits;
+        private readonly NumericUpDown _start;
+        private readonly TextBox _pre;
+        private readonly TextBox _suf;
+        private readonly Label _sample;
+
+        public int Digits { get { return (int)_digits.Value; } }
+        public int StartValue { get { return (int)_start.Value; } }
+        public string Prefix { get { return (_pre.Text ?? "").Trim(); } }
+        public string Suffix { get { return (_suf.Text ?? "").Trim(); } }
+
+        public IndexFormatForm(GlobalConfig cfg)
+        {
+            Text = "序号格式（文件名里的 {序号}）";
+            Font = Ui.Font9;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MinimizeBox = false; MaximizeBox = false;
+            // 与清单窗一致：按系统 DPI 整体缩放，高分屏不挤压
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            ClientSize = new Size(380, 250);
+
+            _digits = Ui.N(cfg == null ? 2 : cfg.IndexDigits, 1, 6, 0, 70);
+            _start = Ui.N(cfg == null ? 1 : cfg.IndexStart, 0, 9999, 0, 70);
+            _pre = Ui.T(cfg == null ? "" : (cfg.IndexPrefix ?? ""), 150);
+            _suf = Ui.T(cfg == null ? "" : (cfg.IndexSuffix ?? ""), 150);
+            _sample = Ui.L("", 0);
+
+            int y = 14;
+            Label d = Ui.L("位数", 44); d.Location = new Point(14, y + 3);
+            _digits.Location = new Point(60, y);
+            Label s = Ui.L("起始", 44); s.Location = new Point(150, y + 3);
+            _start.Location = new Point(196, y);
+            Controls.Add(d); Controls.Add(_digits); Controls.Add(s); Controls.Add(_start);
+
+            y += 38;
+            Label p = Ui.L("前缀", 44); p.Location = new Point(14, y + 3);
+            _pre.Location = new Point(60, y);
+            Controls.Add(p); Controls.Add(_pre);
+
+            y += 38;
+            Label u = Ui.L("后缀", 44); u.Location = new Point(14, y + 3);
+            _suf.Location = new Point(60, y);
+            Controls.Add(u); Controls.Add(_suf);
+
+            y += 44;
+            _sample.Location = new Point(14, y);
+            _sample.AutoSize = false;
+            _sample.Width = 350;
+            _sample.Height = 26;
+            Controls.Add(_sample);
+
+            y += 40;
+            Button ok = Ui.B("确定", null, 90);
+            ok.DialogResult = DialogResult.OK;
+            Button cancel = Ui.B("取消", null, 90);
+            cancel.DialogResult = DialogResult.Cancel;
+            ok.Location = new Point(170, y);
+            cancel.Location = new Point(270, y);
+            Controls.Add(ok); Controls.Add(cancel);
+            AcceptButton = ok; CancelButton = cancel;
+
+            EventHandler upd = delegate { UpdateSample(); };
+            _digits.ValueChanged += upd;
+            _start.ValueChanged += upd;
+            _pre.TextChanged += upd;
+            _suf.TextChanged += upd;
+            UpdateSample();
+        }
+
+        private void UpdateSample()
+        {
+            string s = "";
+            for (int i = 1; i <= 3; i++)
+            {
+                if (s.Length > 0) s += "    ";
+                s += Naming.FormatIndex(i, Digits, StartValue, Prefix, Suffix);
+            }
+            _sample.Text = "前 3 张的文件名会带：" + s;
+        }
+    }
+
     // ================================================================ 结果
     /// <summary>关闭结果窗后调用方要做的事：无 / 只重试失败项 / 只重跑合并。</summary>
     public enum ResultAction { None, RetryFailed, Remerge }

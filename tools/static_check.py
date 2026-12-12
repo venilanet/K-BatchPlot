@@ -1446,9 +1446,9 @@ def check_round12():
         issues.append("第十二轮回退：旧编号没在入口清掉，会和新编号混在一起")
     # 2026-12-12 第二轮：按钮文案由「图面编号」改为「回图上看编号」并挪到日常行（用户要求更显眼），
     # 规则按「任一种文案都算有入口」判定，其余要求不变。
-    if all(k in form for k in ('Ui.B("清编号"', "private void ShowOrderMarks()",
-                              "SheetOrderOverlay.Clear();")) \
-       and ('Ui.B("回图上看编号"' in form or 'Ui.B("图面编号"' in form):
+    # 第三轮：清单重做后「清编号」由按钮改成右键菜单项，判据同步（入口仍在，只是换了位置）。
+    if ("private void ShowOrderMarks()" in form and "SheetOrderOverlay.Clear();" in form) \
+       and ('Ui.B("回图上看编号"' in form or "清除图上编号" in form):
         checks.append("图框型清单可随时回图上看/清编号，确认导出前自动清")
     else:
         issues.append("第十二轮回退：图框型清单缺图面编号按钮或确认前没清编号")
@@ -1535,10 +1535,13 @@ def check_round14():
     # ② 窗口压字 + 按钮消失
     # 第二十轮：换行撑高本身不可靠（三层 AutoSize 嵌套时高度算不回来），改成
     # 「一行固定高度短提示 + 顶部容器固定高度」，判据随之更新。
-    if "_hint.Height = 26" in fbform and "AutoSize = false, Height = 226" in fbform:
-        checks.append("确认清单顶部提示改成固定高度单行（换行文字不再压住下面的行）")
+    # 第三轮（参照 MSteel 原版）：顶部提示整段删除，改「列表 Fill + 底部固定两行」，
+    # 换行文字彻底没有生存空间。判据换成结构本身，不再盯着某一行的写法。
+    if "_hint" not in fbform and "Controls.Add(_grid)" in fbform \
+       and "Dock = DockStyle.Bottom, Height = 88" in fbform and "Dock = DockStyle.Fill" in fbform:
+        checks.append("确认清单：无顶部提示段、列表 Fill 占主体、底部固定两行（不靠换行撑高）")
     else:
-        issues.append("第十四轮回退：确认清单提示又变回没有高度约束的写法（会压字）")
+        issues.append("第十四轮回退：确认清单顶部又塞回说明文字（压字复发）")
 
     for label, src, btn in (("图框型确认清单", fbform, "确认导出 PDF"),
                             ("手动框选清单", forms, "开始打印")):
@@ -1915,10 +1918,12 @@ def check_round18():
     # ---- ③ 清单只露日常操作 ----
     # ★ 第二轮：用户要求高级不要隐藏 → 默认展开（Visible = true，按钮初始「收起高级」）；
     #   但同时不许把 17 个按钮全堆回顶部：批量/筛选/排序/管理图框库仍留在高级区。
-    if "收起高级" in fbform and "Visible = true" in fbform and "advFlow" in fbform:
-        checks.append("清单：高级默认展开（可手动收起），批量/筛选/排序/管理图框库仍在高级区")
+    # 第三轮：高级面板整个取消 —— 批量操作进右键菜单（原版布局：清单占主体、底部两行）。
+    # 「不隐藏」的要求由"常驻右键菜单"满足，比常驻按钮墙更彻底。
+    if "ContextMenuStrip" in fbform and "收起高级" not in fbform and "advFlow" not in fbform:
+        checks.append("清单：批量操作常驻右键菜单，不再有高级折叠/按钮墙（原版布局）")
     else:
-        issues.append("第二轮回退：清单高级又默认折叠（用户明确要求不要隐藏）")
+        issues.append("第二轮回退：批量操作又堆回顶部按钮墙（压字）")
     if '"导出 PDF ("' in fbform:
         checks.append("清单：确认按钮直接写「导出 PDF (N 张)」")
     else:
@@ -2046,10 +2051,10 @@ def check_round19():
 
     # ---- ③ 高级默认展开 + 长标签限宽换行 ----
     # ★ 精确到高级面板自己的声明：全文 grep "Visible = true" 会被别的控件命中（旧版就这样误判通过）。
-    if "收起高级" in fbform and "Visible = true" in fbform and "Height = 152" in fbform:
-        checks.append("清单高级默认展开（用户明确要求不隐藏），可手动收起")
+    if "收起高级" not in fbform and "Height = 152" not in fbform:
+        checks.append("清单已无高级折叠面板（第三轮按原版布局重做，工具改走右键菜单）")
     else:
-        issues.append("第十九轮回退：清单高级又默认折叠")
+        issues.append("第十九轮回退：高级折叠面板又回来了")
     if "收起高级" in forms and "Width = 580, Visible = true" in forms:
         checks.append("打印设置高级默认展开")
     else:
@@ -2059,10 +2064,10 @@ def check_round19():
     else:
         issues.append("第十九轮回退：Ui.L 又没有限宽参数，长说明还会压字")
     # 第二十轮：200 多字的长说明整段删掉（换行高度不可控，是压字的直接原因）。
-    if "0, 1040))" in fbform and "AutoScroll = true" in fbform:
-        checks.append("清单高级只留短提示 + 固定高度可滚动（不再靠长文本换行撑高）")
+    if "0, 1040))" not in fbform and "AutoScroll = true" in fbform:
+        checks.append("清单设置行固定高度 + 可滚动，不再塞 200 字长说明")
     else:
-        issues.append("第十九轮回退：清单高级又塞回无上限长说明（压字复发）")
+        issues.append("第十九轮回退：清单又塞回无上限长说明（压字复发）")
 
     # ---- ④ 预览恢复显眼入口 ----
     if "预览选中" in fbform and "预览全部" in fbform:
@@ -2186,10 +2191,11 @@ def check_round20():
         issues.append("第二十轮回退：选中非图框对象会被当成回车→全图扫描（会多打整张图）")
 
     # ---- 5 压字：固定高度，不靠 AutoSize 三层嵌套 ----
-    if "AutoSize = false, Height = 226" in fbform and "AutoScroll = true" in fbform:
-        checks.append("清单顶部与高级面板都是固定高度（高级超高可滚动），换行文字不再压到表格")
+    if "Height = 42" in fbform and "Height = 88" in fbform \
+       and "AutoSize = false, Height = 226" not in fbform and "_hint" not in fbform:
+        checks.append("底部两行都是固定高度（42 按钮行 / 88 底部区），顶部无 AutoSize 撑高，永不压字")
     else:
-        issues.append("第二十轮回退：顶部又靠 AutoSize 撑高（真机压字复发）")
+        issues.append("第二十轮回退：清单又靠 AutoSize 撑高（真机压字复发）")
     if "CountLines(h)" in forms:
         checks.append("结果窗标题按实际行数算高度（2~4 行不再与筛选行叠字）")
     else:
@@ -2211,6 +2217,102 @@ def check_round20():
         issues.append("第二十轮回退：acedTrans 只找 acad.exe（2014 必然 EntryPointNotFound）")
     return checks, issues
 
+
+def check_round21():
+    """第三轮（参照 MSteel 原版布局）：清单占主体、底部两行、工具进右键菜单、两种排序、序号格式、DPI。"""
+    checks, issues = [], []
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    naming = read("src/Naming.cs")
+    models = read("src/Models.cs")
+
+    # ---- ① 布局：列表占主体 + 底部固定两行 + 无顶部提示 ----
+    if "Dock = DockStyle.Fill" in fbform \
+       and "Panel bottom = new Panel { Dock = DockStyle.Bottom, Height = 88" in fbform:
+        checks.append("清单：列表 Dock=Fill 占主体，底部固定 88px（原版 73% 比例的加强版）")
+    else:
+        issues.append("第三轮回退：清单又被顶部控件抢走高度（列表不再占主体）")
+    if "_hint" not in fbform:
+        checks.append("清单：顶部说明文字已彻底移除（两轮压字的根源消失）")
+    else:
+        issues.append("第三轮回退：顶部说明文字又回来了（会压字）")
+    if "Panel btnBar" in fbform and "FlowLayoutPanel setRow" in fbform:
+        checks.append("底部拆成「设置行 + 按钮行」两行，与原版一致")
+    else:
+        issues.append("第三轮回退：底部不是「设置行 + 按钮行」两行结构")
+
+    # ---- ② 批量操作进右键菜单 ----
+    missing_menu = [k for k in ("应用命名规则", "图号重排", "纸张统计", "导出目录 CSV", "清空清单", "重新框选")
+                    if k not in fbform]
+    if missing_menu:
+        issues.append("第三轮回退：右键菜单少了 " + "、".join(missing_menu) + "，批量功能丢失")
+    else:
+        checks.append("右键菜单承载全部批量操作（命名/图号重排/统计/CSV/清空/重框选）")
+    if "_grid.ContextMenuStrip = menu" in fbform:
+        checks.append("右键菜单已挂到清单表格上（不是建了没用）")
+    else:
+        issues.append("第三轮回退：右键菜单没挂到表格，等于没有")
+
+    # ---- ③ 两种原版排序规则 + 复用同一内核 ----
+    if "按图框优先级+图号" in fbform and "按图中位置" in fbform:
+        checks.append("排序提供「按图框优先级+图号」「按图中位置」两种原版规则")
+    else:
+        issues.append("第三轮回退：两种原版排序规则缺失")
+    if "FrameScanner.Sort(_items, _cfg)" in fbform:
+        checks.append("清单排序复用 FrameScanner.Sort 内核，规则只有一处实现")
+    else:
+        issues.append("第三轮回退：清单里另写了一套排序，易与扫描器规则不一致")
+    if "SheetOrderOverlay.RefreshIfVisible(_items)" in fbform:
+        checks.append("排序变了图上红框数字跟着变（红框数字 = 最终打印顺序）")
+    else:
+        issues.append("第三轮回退：排序后图上数字不刷新")
+
+    # ---- ④ 排序偏好持久化 ----
+    if "_cfg.SortMode = want" in fbform and "_cfg.Save()" in fbform:
+        checks.append("排序方式选完写回配置，下次打开保持")
+    else:
+        issues.append("第三轮回退：排序方式不记，每次都要重选")
+
+    # ---- ⑤ 序号格式：位数 / 起始 / 前缀 / 后缀 ----
+    if "public static string FormatIndex(int index, GlobalConfig cfg)" in naming \
+       and "public static string FormatIndex(int index, int digits, int start, string pre, string suf)" in naming:
+        checks.append("序号格式化集中到 Naming.FormatIndex（cfg 版 + 四参版，窗体可实时预览）")
+    else:
+        issues.append("第三轮回退：序号格式化没集中，位数/起始无处生效")
+    if 'return index.ToString("00")' not in naming:
+        checks.append("序号不再写死两位（位数/起始可配）")
+    else:
+        issues.append("第三轮回退：序号又写死 00")
+    if "IndexDigits = 2;" in models and "IndexStart = 1;" in models:
+        checks.append("序号默认 2 位、从 1 起 → 输出仍是 01/02…（老用户无感，不改已有文件名）")
+    else:
+        issues.append("第三轮回退：序号默认值被改，会改变已有文件名")
+    if "public sealed class IndexFormatForm" in forms:
+        checks.append("序号格式是独立小窗（不占清单位置，也不挤按钮行）")
+    else:
+        issues.append("第三轮回退：序号格式又塞回清单顶部")
+    if "序号格式会应用到清单里全部" in fbform:
+        checks.append("改序号格式前先说明会重算全部文件名并确认，不静默覆盖手工文件名")
+    else:
+        issues.append("第三轮回退：改序号格式会静默覆盖用户手工改过的文件名")
+
+    # ---- ⑥ DPI 缩放（原版 dpiAware=true，高分屏不压字）----
+    if "AutoScaleMode = AutoScaleMode.Dpi" in fbform and "AutoScaleDimensions = new SizeF(96F, 96F)" in fbform:
+        checks.append("清单按系统 DPI 整体缩放（高分屏不再挤压）")
+    else:
+        issues.append("第三轮回退：清单没有 DPI 缩放，125%/150% 缩放下会挤")
+    if "AutoScaleMode = AutoScaleMode.Dpi" in forms:
+        checks.append("序号格式窗同样按 DPI 缩放")
+    else:
+        issues.append("第三轮回退：序号格式窗没有 DPI 缩放")
+
+    # ---- ⑦ 屏幕约束：DPI 放大后不许超出工作区 ----
+    if "Screen.FromControl(this).WorkingArea" in fbform:
+        checks.append("清单显示时按屏幕工作区收尺寸（DPI 放大也不会跑出屏幕）")
+    else:
+        issues.append("第三轮回退：DPI 放大后窗体可能超出屏幕")
+
+    return checks, issues
 
 def read(rel):
     pp = os.path.join(ROOT, rel)
@@ -2489,7 +2591,14 @@ def main():
     for i in r20_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or st_issues)
+    print("\n--- 第二十一轮防回退自检（第三轮：原版布局/右键菜单/两种排序/序号格式/DPI）---")
+    r21_checks, r21_issues = check_round21()
+    for c in r21_checks:
+        print("  " + c)
+    for i in r21_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
