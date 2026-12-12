@@ -203,8 +203,9 @@ namespace MPlot
                 box.ColorIndex = 1;                                  // ACI 1 = 红，跟参考图一致
                 box.ConstantWidth = Math.Max(minSide * 0.010, 0.01); // 粗一点，缩略图里也看得见
 
-                // ★ 第五轮：用户明确要求「红色、居中、大一些」——v3.3.0 改成左上角 13% 是改反了。
-                //   回到图框中心、短边 22%（20%~25% 区间）。
+                // ★ 第六轮：用户发来参考图截图（红框 + 几乎占满图框高度的居中大红数字），
+                //   明确选择「照图放大」，覆盖第五轮文字说明里的 20%~25%。
+                //   位置仍为图框中心，字高放大到短边 90%（截图里数字接近满框）。
                 //   颜色三重保险继续保留：① MText 内容 {\C1;...} 由渲染器解释；
                 //   ② 显式 Color.FromColorIndex(ByAci,1)；③ ColorIndex=1。
                 //   ★ 真机反馈若数字仍不是红色：必须改用 DBText（ACI 1 直接作用于实体），
@@ -213,7 +214,7 @@ namespace MPlot
                 num.Contents = "{\\C1;" + (index + 1).ToString() + "}";
                 num.Location = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
                 num.Attachment = AttachmentPoint.MiddleCenter;
-                num.TextHeight = minSide * 0.22;
+                num.TextHeight = minSide * 0.90;
                 num.ColorIndex = 1;
                 try { num.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
                     Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 1); } catch { }

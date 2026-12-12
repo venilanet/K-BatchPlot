@@ -1427,8 +1427,8 @@ def check_round12():
         issues.append("第十二轮回退：缺 src/SheetOrderOverlay.cs（框选后图面编号）")
         return checks, issues
     # ★ 第四轮：数字改为左上角、缩小、用 MText 颜色格式码强制红（真机 ColorIndex 被样式覆盖成白色）
-    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "C1;", "minSide * 0.22")):
-        checks.append("图面编号用红框 + 居中大红数字（第五轮：{\C1;} 强制红色，短边 22%）")
+    if all(k in ov for k in ("Polyline", "MText", "AttachmentPoint.MiddleCenter", "C1;", "minSide * 0.90")):
+        checks.append("图面编号用红框 + 居中大红数字（第六轮：{\C1;} 强制红色，短边 90% 照参考图放大）")
     else:
         issues.append("第十二轮回退：图面编号缺红框/居中大红数字中的任一项")
     if "IsPlottable = false" in ov or "AddTransient" in ov:
@@ -2511,8 +2511,8 @@ def check_round24():
     scanner = _rd("FrameScanner.cs")
     attr = _rd("AttrReader.cs")
 
-    if "C1;" in ov and "minSide * 0.22" in ov and "AttachmentPoint.MiddleCenter" in ov:
-        checks.append("序号用 MText 颜色格式码强制红色、居中、短边 22%（第五轮用户要求）")
+    if "C1;" in ov and "minSide * 0.90" in ov and "AttachmentPoint.MiddleCenter" in ov:
+        checks.append("序号用 MText 颜色格式码强制红色、居中、短边 90%（第六轮照参考图放大）")
     else:
         issues.append("第二十四轮回退：序号又变白字 / 缩回小字左上角 / 不居中")
 
@@ -2634,9 +2634,9 @@ def check_round25():
     else:
         issues.append("第二十五轮回退：命令行不再报识别数量，用户看不出过滤效果")
 
-    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.22" in ov and \
+    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
        "C1;" in ov and "num.ColorIndex = 1" in ov and "FromColorIndex" in ov:
-        checks.append("序号居中、短边 22%、MText 颜色码 + Color + ColorIndex 三重红色")
+        checks.append("序号居中、短边 90%、MText 颜色码 + Color + ColorIndex 三重红色")
     else:
         issues.append("第二十五轮回退：序号又变小/不居中/丢掉红色保险")
 
@@ -2654,6 +2654,23 @@ def check_round25():
     else:
         issues.append("第二十五轮回退：计时被删，或画编号又触发全图 Regen")
 
+    return checks, issues
+
+def check_round26():
+    """第六轮：用户参考图截图确认——红框数字照图放大到接近满框高度。"""
+    checks, issues = [], []
+    import os as _os
+    _root = globals().get("ROOT", ".")
+    _src = globals().get("SRC", _os.path.join(_root, "src"))
+    try:
+        ov = open(_os.path.join(_src, "SheetOrderOverlay.cs"), encoding="utf-8-sig").read()
+    except Exception:
+        ov = ""
+    if "AttachmentPoint.MiddleCenter" in ov and "minSide * 0.90" in ov and \
+       "C1;" in ov and "minSide * 0.22" not in ov and "minSide * 0.13" not in ov:
+        checks.append("第六轮：编号居中、短边 90% 照参考图放大，未回退到 22%/13%")
+    else:
+        issues.append("第六轮回退：编号又缩小回 22%/13%，或丢了居中/红色")
     return checks, issues
 
 def read(rel):
@@ -2968,7 +2985,14 @@ def main():
     for i in r25_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or st_issues)
+    print("\n--- 第二十六轮防回退自检（第六轮：照参考图放大编号）---")
+    r26_checks, r26_issues = check_round26()
+    for c in r26_checks:
+        print("  " + c)
+    for i in r26_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
