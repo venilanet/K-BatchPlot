@@ -483,7 +483,12 @@ namespace MPlot
         /// </summary>
         private static List<ObjectId> PickObjects(bool insertOnly, string prompt)
         {
-            Editor ed = Ed;
+            return PickObjects(Ed, insertOnly, prompt);
+        }
+
+        /// <summary>显式 Editor 版本：跨 DWG 时必须用采集图自己的 Editor，绝不拿活动文档的。</summary>
+        private static List<ObjectId> PickObjects(Editor ed, bool insertOnly, string prompt)
+        {
             if (ed == null) return null;
             PromptSelectionOptions pso = new PromptSelectionOptions();
             pso.MessageForAdding = prompt;
@@ -555,7 +560,13 @@ namespace MPlot
         /// </summary>
         public static List<ObjectId> PickBlockReferences()
         {
-            return PickObjects(false, "\n点选图框块（可点选多个，回车结束，Esc 取消）: ");
+            return PickBlockReferences(Ed);
+        }
+
+        /// <summary>显式 Editor 版本：自动编排手动点选走采集图自己的 Editor。</summary>
+        public static List<ObjectId> PickBlockReferences(Editor ed)
+        {
+            return PickObjects(ed, false, "\n点选图框块（可点选多个，回车结束，Esc 取消）: ");
         }
 
         /// <summary>
@@ -567,7 +578,12 @@ namespace MPlot
         /// </summary>
         public static void ZoomToRect(Extents2d r)
         {
-            Editor ed = Ed;
+            ZoomToRect(Ed, r);
+        }
+
+        /// <summary>显式 Editor 版本：采集图的预览缩放只作用于采集图视图。</summary>
+        public static void ZoomToRect(Editor ed, Extents2d r)
+        {
             if (ed == null) return;
             double w = r.MaxPoint.X - r.MinPoint.X, h = r.MaxPoint.Y - r.MinPoint.Y;
             if (w <= 0 || h <= 0) return;
@@ -657,8 +673,14 @@ namespace MPlot
         public static PickRegionsResult PickRegionsWcsEx(string firstPrompt, string nextPrompt, bool allowMany,
                                                          Action<List<Extents2d>> onRegionAdded = null)
         {
+            return PickRegionsWcsEx(Ed, firstPrompt, nextPrompt, allowMany, onRegionAdded);
+        }
+
+        /// <summary>显式 Editor 版本：跨 DWG 时用采集图的 Editor 交互，不碰别的文档。</summary>
+        public static PickRegionsResult PickRegionsWcsEx(Editor ed, string firstPrompt, string nextPrompt,
+                                                         bool allowMany, Action<List<Extents2d>> onRegionAdded = null)
+        {
             PickRegionsResult res = new PickRegionsResult();
-            Editor ed = Ed;
             if (ed == null) { res.Status = PickRegionsStatus.Cancelled; return res; }
             while (true)
             {

@@ -37,14 +37,17 @@ namespace MPlot
         {
             get
             {
+                // ★ v3.6.7：菜单顺序固定为 批打 PDF / 图框库 / 打印设置 / 自动编排 / 一键卸载。
+                //   自动编排继续受独立开关 EnableAutoArrange 控制；关掉时只剩前三项 + 卸载，
+                //   既有菜单结构与顺序不变。
                 List<MenuItemDef> items = new List<MenuItemDef> {
                     new MenuItemDef("批打 PDF", "MP_BATCH"),
                     // ★ 第四轮：图框库原来只藏在清单右键里，用户以为没有这个功能。菜单给常驻入口。
-                    new MenuItemDef("图框库", "MP_LIBRARY")
+                    new MenuItemDef("图框库", "MP_LIBRARY"),
+                    new MenuItemDef("打印设置", "MP_PRINTSET")
                 };
                 try { if (GlobalConfig.Current.EnableAutoArrange) items.Add(new MenuItemDef("自动编排", "KB_AutoArrange")); }
                 catch { /* 配置异常时只隐藏新增菜单，不影响既有菜单。 */ }
-                items.Add(new MenuItemDef("打印设置", "MP_PRINTSET"));
                 items.Add(new MenuItemDef("一键卸载…", "MP_UNINSTALL"));
                 return items.ToArray();
             }

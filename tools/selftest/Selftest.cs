@@ -87,6 +87,24 @@ namespace MPlot
             else { _fail++; Console.WriteLine("FAIL  " + name + "  |  " + detail); }
         }
 
+        // v3.6.7：排序 / 目录同步 / 校验的纯逻辑辅助（不依赖 AutoCAD）。
+        private static string SortKeys(List<MPlot.AutoArrange.FrameSorter.Item> items)
+        {
+            return string.Join(",", items.Select(x => x.Key).ToArray());
+        }
+
+        private static MPlot.AutoArrange.FrameSorter.Item FItem(string key, double x, double y, double w, double h)
+        {
+            return new MPlot.AutoArrange.FrameSorter.Item { Key = key, X = x, Y = y, Width = w, Height = h };
+        }
+
+        private static bool HasIssue(List<MPlot.AutoArrange.DrawingDirectoryCore.AuditIssue> issues, string code)
+        {
+            foreach (MPlot.AutoArrange.DrawingDirectoryCore.AuditIssue i in issues)
+                if (i.Code == code) return true;
+            return false;
+        }
+
         private static int Main(string[] args)
         {
             try { Console.OutputEncoding = Encoding.UTF8; } catch { }
@@ -397,6 +415,99 @@ namespace MPlot
                 try { Directory.Delete(dir7, true); } catch { }
             }
             catch (Exception ex) { Check("PDF 头校验组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 8 组：自动排序（六种模式 / 坐标容差 / 图框尺寸不同）---");
+            try
+            {
+                var sortItems = new List<MPlot.AutoArrange.FrameSorter.Item>();
+                sortItems.Add(FItem("A1", 0, 200, 100, 100));
+                sortItems.Add(FItem("A2", 300, 198, 100, 100));   // 与 A1 同行，Y 差 2
+                sortItems.Add(FItem("B1", 2, 100, 100, 100));
+                sortItems.Add(FItem("B2", 302, 101, 100, 100));
+                var sopt = new MPlot.AutoArrange.FrameSorter.Options();
+                string row = SortKeys(MPlot.AutoArrange.FrameSorter.Sort(sortItems, sopt));
+                Check("默认先按行再按列", row == "A1,A2,B1,B2", row);
+                sopt.Mode = MPlot.AutoArrange.FrameSorter.SortMode.RightToLeft;
+                string r2l = SortKeys(MPlot.AutoArrange.FrameSorter.Sort(sortItems, sopt));
+                Check("从右到左：行内 X 降序", r2l == "A2,A1,B2,B1", r2l);
+                sopt.Mode = MPlot.AutoArrange.FrameSorter.SortMode.ColumnFirst;
+                string col = SortKeys(MPlot.AutoArrange.FrameSorter.Sort(sortItems, sopt));
+                Check("先按列再按行", col == "A1,B1,A2,B2", col);
+                sopt.Mode = MPlot.AutoArrange.FrameSorter.SortMode.BottomToTop;
+                string b2t = SortKeys(MPlot.AutoArrange.FrameSorter.Sort(sortItems, sopt));
+                Check("从下到上：列内 Y 升序", b2t == "B1,A1,B2,A2", b2t);
+                var mixed = new List<MPlot.AutoArrange.FrameSorter.Item> {
+                    FItem("S", 0, 200.5, 20, 20), FItem("L", 200, 200, 200, 100) };
+                sopt.Mode = MPlot.AutoArrange.FrameSorter.SortMode.RowFirst;
+                string mx = SortKeys(MPlot.AutoArrange.FrameSorter.Sort(mixed, sopt));
+                Check("图框尺寸不同且 Y 有误差仍归同一行", mx == "S,L", mx);
+                Check("同一批排序可复现（刷新不会悄悄改序）",
+                      SortKeys(MPlot.AutoArrange.FrameSorter.Sort(sortItems,
+                          new MPlot.AutoArrange.FrameSorter.Options())) == row, row);
+            }
+            catch (Exception ex) { Check("自动排序组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 9 组：目录同步（图名单独改 / 图号单独改 / CSV）---");
+            try
+            {
+                var dirRows = new List<MPlot.AutoArrange.DrawingDirectoryCore.Row> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.Row { DrawNo = "D-01", Title = "新图名", SourceRow = 2 } };
+                var frames = new List<MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo {
+                        Handle = "H1", DrawNo = "D-01", Title = "旧图名", NumberTag = "NO", TitleTag = "NAME" } };
+                var t = MPlot.AutoArrange.DrawingDirectoryCore.BuildPlan(dirRows,frames,
+                    MPlot.AutoArrange.DrawingDirectoryCore.SyncMode.TitleOnly);
+                Check("只改图名：只写图名不碰图号",
+                      t.Count == 1 && t[0].WriteTitle && !t[0].WriteDrawNo, t.Count.ToString());
+                var fn = new List<MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo {
+                        Handle = "H1", DrawNo = " D-01 ", Title = "旧图名", NumberTag = "NO", TitleTag = "NAME" } };
+                var n = MPlot.AutoArrange.DrawingDirectoryCore.BuildPlan(dirRows,fn,
+                    MPlot.AutoArrange.DrawingDirectoryCore.SyncMode.DrawNoOnly);
+                Check("只改图号：只写图号且不依赖图名变化",
+                      n.Count == 1 && n[0].WriteDrawNo && !n[0].WriteTitle && n[0].DrawNo == "D-01",
+                      n.Count.ToString());
+                var b = MPlot.AutoArrange.DrawingDirectoryCore.BuildPlan(dirRows,fn,
+                    MPlot.AutoArrange.DrawingDirectoryCore.SyncMode.Both);
+                Check("同时改：两个字段分别写入",
+                      b.Count == 1 && b[0].WriteTitle && b[0].WriteDrawNo, b.Count.ToString());
+                var fe = new List<MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo {
+                        Handle = "H1", DrawNo = "D-01", Title = "", NumberTag = "NO", TitleTag = "NAME" } };
+                var e = MPlot.AutoArrange.DrawingDirectoryCore.BuildPlan(dirRows,fe,
+                    MPlot.AutoArrange.DrawingDirectoryCore.SyncMode.OnlyEmpty);
+                Check("仅空白属性：只补空图名",
+                      e.Count == 1 && e[0].WriteTitle && !e[0].WriteDrawNo, e.Count.ToString());
+                string csv = "\uFEFF图号,图名\r\n\"D,02\",\"含,逗号标题\"\r\n";
+                var cr = MPlot.AutoArrange.DrawingDirectoryCore.ParseCsv(csv,
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FileOptions());
+                Check("CSV BOM + 引号逗号解析",
+                      cr.Count == 1 && cr[0].DrawNo == "D,02" && cr[0].Title == "含,逗号标题", cr.Count.ToString());
+            }
+            catch (Exception ex) { Check("目录同步组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 10 组：图纸校验七类异常 + 重复图号 ---");
+            try
+            {
+                var dirA = new List<MPlot.AutoArrange.DrawingDirectoryCore.Row> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.Row { DrawNo = "D-01", Title = "目录名", SourceRow = 2 },
+                    new MPlot.AutoArrange.DrawingDirectoryCore.Row { DrawNo = "D-99", Title = "孤立", SourceRow = 3 } };
+                var fr = new List<MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo> {
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo { Handle = "H1", DrawNo = "D-01", Title = "图框名", NumberTag = "NO", TitleTag = "NAME" },
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo { Handle = "H2", DrawNo = "", Title = "", NumberTag = "", TitleTag = "" },
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo { Handle = "H3", DrawNo = "D-03", Title = "X", NumberTag = "NO", TitleTag = "NAME" },
+                    new MPlot.AutoArrange.DrawingDirectoryCore.FrameInfo { Handle = "H4", DrawNo = "D-03", Title = "X", NumberTag = "NO", TitleTag = "NAME" } };
+                var issues = MPlot.AutoArrange.DrawingDirectoryCore.Audit(dirA, fr);
+                Check("图号空被报出", HasIssue(issues, "EmptyDrawNo"), issues.Count.ToString());
+                Check("图名空被报出", HasIssue(issues, "EmptyTitle"), issues.Count.ToString());
+                Check("重复图号被报出", HasIssue(issues, "DuplicateNo"), issues.Count.ToString());
+                Check("目录有号无图框被报出", HasIssue(issues, "NoFrame"), issues.Count.ToString());
+                Check("图框有号无目录被报出", HasIssue(issues, "NoDirectory"), issues.Count.ToString());
+                Check("图名不一致被报出", HasIssue(issues, "TitleMismatch"), issues.Count.ToString());
+                Check("TAG 缺失被报出", HasIssue(issues, "MissingTag"), issues.Count.ToString());
+                Check("异常记录可定位到图框", issues.Any(i => i.CanLocate && i.Handle == "H2"), issues.Count.ToString());
+            }
+            catch (Exception ex) { Check("图纸校验组", false, ex.GetType().Name + ": " + ex.Message); }
 
             Console.WriteLine("RESULT PASS=" + _pass + " FAIL=" + _fail);
             return _fail == 0 ? 0 : 1;

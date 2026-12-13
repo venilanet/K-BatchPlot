@@ -29,7 +29,9 @@ $files = @(
   (Join-Path $src 'MiniJson.cs'),
   (Join-Path $src 'Models.cs'),
   (Join-Path $src 'Naming.cs'),
-  (Join-Path $src 'BuiltInPdfMerge.cs')
+  (Join-Path $src 'BuiltInPdfMerge.cs'),
+  (Join-Path $src 'AutoArrange\FrameSorter.cs'),
+  (Join-Path $src 'AutoArrange\DrawingDirectoryCore.cs')
 )
 foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { Write-Host ('FAIL  缺文件 ' + $f) -ForegroundColor Red; exit 1 } }
 # ★ 必须先删掉上一轮的 exe：否则编译失败时 Test-Path 仍然为真，

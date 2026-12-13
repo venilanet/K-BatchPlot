@@ -43,17 +43,26 @@ namespace MPlot
         public static PickResult PickAndBuildSheets(FrameLibrary lib, GlobalConfig cfg,
             HashSet<ObjectId> existingIds, int startSeq)
         {
-            if (AcadUtil.Ed == null || AcadUtil.Db == null) return null;
+            return PickAndBuildSheets(AcadUtil.Doc, lib, cfg, existingIds, startSeq);
+        }
+
+        /// <summary>显式目标文档版本：Editor / Database 全部取自采集图，杜绝 A 图数据写进 B 图。</summary>
+        public static PickResult PickAndBuildSheets(
+            Autodesk.AutoCAD.ApplicationServices.Document owner, FrameLibrary lib, GlobalConfig cfg,
+            HashSet<ObjectId> existingIds, int startSeq)
+        {
+            Autodesk.AutoCAD.EditorInput.Editor ed = owner == null ? null : owner.Editor;
+            Database db = owner == null ? null : owner.Database;
+            if (ed == null || db == null) return null;
             if (lib == null) lib = FrameLibrary.Load();
             if (cfg == null) cfg = GlobalConfig.Current;
             if (existingIds == null) existingIds = new HashSet<ObjectId>();
 
             PickResult res = new PickResult();
-            List<ObjectId> ids = AcadUtil.PickBlockReferences();
+            List<ObjectId> ids = AcadUtil.PickBlockReferences(ed);
             if (ids == null) { res.Canceled = true; return res; }   // Esc：整批取消
             if (ids.Count == 0) { res.Notes.Add("没有选中任何对象。"); return res; }
 
-            Database db = AcadUtil.Db;
             double mmPerUnit = AcadUtil.MmPerUnit(db);
             int skippedDup = 0, skippedNonBlock = 0, noMeta = 0, abnormal = 0;
             int seq = startSeq;

@@ -29,8 +29,13 @@ namespace MPlot.AutoArrange
             public bool IncludeNumber = true;
         }
 
+        /// <summary>目录生成空间：默认模型空间，可切当前布局（v3.6.7）。</summary>
+        internal enum TargetSpace { ModelSpace, CurrentLayout }
+
         internal sealed class Options
         {
+            /// <summary>生成位置。默认模型空间；选当前布局时写到采集图当前布局。</summary>
+            public TargetSpace Space = TargetSpace.ModelSpace;
             public bool ColIndex = true;
             public bool ColDrawNo = true;
             public bool ColTitle = true;
@@ -44,9 +49,16 @@ namespace MPlot.AutoArrange
         }
 
         /// <summary>弹设置窗 → 预览确认 → 拾取基点 → 单事务建表。整段 CAD 交互让权由调用窗体负责。</summary>
-        internal static bool Export(IList<Row> allRows, Options opt, out string message)
+        internal static bool Export(Autodesk.AutoCAD.ApplicationServices.Document owner,
+                                    IList<Row> allRows, Options opt, out string message)
         {
             message = "";
+            // ★ v3.6.7：表只写采集图，绝不拿 MdiActiveDocument 顶替。
+            if (owner == null || owner.Database == null || owner.Editor == null)
+            {
+                message = "采集图已关闭或不可用，请重新扫描后再导出目录。";
+                return false;
+            }
             // 「仅参与编号」现在真的过滤：之前两分支相同，勾了等于没勾。
             List<Row> data = opt.OnlyNumbered
                 ? allRows.Where(r => r != null && r.IncludeNumber).ToList()
@@ -58,12 +70,11 @@ namespace MPlot.AutoArrange
                 if (preview.ShowDialog() != DialogResult.OK) { message = "已取消"; return false; }
             }
 
-            // 2) 拾取插入基点
-            Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
-            if (doc == null) { message = "没有打开的图纸"; return false; }
+            // 2) 拾取插入基点：必须用采集图自己的 Editor（跨 DWG 安全）
+            Autodesk.AutoCAD.ApplicationServices.Document doc = owner;
             try
             {
-                Autodesk.AutoCAD.EditorInput.PromptPointResult ppr = doc.Editor.GetPoint(
+                Autodesk.AutoCAD.EditorInput.PromptPointResult ppr = owner.Editor.GetPoint(
                     "\n指定目录插入基点（可直接输入 X,Y）: ");
                 if (ppr.Status == Autodesk.AutoCAD.EditorInput.PromptStatus.OK) opt.BasePoint = ppr.Value;
                 else if (ppr.Status == Autodesk.AutoCAD.EditorInput.PromptStatus.Cancel) { message = "已取消"; return false; }
@@ -77,8 +88,11 @@ namespace MPlot.AutoArrange
                 using (doc.LockDocument())
                 using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
                 {
-                    BlockTableRecord space = tr.GetObject(doc.Database.CurrentSpaceId, OpenMode.ForWrite) as BlockTableRecord;
-                    if (space == null) { message = "当前空间不可用"; return false; }
+                    // ★ v3.6.7：按用户选择写模型空间（默认）或采集图当前布局，两者都在采集图内。
+                    ObjectId spaceId = opt.Space == TargetSpace.ModelSpace
+                        ? ModelSpaceId(doc.Database, tr) : doc.Database.CurrentSpaceId;
+                    BlockTableRecord space = tr.GetObject(spaceId, OpenMode.ForWrite) as BlockTableRecord;
+                    if (space == null) { message = (opt.Space == TargetSpace.ModelSpace ? "模型空间" : "当前布局") + "不可用"; return false; }
 
                     List<string> headers = new List<string>();
                     if (opt.ColIndex) headers.Add("序号");
@@ -141,9 +155,18 @@ namespace MPlot.AutoArrange
                 return false;
             }
 
-            message = "已在当前 DWG 生成 CAD 目录：" + data.Count + " 行，可用一次 UNDO 整张撤销。";
+            message = "已在采集图" + (opt.Space == TargetSpace.ModelSpace ? "模型空间" : "当前布局")
+                + "生成 CAD 目录：" + data.Count + " 行，可用一次 UNDO 整张撤销。";
             AutoArrangeLog.Info(message);
             return true;
+        }
+
+        /// <summary>取采集图的模型空间（2014 稳定 API，不用 CurrentSpaceId 猜）。</summary>
+        private static ObjectId ModelSpaceId(Database db, Transaction tr)
+        {
+            BlockTable bt = tr.GetObject(db.BlockTableId, OpenMode.ForRead) as BlockTable;
+            if (bt == null) return ObjectId.Null;
+            return bt[BlockTableRecord.ModelSpace];
         }
 
         /// <summary>目录文字/列宽跟着图框放大倍数走（1:100 图里按 mm 做表会小得看不见）。</summary>
@@ -266,6 +289,7 @@ namespace MPlot.AutoArrange
             private readonly DataGridView _grid = new DataGridView();
             private readonly CheckBox _hIndex, _hDrawNo, _hTitle, _hPaperSize, _hHeader, _hOnly;
             private readonly ComboBox _style;
+            private readonly ComboBox _space;
             private readonly TextBox _x, _y, _textH;
             private readonly Options _opt;
 
@@ -295,6 +319,9 @@ namespace MPlot.AutoArrange
                 _hOnly = new CheckBox { Text = "仅参与编号", Checked = opt.OnlyNumbered, AutoSize = true };
                 _style = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, Width = 100, Text = opt.TableStyle };
                 _style.Items.AddRange(new object[] { "Standard" });
+                _space = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 92 };
+                _space.Items.AddRange(new object[] { "模型空间", "当前布局" });
+                _space.SelectedIndex = opt.Space == TargetSpace.CurrentLayout ? 1 : 0;
                 double curH = opt.TextHeight > 0 ? opt.TextHeight : Math.Max(GlobalConfig.Current.TableTextHeightMm, 1.5);
                 _textH = new TextBox
                 {
@@ -310,11 +337,14 @@ namespace MPlot.AutoArrange
 
                 FlowLayoutPanel top2 = new FlowLayoutPanel
                 {
-                    Dock = DockStyle.Top, Height = 40, FlowDirection = FlowDirection.LeftToRight,
-                    WrapContents = false, AutoScroll = false, Padding = new System.Windows.Forms.Padding(8, 4, 8, 0)
+                    // v3.6.7：多加了「生成位置」，控件一行放不下就换行；Height 放宽避免挤掉按钮。
+                    Dock = DockStyle.Top, Height = 72, FlowDirection = FlowDirection.LeftToRight,
+                    WrapContents = true, AutoScroll = false, Padding = new System.Windows.Forms.Padding(8, 4, 8, 0)
                 };
                 top2.Controls.Add(new Label { Text = "表格样式:", AutoSize = true, Padding = new System.Windows.Forms.Padding(2, 6, 0, 0) });
                 top2.Controls.Add(_style);
+                top2.Controls.Add(new Label { Text = "生成位置:", AutoSize = true, Padding = new System.Windows.Forms.Padding(10, 6, 0, 0) });
+                top2.Controls.Add(_space);
                 top2.Controls.Add(new Label { Text = "文字高度(mm):", AutoSize = true, Padding = new System.Windows.Forms.Padding(10, 6, 0, 0) });
                 top2.Controls.Add(_textH);
                 top2.Controls.Add(new Label { Text = "插入基点(回车拾取): X", AutoSize = true, Padding = new System.Windows.Forms.Padding(10, 6, 0, 0) });
@@ -369,6 +399,7 @@ namespace MPlot.AutoArrange
                     opt.ColPaperSize = _hPaperSize.Checked;
                     opt.Header = _hHeader.Checked; opt.OnlyNumbered = _hOnly.Checked;
                     opt.TableStyle = string.IsNullOrEmpty(_style.Text) ? "Standard" : _style.Text.Trim();
+                    opt.Space = _space.SelectedIndex == 1 ? TargetSpace.CurrentLayout : TargetSpace.ModelSpace;
                     double th;
                     if (double.TryParse(_textH.Text.Trim(), out th) && th > 0) opt.TextHeight = th;
                     else opt.TextHeight = 0;

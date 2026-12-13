@@ -76,6 +76,7 @@
     <Reference Include="System.Drawing" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
+    <!-- v3.6.7：xlsx 用自研 zip + DeflateStream 读取，零第三方依赖，不需要 WindowsBase -->
     <!-- MenuBuilder 用 COM dynamic 后期绑定，dynamic 必须有 Microsoft.CSharp -->
     <Reference Include="Microsoft.CSharp" />
   </ItemGroup>
@@ -94,6 +95,9 @@
     <Compile Include="VectorDigit.cs" />
     <Compile Include="AutoArrange\AutoArrange.cs" />
     <Compile Include="AutoArrange\FrameManualSelector.cs" />
+    <Compile Include="AutoArrange\FrameSorter.cs" />
+    <Compile Include="AutoArrange\DrawingDirectoryCore.cs" />
+    <Compile Include="AutoArrange\DrawingDirectorySync.cs" />
     <Compile Include="AutoArrange\FramePreviewRenderer.cs" />
     <Compile Include="AutoArrange\CadTableExporter.cs" />
     <Compile Include="BlockPicker.cs" />

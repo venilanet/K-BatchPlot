@@ -35,11 +35,16 @@ namespace MPlot.AutoArrange
         /// 复用 BlockPicker.PickAndBuildSheets —— 识别/属性读取/纸张与全图扫描完全一致。
         /// existingIds 是表格里已有的 BlockId，重复点选不重复加入（BlockPicker 内部已去重）。
         /// </summary>
-        internal static PickOutcome PickSingle(FrameLibrary lib, GlobalConfig cfg,
+        internal static PickOutcome PickSingle(Document owner, FrameLibrary lib, GlobalConfig cfg,
                                                HashSet<ObjectId> existingIds, int startSeq)
         {
             PickOutcome outcome = new PickOutcome();
-            BlockPicker.PickResult pr = BlockPicker.PickAndBuildSheets(lib, cfg, existingIds, startSeq);
+            if (owner == null || owner.Editor == null || owner.Database == null)
+            {
+                outcome.Notes.Add("采集图不可用，请重新扫描。");
+                return outcome;
+            }
+            BlockPicker.PickResult pr = BlockPicker.PickAndBuildSheets(owner, lib, cfg, existingIds, startSeq);
             if (pr == null)
             {
                 outcome.Notes.Add("没有打开的图纸。");
@@ -69,7 +74,9 @@ namespace MPlot.AutoArrange
             }
 
             // 框选范围（Esc=整批取消，回车结束）。这里不画临时编号，交给预览模块按复选框决定。
+            // ★ v3.6.7：必须用采集图自己的 Editor 交互，绝不拿 MdiActiveDocument 的编辑器。
             AcadUtil.PickRegionsResult rr = AcadUtil.PickRegionsWcsEx(
+                owner.Editor,
                 "\n框选图框范围（拉矩形，回车结束，Esc 取消）: ",
                 "\n继续框选（回车结束）: ", true);
             if (rr == null || rr.Cancelled)

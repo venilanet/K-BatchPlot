@@ -99,8 +99,11 @@ namespace MPlot.AutoArrange
         // ---- 增量需求1/2：手动选取 + 预览 ----
         private readonly CheckBox _clearBeforePick = new CheckBox();
         private readonly CheckBox _previewToggle = new CheckBox();
+        private readonly ComboBox _sortMode = new ComboBox();
         private readonly List<ArrangeRecord> _records = new List<ArrangeRecord>();
         private bool _internalUpdate;
+        /// <summary>v3.6.7：用户手动上移/下移过顺序；筛选与刷新只能过滤，绝不重排。</summary>
+        private bool _manualOrder;
 
         public AutoArrangeForm(Document owner)
         {
@@ -115,7 +118,8 @@ namespace MPlot.AutoArrange
 
             FlowLayoutPanel top = new FlowLayoutPanel
             {
-                Dock = DockStyle.Top, Height = 152, Padding = new Padding(8),
+                // v3.6.7 多加了排序工具条，放宽高度并保留滚动，按钮绝不被挤没。
+                Dock = DockStyle.Top, Height = 180, Padding = new Padding(8),
                 FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true
             };
             _scope.DropDownStyle = ComboBoxStyle.DropDownList; _scope.Width = 130;
@@ -133,6 +137,10 @@ namespace MPlot.AutoArrange
             _freeze.Text = "冻结/锁定表格"; _freeze.Checked = true; _freeze.AutoSize = true;
             _clearBeforePick.Text = "选取前清空列表"; _clearBeforePick.AutoSize = true;
             _previewToggle.Text = "在CAD预览图框与图号"; _previewToggle.AutoSize = true;
+            _sortMode.DropDownStyle = ComboBoxStyle.DropDownList; _sortMode.Width = 112;
+            _sortMode.Items.AddRange(new object[] {
+                "先按行再按列", "先按列再按行", "从左到右", "从右到左", "从上到下", "从下到上" });
+            _sortMode.SelectedIndex = 0;   // 默认：先按行、再按列
             top.Controls.Add(MakeButton("扫描图框", Scan));
             // ---- 增量需求1：手动点选 / 框选（和全图扫描并行）----
             top.Controls.Add(MakeButton("手动点选图框", PickSingle));
@@ -140,6 +148,17 @@ namespace MPlot.AutoArrange
             top.Controls.Add(_clearBeforePick);
             // ---- 增量需求2：CAD 临时预览开关 ----
             top.Controls.Add(_previewToggle);
+            // ---- v3.6.7：自动排序 + 手动顺序（编号严格按当前 _records 顺序生成）----
+            top.Controls.Add(new Label { Text = "排序", AutoSize = true, Padding = new Padding(6, 8, 0, 0) });
+            top.Controls.Add(_sortMode);
+            top.Controls.Add(MakeButton("自动排序", AutoSort));
+            top.Controls.Add(MakeButton("上移", MoveUp));
+            top.Controls.Add(MakeButton("下移", MoveDown));
+            top.Controls.Add(MakeButton("恢复自动排序", RestoreAutoSort));
+            top.Controls.Add(MakeButton("排序编号预览", PreviewSortedNumbers));
+            // ---- v3.6.7：图纸目录同步（Excel/CSV/DWG表） + 图纸校验 ----
+            top.Controls.Add(MakeButton("目录同步", SyncDirectory));
+            top.Controls.Add(MakeButton("图纸校验", RunValidation));
             top.Controls.Add(new Label { Text = "扫描范围", AutoSize = true, Padding = new Padding(4, 8, 0, 0) });
             top.Controls.Add(_scope);
             top.Controls.Add(new Label { Text = "布局筛选", AutoSize = true, Padding = new Padding(4, 8, 0, 0) });
@@ -247,7 +266,7 @@ namespace MPlot.AutoArrange
         {
             try
             {
-                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                if (!EnsureOwnerActive()) return;
                 SaveVisibleValues();
                 if (_previewToggle.Checked) FramePreviewRenderer.Clear();   // 重新扫描先清旧预览
                 string specifiedLayout = _layout.SelectedItem == null ? "" : _layout.SelectedItem.ToString();
@@ -255,6 +274,7 @@ namespace MPlot.AutoArrange
                 { MessageBox.Show(this, "请先选择“全部布局”扫描一次，再选定布局进行指定布局扫描。", "自动编排"); return; }
                 Dictionary<string, ArrangeRecord> old = _records.ToDictionary(x => x.Handle, StringComparer.OrdinalIgnoreCase);
                 _records.Clear();
+                _manualOrder = false;   // 重扫是全新数据，手动顺序作废
                 FrameLibrary library;
                 using (Logger.BeginScoped(delegate(string level, string message, bool console) { AutoArrangeLog.Write("CAD-" + level, message, null); }))
                     library = FrameLibrary.Load();
@@ -370,6 +390,8 @@ namespace MPlot.AutoArrange
             _internalUpdate = true;
             try
             {
+                // ★ v3.6.7：搜索/布局筛选只过滤 visible，绝不重排 _records；
+                //   手动上移/下移过的顺序一直保留到用户主动重扫或自动排序。
                 _grid.Rows.Clear();
                 string query = (_search.Text ?? "").Trim();
                 string layoutName = _layout.SelectedItem == null ? "全部布局" : _layout.SelectedItem.ToString();
@@ -386,7 +408,8 @@ namespace MPlot.AutoArrange
                         r.Source ?? FrameManualSelector.SourceScan);
                     _grid.Rows[i].Tag = r;
                 }
-                _status.Text = "当前显示 " + _grid.Rows.Count + " / 扫描 " + _records.Count + " 个图框。";
+                _status.Text = "当前显示 " + _grid.Rows.Count + " / 扫描 " + _records.Count + " 个图框。"
+                    + (_manualOrder ? "（手动顺序已保留，筛选不会覆盖）" : "");
             }
             finally { _internalUpdate = false; }
         }
@@ -402,7 +425,7 @@ namespace MPlot.AutoArrange
         {
             try
             {
-                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                if (!EnsureOwnerActive()) return;
                 SaveVisibleValues();
                 if (_clearBeforePick.Checked) ClearRows();
                 FrameLibrary lib = LibraryForPick();
@@ -411,7 +434,7 @@ namespace MPlot.AutoArrange
                 int startSeq = _records.Count == 0 ? 1 : _records.Max(x => x.Sheet.Seq) + 1;
                 FrameManualSelector.PickOutcome result;
                 using (Ui.StartInteraction(this))
-                    result = FrameManualSelector.PickSingle(lib, cfg, existing, startSeq);
+                    result = FrameManualSelector.PickSingle(_owner, lib, cfg, existing, startSeq);
                 ApplyPickResult(result, FrameManualSelector.SourcePick);
             }
             catch (System.Exception ex)
@@ -425,7 +448,7 @@ namespace MPlot.AutoArrange
         {
             try
             {
-                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                if (!EnsureOwnerActive()) return;
                 SaveVisibleValues();
                 if (_clearBeforePick.Checked) ClearRows();
                 FrameLibrary lib = LibraryForPick();
@@ -450,18 +473,36 @@ namespace MPlot.AutoArrange
                 return FrameLibrary.Load();
         }
 
-        private static GlobalConfig ConfigForPick()
+        /// <summary>
+        /// v3.6.7：手动选取不再固定只扫模型空间。
+        /// 采集图当前停在布局标签时打开布局扫描，点选/框选都能拿到当前布局里的图框；
+        /// 结果仍由 ApplyPickResult 用采集图 _owner.Database 写入，绝不落到别的图。
+        /// </summary>
+        private GlobalConfig ConfigForPick()
         {
             GlobalConfig cfg = MiniJson.ToObject<GlobalConfig>(MiniJson.Stringify(GlobalConfig.Current));
-            cfg.ScanPaperSpace = false;
+            bool inLayout = false;
+            try
+            {
+                using (Transaction tr = _owner.Database.TransactionManager.StartTransaction())
+                {
+                    BlockTableRecord cur = tr.GetObject(_owner.Database.CurrentSpaceId, OpenMode.ForRead) as BlockTableRecord;
+                    inLayout = cur != null && !string.Equals(cur.Name, BlockTableRecord.ModelSpace, StringComparison.Ordinal);
+                    tr.Commit();
+                }
+            }
+            catch (System.Exception ex) { AutoArrangeLog.Warn("判断采集图当前空间失败，按模型空间处理：" + ex.Message); }
+            cfg.ScanPaperSpace = inLayout;
             cfg.ScanXrefFrames = false;
             cfg.AutoRecognizeUnknownFrames = true;
+            AutoArrangeLog.Info("手动选取空间配置：" + (inLayout ? "当前布局（含布局扫描）" : "模型空间"));
             return cfg;
         }
 
         private void ClearRows()
         {
             _records.Clear();
+            _manualOrder = false;
             _grid.Rows.Clear();
             if (_previewToggle.Checked) FramePreviewRenderer.Clear();
         }
@@ -512,7 +553,7 @@ namespace MPlot.AutoArrange
             if (!_previewToggle.Checked) { FramePreviewRenderer.Clear(); return; }
             try
             {
-                FramePreviewRenderer.Render(BuildPreviewRows());
+                FramePreviewRenderer.Render(BuildPreviewRows(), _owner == null ? null : _owner.Database);
             }
             catch (System.Exception ex) { AutoArrangeLog.Error("刷新 CAD 预览失败", ex); }
         }
@@ -548,6 +589,7 @@ namespace MPlot.AutoArrange
         {
             try
             {
+                if (!EnsureOwnerActive("图上预览")) return;
                 if (!_previewToggle.Checked) _previewToggle.Checked = true;
                 List<FramePreviewRenderer.Row> rows = BuildPreviewRows();
                 if (rows.Count == 0)
@@ -555,7 +597,7 @@ namespace MPlot.AutoArrange
                     _status.Text = "没有可预览的图框，请先扫描或手动选取。";
                     return;
                 }
-                FramePreviewRenderer.Render(rows);
+                FramePreviewRenderer.Render(rows, _owner == null ? null : _owner.Database);
                 if (!FramePreviewRenderer.Visible)
                 {
                     _status.Text = "预览未画出：请先点一下 CAD 绘图区，再点【图上预览】。详见自动编排日志。";
@@ -573,19 +615,19 @@ namespace MPlot.AutoArrange
                     x1 = Math.Max(x1, Math.Max(f.MinPoint.X, f.MaxPoint.X));
                     y1 = Math.Max(y1, Math.Max(f.MaxPoint.Y, f.MaxPoint.Y));
                 }
-                if (AcadUtil.Ed == null) { _status.Text = "预览已画到图上；当前无活动编辑器，无法自动缩放。"; return; }
+                if (_owner.Editor == null) { _status.Text = "预览已画到图上；采集图无活动编辑器，无法自动缩放。"; return; }
                 if (x1 > x0 && y1 > y0)
                 {
                     double mx = (x1 - x0) * 0.06, my = (y1 - y0) * 0.06;
                     using (Ui.StartInteraction(this))
                     {
-                        AcadUtil.ZoomToRect(new Extents2d(
+                        AcadUtil.ZoomToRect(_owner.Editor, new Extents2d(
                             new Autodesk.AutoCAD.Geometry.Point2d(x0 - mx, y0 - my),
                             new Autodesk.AutoCAD.Geometry.Point2d(x1 + mx, y1 + my)));
                         Autodesk.AutoCAD.EditorInput.PromptStringOptions opt =
                             new Autodesk.AutoCAD.EditorInput.PromptStringOptions("\n已显示红框与图号，按回车返回自动编排窗口: ");
                         opt.AllowSpaces = true;
-                        try { AcadUtil.Ed.GetString(opt); }
+                        try { _owner.Editor.GetString(opt); }
                         catch { }
                     }
                 }
@@ -611,7 +653,7 @@ namespace MPlot.AutoArrange
         {
             try
             {
-                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                if (!EnsureOwnerActive()) return;
                 SaveVisibleValues();
                 List<CadTableExporter.Row> rows = _records.Select(r => new CadTableExporter.Row
                 {
@@ -629,7 +671,7 @@ namespace MPlot.AutoArrange
                 string message;
                 using (Ui.StartInteraction(this))
                 {
-                    if (!CadTableExporter.Export(rows, opt, out message))
+                    if (!CadTableExporter.Export(_owner, rows, opt, out message))
                     {
                         if (message != "已取消") MessageBox.Show(this, "生成 CAD 目录失败：" + message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
@@ -718,12 +760,175 @@ namespace MPlot.AutoArrange
             return b.ToString();
         }
 
+        // ==================== v3.6.7：自动排序 / 手动顺序 ====================
+
+        private static FrameSorter.SortMode ModeFromSelection(int index)
+        {
+            switch (index)
+            {
+                case 0: return FrameSorter.SortMode.RowFirst;
+                case 1: return FrameSorter.SortMode.ColumnFirst;
+                case 2: return FrameSorter.SortMode.LeftToRight;
+                case 3: return FrameSorter.SortMode.RightToLeft;
+                case 4: return FrameSorter.SortMode.TopToBottom;
+                case 5: return FrameSorter.SortMode.BottomToTop;
+                default: return FrameSorter.SortMode.RowFirst;
+            }
+        }
+
+        /// <summary>把序号/目录序号按当前 _records 顺序重排（编号唯一来源）。</summary>
+        private void RenumberByOrder()
+        {
+            for (int i = 0; i < _records.Count; i++)
+            {
+                if (_records[i] == null || _records[i].Sheet == null) continue;
+                _records[i].Sheet.Index = i + 1;
+                _records[i].Sheet.Seq = i + 1;
+            }
+        }
+
+        /// <summary>按用户选的六种模式之一重排；结果直接决定编号与目录顺序。</summary>
+        private void AutoSort(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!EnsureOwnerActive()) return;
+                SaveVisibleValues();
+                List<FrameSorter.Item> items = new List<FrameSorter.Item>();
+                foreach (ArrangeRecord r in _records)
+                {
+                    if (r == null || r.Sheet == null) continue;
+                    Extents2d f = r.Sheet.WindowWcs;
+                    items.Add(new FrameSorter.Item
+                    {
+                        Key = r.Handle ?? Guid.NewGuid().ToString("N"),
+                        X = (f.MinPoint.X + f.MaxPoint.X) * 0.5,
+                        Y = (f.MinPoint.Y + f.MaxPoint.Y) * 0.5,
+                        Width = Math.Abs(f.MaxPoint.X - f.MinPoint.X),
+                        Height = Math.Abs(f.MaxPoint.Y - f.MinPoint.Y),
+                        Rotation = r.Sheet.Rotated ? 90 : 0
+                    });
+                }
+                FrameSorter.Options opt = new FrameSorter.Options { Mode = ModeFromSelection(_sortMode.SelectedIndex) };
+                List<FrameSorter.Item> sorted = FrameSorter.Sort(items, opt);
+
+                Dictionary<string, ArrangeRecord> byKey = new Dictionary<string, ArrangeRecord>(StringComparer.OrdinalIgnoreCase);
+                foreach (ArrangeRecord r in _records)
+                    if (r != null && !string.IsNullOrEmpty(r.Handle) && !byKey.ContainsKey(r.Handle)) byKey[r.Handle] = r;
+                List<ArrangeRecord> reordered = new List<ArrangeRecord>();
+                foreach (FrameSorter.Item it in sorted)
+                {
+                    ArrangeRecord hit;
+                    if (byKey.TryGetValue(it.Key, out hit)) reordered.Add(hit);
+                }
+                // 没有可用句柄的行不能丢，统一追加到末尾。
+                HashSet<ArrangeRecord> used = new HashSet<ArrangeRecord>(reordered);
+                foreach (ArrangeRecord r in _records) if (r != null && !used.Contains(r)) reordered.Add(r);
+
+                _records.Clear();
+                _records.AddRange(reordered);
+                RenumberByOrder();
+                _manualOrder = false;
+                RefreshGrid();
+                RefreshPreview();
+                _status.Text = "已按「" + _sortMode.Text + "」重排 " + _records.Count
+                    + " 张图框；编号与目录序号已同步（未写 DWG，按 Ctrl+S 写入）。";
+                AutoArrangeLog.Info("自动排序完成，模式=" + _sortMode.Text + "，张数=" + _records.Count);
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("自动排序失败", ex);
+                MessageBox.Show(this, "自动排序失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        /// <summary>手动上/下移：只搬动选中行，不重算坐标；刷新与筛选不会覆盖。</summary>
+        private void MoveSelected(int delta)
+        {
+            SaveVisibleValues();
+            List<ArrangeRecord> sel = _grid.SelectedRows.Cast<DataGridViewRow>()
+                .Select(x => x.Tag as ArrangeRecord).Where(x => x != null).ToList();
+            if (sel.Count == 0) { _status.Text = "请先在表格里选中要移动的行。"; return; }
+            if (delta < 0)
+            {
+                for (int i = 1; i < _records.Count; i++)
+                {
+                    if (!sel.Contains(_records[i]) || sel.Contains(_records[i - 1])) continue;
+                    ArrangeRecord prev = _records[i - 1];
+                    _records[i - 1] = _records[i]; _records[i] = prev;
+                }
+            }
+            else
+            {
+                for (int i = _records.Count - 2; i >= 0; i--)
+                {
+                    if (!sel.Contains(_records[i]) || sel.Contains(_records[i + 1])) continue;
+                    ArrangeRecord next = _records[i + 1];
+                    _records[i + 1] = _records[i]; _records[i] = next;
+                }
+            }
+            RenumberByOrder();
+            _manualOrder = true;   // 搜索/布局筛选只过滤，绝不按坐标重新排序
+            RefreshGrid();
+            HashSet<string> handles = new HashSet<string>(sel.Select(x => x.Handle), StringComparer.OrdinalIgnoreCase);
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                ArrangeRecord r = row.Tag as ArrangeRecord;
+                row.Selected = r != null && handles.Contains(r.Handle);
+            }
+            RefreshPreview();
+            _status.Text = "已手动调整顺序；编号与目录序号已同步，后续刷新/筛选不会覆盖。";
+            AutoArrangeLog.Info("手动调整顺序，移动 " + sel.Count + " 行，delta=" + delta);
+        }
+
+        private void MoveUp(object sender, EventArgs e) { MoveSelected(-1); }
+        private void MoveDown(object sender, EventArgs e) { MoveSelected(1); }
+        private void RestoreAutoSort(object sender, EventArgs e) { AutoSort(sender, e); }
+
+        /// <summary>排序后编号预览：按当前顺序重生成编号，并同步图上红框图号。</summary>
+        private void PreviewSortedNumbers(object sender, EventArgs e)
+        {
+            PreviewNumbers(sender, e);
+            RefreshPreview();
+            _status.Text = "已按当前顺序重新生成编号并刷新图上预览（尚未写 DWG）。";
+        }
+
+        private void SyncDirectory(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!EnsureOwnerActive()) return;
+                SaveVisibleValues();
+                DrawingDirectorySync.Show(this, _owner, _records);
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("目录同步失败", ex);
+                MessageBox.Show(this, "目录同步失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void RunValidation(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!EnsureOwnerActive()) return;
+                SaveVisibleValues();
+                DrawingDirectorySync.ShowAudit(this, _owner, _records);
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("图纸校验失败", ex);
+                MessageBox.Show(this, "图纸校验失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void WriteSelected(object sender, EventArgs e)
         {
             bool commitCompleted = false;
             try
             {
-                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                if (!EnsureOwnerActive()) return;
                 if (IsReadOnlyDocument(_owner))
                 {
                     MessageBox.Show(this, "当前 DWG 为只读或文件标记为只读，自动编排仅允许查看和导出。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -737,8 +942,24 @@ namespace MPlot.AutoArrange
                     (!string.Equals(x.DrawNo, x.OriginalDrawNo, StringComparison.Ordinal)
                      || !string.Equals(x.Title, x.OriginalTitle, StringComparison.Ordinal))).ToList();
                 if (selected.Count == 0) { MessageBox.Show(this, "选中行中没有已勾选且发生变化的图框。", "自动编排"); return; }
-                string missing = selected.FirstOrDefault(x => string.IsNullOrWhiteSpace(x.DrawNo) || string.IsNullOrWhiteSpace(x.NumberTag)
-                    || (!string.Equals(x.Title, x.OriginalTitle, StringComparison.Ordinal) && string.IsNullOrWhiteSpace(x.TitleTag))) == null ? "" : "选中项存在空图号、缺少图号 TAG，或改了图名但未配置图名 TAG。";
+                // ★ v3.6.7：按「实际改了哪个字段」分别校验。
+                //   旧逻辑无条件要求图号非空 + 图号 TAG 存在，导致纯改图名被图号空拦死；
+                //   反过来图名 TAG 缺失也不该拦住纯改图号。两者互不牵连。
+                string missing = "";
+                foreach (ArrangeRecord r in selected)
+                {
+                    bool noChanged = !string.Equals(r.DrawNo, r.OriginalDrawNo, StringComparison.Ordinal);
+                    bool titleChanged = !string.Equals(r.Title, r.OriginalTitle, StringComparison.Ordinal);
+                    if (!noChanged && !titleChanged) continue;
+                    if (noChanged && string.IsNullOrWhiteSpace(r.DrawNo))
+                    { missing = "图框 " + r.Handle + " 的图号为空，不能写入图号。"; break; }
+                    if (noChanged && string.IsNullOrWhiteSpace(r.NumberTag))
+                    { missing = "图框 " + r.Handle + " 缺少图号 TAG，不能写入图号。"; break; }
+                    if (titleChanged && string.IsNullOrWhiteSpace(r.TitleTag))
+                    { missing = "图框 " + r.Handle + " 缺少图名 TAG，不能写入图名。"; break; }
+                    if (titleChanged && string.IsNullOrWhiteSpace(r.Title))
+                    { missing = "图框 " + r.Handle + " 的图名为空，不能写入图名。"; break; }
+                }
                 if (!string.IsNullOrEmpty(missing)) { MessageBox.Show(this, missing + "已阻断整批写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                 HashSet<string> editedHandles = new HashSet<string>(selected.Select(x => x.Handle), StringComparer.OrdinalIgnoreCase);
                 IEnumerable<string> resultingNumbers = _records.Select(x => editedHandles.Contains(x.Handle) ? (x.DrawNo ?? "").Trim() : (x.OriginalDrawNo ?? "").Trim())
@@ -756,15 +977,23 @@ namespace MPlot.AutoArrange
                 {
                     foreach (ArrangeRecord r in selected)
                     {
+                        bool noChanged = !string.Equals(r.DrawNo, r.OriginalDrawNo, StringComparison.Ordinal);
+                        bool titleChanged = !string.Equals(r.Title, r.OriginalTitle, StringComparison.Ordinal);
                         BlockReference br = tr.GetObject(r.Sheet.BlockId, OpenMode.ForWrite) as BlockReference;
                         if (br == null || br.IsErased) throw new InvalidOperationException("图框已失效：" + r.Handle);
-                        AttributeReference number = FindAttribute(br, tr, r.NumberTag);
-                        if (number == null) throw new InvalidOperationException("图框 " + r.Handle + " 缺少图号属性 TAG：" + r.NumberTag);
-                        AttributeReference title = string.IsNullOrWhiteSpace(r.TitleTag) ? null : FindAttribute(br, tr, r.TitleTag);
-                        if (!string.IsNullOrWhiteSpace(r.TitleTag) && title == null)
-                            throw new InvalidOperationException("图框 " + r.Handle + " 缺少图名属性 TAG：" + r.TitleTag);
-                        number.TextString = (r.DrawNo ?? "").Trim();
-                        if (title != null) title.TextString = (r.Title ?? "").Trim();
+                        // 只写真正改过的字段：纯图名修改绝不碰图号属性，反之亦然。
+                        if (noChanged)
+                        {
+                            AttributeReference number = FindAttribute(br, tr, r.NumberTag);
+                            if (number == null) throw new InvalidOperationException("图框 " + r.Handle + " 缺少图号属性 TAG：" + r.NumberTag);
+                            number.TextString = (r.DrawNo ?? "").Trim();
+                        }
+                        if (titleChanged)
+                        {
+                            AttributeReference title = FindAttribute(br, tr, r.TitleTag);
+                            if (title == null) throw new InvalidOperationException("图框 " + r.Handle + " 缺少图名属性 TAG：" + r.TitleTag);
+                            title.TextString = (r.Title ?? "").Trim();
+                        }
                     }
                     tr.Commit();
                     commitCompleted = true;
@@ -919,6 +1148,53 @@ namespace MPlot.AutoArrange
                 return !string.IsNullOrEmpty(an) && string.Equals(an, bn, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
+        }
+
+        /// <summary>按调用方方法名给出中文动作名（frame2 = 业务方法，frame1 = EnsureOwnerActive）。</summary>
+        private string DescribeAction()
+        {
+            try
+            {
+                string m = new System.Diagnostics.StackFrame(2).GetMethod().Name;
+                if (m == "Scan") return "扫描图框";
+                if (m == "PickSingle") return "手动点选";
+                if (m == "PickWindow") return "框选图框";
+                if (m == "PreviewOnCAD") return "图上预览";
+                if (m == "ExportCadCatalog") return "导出 CAD 目录";
+                if (m == "WriteSelected") return "写入图框";
+                if (m == "AutoSort") return "自动排序";
+                if (m == "SyncDirectory") return "目录同步";
+                if (m == "RunValidation") return "图纸校验";
+            }
+            catch { }
+            return "当前操作";
+        }
+
+        private bool EnsureOwnerActive() { return EnsureOwnerActive(DescribeAction()); }
+
+        /// <summary>
+        /// v3.6.7 所有交互/写库操作的统一闸门：采集图必须仍打开且是当前活动文档。
+        /// 不是活动图时尝试激活采集图；激活不了就阻止，绝不借用别的 DWG 的 Editor / Database。
+        /// </summary>
+        private bool EnsureOwnerActive(string action)
+        {
+            if (!IsOwnerActive()) { ShowDocumentWarning(); return false; }
+            Document active = AcCore.DocumentManager.MdiActiveDocument;
+            if (active != null && SameDocument(active, _owner)) return true;
+            try
+            {
+                System.Reflection.MethodInfo mi = _owner.GetType().GetMethod("Activate",
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance,
+                    null, System.Type.EmptyTypes, null);
+                if (mi != null) mi.Invoke(_owner, null);
+                active = AcCore.DocumentManager.MdiActiveDocument;
+                if (active != null && SameDocument(active, _owner)) return true;
+            }
+            catch (System.Exception ex) { AutoArrangeLog.Warn("激活采集图失败（" + action + "）：" + ex.Message); }
+            MessageBox.Show(this,
+                "当前活动图纸不是采集图；已阻止「" + action + "」。\r\n请切回采集图后重试，避免把数据写到别的 DWG。",
+                "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
         }
 
         private void ShowDocumentWarning()

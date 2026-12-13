@@ -2996,7 +2996,8 @@ def check_round38():
         checks.append("第二十一轮：勾选预览走让 CAD 拿焦点 + ZoomToRect 重绘路径（与批打 ShowOrderMarks 一致）")
     else:
         issues.append("第二十一轮回退：预览又在 WinForms 事件里静默画 Transient，勾了也看不到")
-    if ("TransientManager 不可用" in pv and "没有活动文档" in pv and "请求 \" + rows.Count" in pv):
+    if ("TransientManager 不可用" in pv and ("没有活动文档" in pv or "采集图" in pv)
+            and "请求 \" + rows.Count" in pv):
         checks.append("第二十一轮：预览每条静默分支都写诊断日志，真机能查到画没画/画几个")
     else:
         issues.append("第二十一轮回退：预览 again 静默 return，日志查不到根因")
@@ -3452,6 +3453,121 @@ def read(rel):
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
 
 
+def check_round43():
+    """v3.6.7：跨 DWG 安全 / 图名字段独立 / 自动排序 / 目录同步 / 校验 / 布局 / 菜单位。"""
+    checks, issues = [], []
+    auto = read("src/AutoArrange/AutoArrange.cs")
+    prev = read("src/AutoArrange/FramePreviewRenderer.cs")
+    exp = read("src/AutoArrange/CadTableExporter.cs")
+    sel = read("src/AutoArrange/FrameManualSelector.cs")
+    sorter = read("src/AutoArrange/FrameSorter.cs")
+    core = read("src/AutoArrange/DrawingDirectoryCore.cs")
+    sync = read("src/AutoArrange/DrawingDirectorySync.cs")
+    menu = read("src/MenuBuilder.cs")
+    csproj = read("src/MPlot.csproj")
+    ver = read("src/Version.cs")
+    util = read("src/AcadUtil.cs")
+    pick = read("src/BlockPicker.cs")
+
+    # ① 跨 DWG 数据安全
+    if ("Render(IList<Row> rows, Database db)" in prev
+            and "Database db = doc.Database" not in prev and "SameDatabase" in prev
+            and "Render(BuildPreviewRows(), _owner == null" in auto):
+        checks.append("v3.6.7：预览只画采集图，Render 收 db 且不再从 MdiActiveDocument 现取")
+    else:
+        issues.append("v3.6.7 回退：预览仍可能画到别的 DWG")
+    if ("Export(Autodesk.AutoCAD.ApplicationServices.Document owner" in exp
+            and "owner.Editor.GetPoint" in exp):
+        checks.append("v3.6.7：CAD 目录只写采集图，拾取基点用采集图 Editor")
+    else:
+        issues.append("v3.6.7 回退：目录导出可能写进活动图")
+    if ("EnsureOwnerActive" in auto and "ShowDocumentWarning" in auto and "ActiveDocumentChanged" in auto):
+        checks.append("v3.6.7：交互统一经采集图闸门，图关闭提示重扫")
+    else:
+        issues.append("v3.6.7 回退：缺采集图统一闸门")
+    if ("PickSingle(Document owner" in sel and "BlockPicker.PickAndBuildSheets(owner" in sel
+            and "owner.Editor" in sel):
+        checks.append("v3.6.7：手动点选/框选都用采集图的 Editor")
+    else:
+        issues.append("v3.6.7 回退：手动选取可能借用别的文档 Editor")
+    if ("PickAndBuildSheets(AcadUtil.Doc" in pick and "PickBlockReferences(ed)" in pick
+            and "PickObjects(ed," in util):
+        checks.append("v3.6.7：BlockPicker/AcadUtil 有显式 Editor 重载，原调用保持兼容")
+    else:
+        issues.append("v3.6.7 回退：缺显式 Editor 重载")
+
+    # ② 图名单独修改
+    seg = auto[auto.find("private void WriteSelected"):auto.find("private static AttributeReference FindAttribute")] \
+        if "private void WriteSelected" in auto else ""
+    if ("bool noChanged" in seg and "bool titleChanged" in seg
+            and "if (noChanged" in seg and "if (titleChanged" in seg
+            and "number.TextString =" in seg and "title.TextString =" in seg):
+        checks.append("v3.6.7：图号/图名按实际改动分别校验分别写，单事务不变")
+    else:
+        issues.append("v3.6.7 回退：纯图名修改仍可能被空图号/图号 TAG 阻断")
+
+    # ③ 自动排序
+    if (all(x in sorter for x in ["RowFirst", "ColumnFirst", "LeftToRight", "RightToLeft",
+                                   "TopToBottom", "BottomToTop", "ToleranceRatio"])
+            and "RowFirst" in sorter):
+        checks.append("v3.6.7：FrameSorter 六种模式 + Y 容差，默认先按行再按列")
+    else:
+        issues.append("v3.6.7 回退：排序模式或容差缺失")
+    if (all(x in auto for x in ["自动排序", "上移", "下移", "恢复自动排序", "排序编号预览",
+                                 "RenumberByOrder", "_manualOrder"])):
+        checks.append("v3.6.7：排序五个入口齐全，手动顺序不被刷新覆盖")
+    else:
+        issues.append("v3.6.7 回退：排序按钮或手动顺序保护缺失")
+
+    # ④ 图纸目录同步（Excel 零收费依赖）
+    if ("ReadZipEntry" in sync and "DeflateStream" in sync
+            and "EPPlus" not in strip_code(sync) and "NPOI" not in strip_code(sync)
+            and '<Reference Include="WindowsBase"' not in csproj and "ReadDwgTable" in sync
+            and "BuildPlan" in core):
+        checks.append("v3.6.7：CSV/xlsx/DWG 表三来源，xlsx 零收费依赖，预览后确认写入")
+    else:
+        issues.append("v3.6.7 回退：目录同步来源不全或引入了收费依赖")
+
+    # ⑤ 图纸校验七类
+    codes = ["EmptyDrawNo", "EmptyTitle", "DuplicateNo", "NoFrame", "NoDirectory",
+             "TitleMismatch", "MissingTag"]
+    if all(c in core for c in codes) and "CanLocate" in core:
+        checks.append("v3.6.7：七类校验齐全且异常可定位图框")
+    else:
+        issues.append("v3.6.7 回退：校验类别缺失")
+
+    # ⑥ 布局空间手动选择
+    if "ScanPaperSpace = inLayout" in auto and "CurrentSpaceId" in auto:
+        checks.append("v3.6.7：手动点选/框选按采集图当前空间决定是否扫布局")
+    else:
+        issues.append("v3.6.7 回退：手动选取仍固定只扫模型空间")
+
+    # ⑦ 目录生成空间
+    if "TargetSpace" in exp and "ModelSpaceId" in exp and "生成位置" in exp:
+        checks.append("v3.6.7：目录可生成在模型空间（默认）或当前布局")
+    else:
+        issues.append("v3.6.7 回退：目录生成空间选项缺失")
+
+    # ⑧ 菜单顺序
+    positions = [menu.find('new MenuItemDef("批打 PDF"'), menu.find('new MenuItemDef("图框库"'),
+                 menu.find('new MenuItemDef("打印设置"'), menu.find('new MenuItemDef("自动编排"'),
+                 menu.find('new MenuItemDef("一键卸载')]
+    if all(p >= 0 for p in positions) and positions == sorted(positions):
+        checks.append("v3.6.7：菜单顺序 批打PDF/图框库/打印设置/自动编排/一键卸载，独立开关保留")
+    else:
+        issues.append("v3.6.7 回退：菜单顺序不对")
+
+    # ⑨ 新模块进工程 + 版本号
+    for f in ["FrameSorter.cs", "DrawingDirectoryCore.cs", "DrawingDirectorySync.cs"]:
+        if f not in csproj:
+            issues.append("v3.6.7 回退：" + f + " 没进 csproj，编译不进 DLL")
+    if 'Version = "3.6.7"' in ver:
+        checks.append("v3.6.7：版本号单一来源已更新")
+    else:
+        issues.append("v3.6.7 回退：Version.cs 仍不是 3.6.7")
+    return checks, issues
+
+
 def main():
     tree = ET.parse(CSPROJ)
     listed = sorted(e.attrib["Include"].replace("\\", "/") for e in tree.findall(".//m:Compile", NS))
@@ -3808,6 +3924,13 @@ def main():
     for i in r38_issues:
         print("  [X] " + i)
 
+    print("\n--- 第四十三轮防回退自检（v3.6.7 代码审查修复）---")
+    r43_checks, r43_issues = check_round43()
+    for c in r43_checks:
+        print("  " + c)
+    for i in r43_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十七轮防回退自检（第十七轮：图号/图名点取提速）---")
     r37_checks, r37_issues = check_round37()
     for c in r37_checks:
@@ -3850,7 +3973,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

@@ -34,6 +34,24 @@ namespace MPlot.AutoArrange
 
         private static IntegerCollection AllViewports() { return new IntegerCollection(); }
 
+        /// <summary>按数据库指纹判断是不是同一张图（不依赖不稳定的托管包装引用）。</summary>
+        private static bool SameDatabase(Database a, Database b)
+        {
+            if (object.ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            try
+            {
+                System.Reflection.PropertyInfo p = typeof(Database).GetProperty("FingerprintGuid");
+                if (p != null)
+                {
+                    object ga = p.GetValue(a, null), gb = p.GetValue(b, null);
+                    if (ga != null && gb != null) return ga.Equals(gb);
+                }
+            }
+            catch { }
+            return false;
+        }
+
         /// <summary>一行要预览的图框：图框 WCS 外框、当前图号、是否参与编号、是否表格选中。</summary>
         internal sealed class Row
         {
@@ -87,7 +105,11 @@ namespace MPlot.AutoArrange
         /// 全量重画。row 少（自动编排表格通常几十张），每次 Clear+重画足够快，
         /// 换来「选中高亮 / 图号实时刷新 / 灰框去字」逻辑简单可靠。
         /// </summary>
-        public static void Render(IList<Row> rows)
+        /// <summary>
+        /// v3.6.7：db 必须是数据采集时那张图的 Database，绝不再从 MdiActiveDocument 现取。
+        /// 临时图形只画在采集图里；活动文档不是采集图时直接拒绝，杜绝跨 DWG 画错图。
+        /// </summary>
+        public static void Render(IList<Row> rows, Database db)
         {
             Clear();
             if (rows == null || rows.Count == 0)
@@ -95,17 +117,26 @@ namespace MPlot.AutoArrange
                 AutoArrangeLog.Info("CAD 预览：传入 0 行，未绘制（表格里没有可预览的图框）。");
                 return;
             }
-
-            // ★ 与批打 ShowRects 完全对齐：先拿活动文档和 db。
-            //   从非模态 WinForms 事件里直接调 TransientManager 常常拿不到视图上下文，
-            //   必须确确实实有活动文档，否则静默 return 就是「勾了没反应」的根因。
-            Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
-            if (doc == null || doc.Database == null)
+            if (db == null)
             {
-                AutoArrangeLog.Warn("CAD 预览：没有活动文档/数据库，未绘制。");
+                AutoArrangeLog.Warn("CAD 预览：采集图数据库不可用（图可能已关闭），未绘制；请重新扫描。");
                 return;
             }
-            Database db = doc.Database;
+            // 活动视图必须属于采集图，否则 Transient 会画到别的 DWG 上。
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Document active = AcCore.DocumentManager.MdiActiveDocument;
+                if (active == null || active.Database == null || !SameDatabase(active.Database, db))
+                {
+                    AutoArrangeLog.Warn("CAD 预览：采集图不是当前活动文档，已阻止绘制；请先切回采集图再预览。");
+                    return;
+                }
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Warn("CAD 预览：活动文档核对失败，已阻止绘制（" + ex.Message + "）。");
+                return;
+            }
 
             TransientManager tm = TransientManager.CurrentTransientManager;
             if (tm == null)
