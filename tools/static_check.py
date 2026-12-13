@@ -219,7 +219,7 @@ USING_RULES = [
     # Autodesk（归属以 verify_acad_api.ps1 的真反射核对为准：
     # PlotSettings / PlotSettingsValidator 属于 DatabaseServices，不是 PlottingServices；
     # 2026-11-19 审计曾误判为缺 PlottingServices，已用 e0cf2ac 真机编译过的事实纠正）。
-    ("Autodesk.AutoCAD.DatabaseServices", ["ObjectId", "ObjectIdCollection", "Transaction", "TransactionManager", "Database", "BlockReference", "BlockTable", "BlockTableRecord", "AttributeReference", "AttributeDefinition", "DBText", "MText", "DBPoint", "Line", "Polyline", "Polyline2d", "Circle", "Arc", "Ellipse", "Entity", "DBObject", "OpenMode", "Extents2d", "Extents3d", "PlotType", "PlotPaperUnit", "Layout", "LayoutManager", "LayerTable", "LayerTableRecord", "TextStyleTable", "TextStyleTableRecord", "DimStyleTable", "Viewport", "ViewTableRecord", "Tolerance", "Handle", "RXObject", "RXClass", "SymbolTable", "SymbolTableRecord", "Hatch", "Dimension", "Spline", "Region", "Solid3d", "SubentityId", "FullSubentityPath", "BlockBegin", "Mline", "Face", "DBDictionary", "Xrecord", "PlotSettings", "PlotSettingsValidator", "DxfCode", "ResultBuffer", "AttributeCollection", "DBDictionaryEntry", "DynamicBlockReferenceProperty", "DynamicBlockReferencePropertyCollection", "Table", "Cell", "CustomScale", "StdScaleType", "PlotRotation"]),
+    ("Autodesk.AutoCAD.DatabaseServices", ["ObjectId", "ObjectIdCollection", "Transaction", "TransactionManager", "Database", "BlockReference", "BlockTable", "BlockTableRecord", "AttributeReference", "AttributeDefinition", "DBText", "MText", "DBPoint", "Line", "Polyline", "Polyline2d", "Circle", "Arc", "Ellipse", "Entity", "DBObject", "OpenMode", "Extents2d", "Extents3d", "PlotType", "PlotPaperUnit", "Layout", "LayoutManager", "LayerTable", "LayerTableRecord", "TextStyleTable", "TextStyleTableRecord", "DimStyleTable", "Viewport", "ViewTableRecord", "Tolerance", "Handle", "RXObject", "RXClass", "SymbolTable", "SymbolTableRecord", "Hatch", "Dimension", "Spline", "Region", "Solid", "Solid3d", "SubentityId", "FullSubentityPath", "BlockBegin", "Mline", "Face", "DBDictionary", "Xrecord", "PlotSettings", "PlotSettingsValidator", "DxfCode", "ResultBuffer", "AttributeCollection", "DBDictionaryEntry", "DynamicBlockReferenceProperty", "DynamicBlockReferencePropertyCollection", "Table", "Cell", "CustomScale", "StdScaleType", "PlotRotation"]),
     ("Autodesk.AutoCAD.EditorInput", ["Editor", "PromptSelectionOptions", "PromptSelectionResult", "PromptStatus", "PromptEntityOptions", "PromptEntityResult", "PromptStringOptions", "PromptStringResult", "PromptIntegerOptions", "PromptIntegerResult", "PromptDoubleOptions", "PromptDoubleResult", "PromptKeywordOptions", "PromptPointOptions", "PromptPointResult", "SelectionSet", "SelectionFilter", "TypedValue", "PromptNestedEntityOptions", "PromptNestedEntityResult", "PromptAngleOptions", "PromptDistanceOptions", "DragStatus", "SelectedObject", "PromptCornerOptions"]),
     ("Autodesk.AutoCAD.Geometry", ["Point2d", "Point3d", "Vector2d", "Vector3d", "Matrix2d", "Matrix3d", "Scale3d", "LineSegment2d", "LineSegment3d", "Plane", "Tolerance", "Interval", "CircularArc2d", "CircularArc3d", "Curve3d"]),
     ("Autodesk.AutoCAD.PlottingServices", ["PlotFactory", "PlotEngine", "PlotInfo", "PlotInfoValidator", "PlotPageInfo", "PlotProgressDialog", "MatchingPolicy", "PlotConfigManager", "PlotConfig"]),
@@ -2804,10 +2804,9 @@ def check_round29():
     else:
         issues.append("第八轮回退：红框又在数字构造之后，数字抛异常时红框也会一起消失")
 
-    st = ov.find("DBText num = new DBText()")
-    en = ov.find("return true;", st)
-    seg = ov[st:en] if en > st else ""
-    if "catch (Exception exNum)" in seg and "红框已保留" in seg:
+    # 第十六轮起 DBText 挪进 DrawTextNumber，判据改绑「调用点自带独立兜底」
+    if ("DrawTextNumber(tm, label, center, numH, w, db, index)" in ov
+            and "catch (Exception exNum)" in ov and "红框已保留" in ov):
         checks.append("第八轮：数字构造有独立 try-catch 且写明红框保留，局部失败可诊断")
     else:
         issues.append("第八轮回退：数字构造没有独立兜底，失败时又不声不响全丢")
@@ -2852,6 +2851,74 @@ def check_round30():
         checks.append("第九轮：每次选纸输出 INFO 日志（需求尺寸 → 选中介质 + 偏差）")
     else:
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
+    return checks, issues
+
+def check_round36():
+    """第十六轮：序号改矢量实心数字（Solid），颜色与红框同一条几何路径。"""
+    checks, issues = [], []
+    ov = read("src/SheetOrderOverlay.cs")
+    vec = read("src/VectorDigit.cs")
+    if not vec:
+        issues.append("第十六轮缺文件：src/VectorDigit.cs 不存在，矢量路径整条没了")
+        return checks, issues
+
+    # ① 真走几何路径：Solid 实心块 + ACI 1
+    if ("new Autodesk.AutoCAD.DatabaseServices.Solid(" in ov
+            and "sd.ColorIndex = 1" in ov and "tm.AddTransient(sd," in ov):
+        checks.append("第十六轮：序号用 Solid 实心块绘制（与红框同一条几何着色路径）")
+    else:
+        issues.append("第十六轮回退：序号不再走 Solid 路径，颜色又会退回文字渲染那条（真机白字）")
+
+    # ② 矢量优先、文字兜底，绝不允许「没有序号」
+    if ("drawn = DrawVectorNumber(" in ov and "if (!drawn)" in ov
+            and "DrawTextNumber(tm, label, center, numH, w, db, index)" in ov):
+        checks.append("第十六轮：矢量优先失败才退回 DBText，序号不会整块消失")
+    else:
+        issues.append("第十六轮回退：缺兜底，矢量取不到时图上会没有序号")
+
+    # ③ 字形来源：黑体优先、Arial 兜底
+    if '"SimHei"' in vec and '"Arial"' in vec and "FontFamily" in vec:
+        checks.append("第十六轮：字形优先取 SimHei，本机没装则退 Arial")
+    else:
+        issues.append("第十六轮回退：字体来源没写死黑体优先，可能画出非黑体形状")
+
+    # ④ 字高 ≡ 墨迹高、居中 ≡ 墨迹包围盒对中（不再靠字宽估算）
+    if ("numH / art.Height" in ov and "center.X - inkW * 0.5" in ov
+            and "center.Y - inkH * 0.5" in ov):
+        checks.append("第十六轮：字高按墨迹高、居中按墨迹包围盒，是精确值不是估算")
+    else:
+        issues.append("第十六轮回退：又回到靠字宽系数估算，多位数字会偏出中心")
+
+    # ⑤ 位数自适应仍在（3 位数不溢出框）
+    if "frameW * 0.92" in ov:
+        checks.append("第十六轮：3 位数按框宽 92% 收字高，仍不会顶出框外")
+    else:
+        issues.append("第十六轮回退：位数自适应丢了，100 张以上会溢出图框")
+
+    # ⑥ 段内无顶点这一不变量：不许抽稀（真机前离线验证过，抽稀会画出缺行）
+    if "art.Quads.Add" in vec and "levels = pick" not in vec:
+        checks.append("第十六轮：扫描线用全部顶点 y 分段（段内无顶点，梯形精确），没有抽稀")
+    else:
+        issues.append("第十六轮回退：又对分段抽稀了，边会被整段跳过、数字出现缺行")
+
+    # ⑦ flatness 阶梯 + 块数预算（控制 Transient 实体数量）
+    if "_flatness" in vec and "QuadBudget" in vec:
+        checks.append("第十六轮：轮廓离散步长按阶梯取（块数超预算就用更粗精度），实体数量可控")
+    else:
+        issues.append("第十六轮回退：缺块数预算，复杂字形可能一次建上千个临时实体")
+
+    # ⑧ 单块失败独立，不连累红框与其它块
+    if "catch (Exception exOne)" in ov:
+        checks.append("第十六轮：每块实心梯形独立 try/catch，单块失败不影响红框")
+    else:
+        issues.append("第十六轮回退：整块 try 包住全部 Solid，一块失败整串数字全丢")
+
+    # ⑨ 矢量路径不写库：不 AppendEntity、不建样式（样式只在文字兜底里出现）
+    code = strip_code(vec)
+    if "AppendEntity" not in code and "TextStyleTable" not in code and "AddNewlyCreatedDBObject" not in code:
+        checks.append("第十六轮：矢量路径完全不写数据库（不建样式、不 AppendEntity）")
+    else:
+        issues.append("第十六轮回退：矢量路径开始写数据库，图纸会被污染")
     return checks, issues
 
 def check_round35():
@@ -3100,12 +3167,11 @@ def check_round31():
     ov = read("src/SheetOrderOverlay.cs")
 
     # ① 手动几何居中：宽度补偿 + 半高偏移，center 只作计算原点
-    # 第十四轮起没有叠加循环了，定位段改为「构造 DBText → 外层 catch」
-    seg = ov[ov.find("DBText num = new DBText()"):ov.find("catch (Exception exNum)")] \
-        if "DBText num = new DBText()" in ov else ""
-    has_center_math = ("numW" in ov and "numH" in ov and "center.X - numW * 0.5" in ov
-                       and "center.Y - numH * 0.5" in ov)
-    if seg and has_center_math:
+    # 第十六轮起主路径是矢量实心块（center − 半宽半高换算成墨迹左下角），文字兜底仍按老公式
+    has_center_math = (("numW" in ov and "numH" in ov and "center.X - numW * 0.5" in ov
+                        and "center.Y - numH * 0.5" in ov)
+                       or ("center.X - inkW * 0.5" in ov and "center.Y - inkH * 0.5" in ov))
+    if has_center_math:
         checks.append("第十一轮：数字按「中心 − 半宽半高」算出左基线点，视觉居中且不依赖对齐属性")
     else:
         issues.append("第十一轮回退：缺宽度/半高补偿，数字会偏在图框中心右上方（真机已验证偏出框）")
@@ -3498,6 +3564,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十六轮防回退自检（第十六轮：序号走矢量实心块）---")
+    r36_checks, r36_issues = check_round36()
+    for c in r36_checks:
+        print("  " + c)
+    for i in r36_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十五轮防回退自检（第十五轮：序号颜色变白根因 / 颜色双保险）---")
     r35_checks, r35_issues = check_round35()
     for c in r35_checks:
@@ -3526,7 +3599,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

@@ -390,108 +390,40 @@ namespace MPlot
                 _marks.Add(new Mark { Ent = box, Db = db });
 
                 Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0);
+                string label = (index + 1).ToString();
+                double numH = minSide * 0.90;                          // 真机确认大小合适，不动
+
+                // ★★ 第十六轮（真机：黑体生效了、大小居中都对，但数字仍是随层白色）：
+                //   文字类实体（DBText / MText）在 Transient 渲染阶段会把实体颜色重置成「随层」。
+                //   日志已坐实：ColorIndex=1、Color.FromRgb(255,0,0) 回读都是红的，屏幕上照样白字。
+                //   而红框 Polyline 从第一版起一直是红的 —— 几何图元走的是另一条绘制路径，颜色不做二次解析。
+                //   结论：序号也走几何路径。把黑体字形取成矢量轮廓、扫描线切成实心梯形，用 Solid 画：
+                //     · 颜色与红框同一条 ACI 红路径，一定会红；
+                //     · 笔画是真实心黑体，不是第 12 轮那种九份错开叠出来的（不会有重影 / 发毛）；
+                //     · 不用新建文字样式，图纸里连样式定义都不会多出来。
+                //   矢量取不到（缺字体等）才退回旧的 DBText 路径，绝不允许「没有序号」。
+                bool drawn = false;
                 try
                 {
-                    // ★★ 第十一轮的铁律不变：不再依赖 Justify / AlignmentPoint 的渲染语义，纯几何手动居中。
-                    //   踩过三次坑，都是「CAD 内部对齐规则」不可控：
-                    //     ① 默认 Left 下写 AlignmentPoint → eNotApplicable，红框数字一起消失（v3.3.4）；
-                    //     ② AlignmentPoint 之后写 Position → 居中被带偏，跑到框外右上（v3.3.6）；
-                    //     ③ 删掉 Position 只留 AlignmentPoint → 数字跑到世界原点，彻底看不见（v3.3.7 真机）。
-                    //   结论：未入库的 DBText 在 Transient 下只认 Position（左基线点）。
-                    //   仍然自己算：左基线 = 中心 − (半宽, 半高)，一个对齐属性都不碰。
-                    //
-                    // ★★ 第十四轮：不再"拿笔画硬拼"，改用真宽字体，而且只画一份。
-                    //   前情：之前用图纸当前文字样式，工程图多半是 SHX 单线字，笔画本身没有宽度；
-                    //   第 12 轮靠 9 份错开叠加模拟加粗，真机看着边缘发毛、像重影（用户原话「有点奇怪」）。
-                    //   现在给序号单独挂一个 TrueType 黑体样式（K_BatchPlot_Number，simhei.ttf），
-                    //   笔画天生是实心的，一份就够粗：Transient 每框从 10 个降到 2 个（红框 + 数字）。
-                    string label = (index + 1).ToString();
-
-                    bool useArial;
-                    ObjectId styleId = EnsureNumberStyle(db, out useArial);
-                    // 字宽实测（黑体数字约 0.62、Arial 约 0.78 倍字高），不再拍 0.556。
-                    double numH = minSide * 0.90;                          // 真机确认大小合适，不动
-                    double numW = label.Length * numH * NumberWidthRatio(useArial);
-
-                    // 一次性写清「这次到底挂的哪个字体、按多宽居中」——真机只看截图分不清是
-                    // 黑体生效了还是退回默认细字，日志里要有据可查。
-                    if (!_numDiagLogged)
-                    {
-                        _numDiagLogged = true;
-                        Logger.Info("序号字体：" + (styleId.IsNull ? "未挂专用样式（退回图纸当前字体）" : NumberStyleName + " / " + (useArial ? "arial.ttf" : "simhei.ttf"))
-                            + "，单字宽比 " + NumberWidthRatio(useArial).ToString("0.###") + " 字高，每框 1 份 DBText。");
-                    }
-
-                    // ★ 第十二轮留下的位数自适应：3 位数（≥100 张图）按框宽收字高，永远留在框里。
-                    double maxW = w * 0.92;
-                    if (numW > maxW) { double k = maxW / numW; numH *= k; numW = maxW; }
-                    Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
-
-                    DBText num = new DBText();
-                    // ★★ 第十五轮（真机「黑体生效了但数字变白」）：先 SetDatabaseDefaults(db)。
-                    //   未入库实体不绑数据库默认值时，ColorIndex 赋进去的值在 Transient 渲染阶段
-                    //   会被当成「随层」解析 —— 当前层是白色，数字就变白。红框（Polyline）不受影响，
-                    //   所以真机看到的是「框红、数字白」。
-                    //   注意顺序：这个调用会把字高 / 位置 / 样式刷成默认值，之后必须重新设一遍。
-                    try { num.SetDatabaseDefaults(db); }
-                    catch (Exception exDef)
-                    {
-                        Logger.Warn("第" + (index + 1) + "个编号 SetDatabaseDefaults 失败（颜色可能变随层）：" + exDef.ToString());
-                    }
-                    num.TextString = label;
-                    // 顺序要紧：先挂样式，再设字高。换 TextStyleId 会把字高刷成样式的默认值
-                    //（我们建的样式 TextSize = 0 = 可变字高，但先设样式后设高度的顺序一律统一）。
-                    if (!styleId.IsNull)
-                    {
-                        try { num.TextStyleId = styleId; }
-                        catch (Exception exStyle)
-                        {
-                            Logger.Warn("第" + (index + 1) + "个编号挂专用黑体失败（退回图纸当前字体）：" + exStyle.Message);
-                        }
-                    }
-                    num.Height = numH;
-                    num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
-
-                    // ★★ 颜色双保险：ACI 1（SHX 版真机验证过渲染认这个）打底，再压一层真彩色 255,0,0。
-                    //   TrueType 文字在部分渲染路径上对 ByAci 解析不稳，真彩色是硬值。
-                    num.ColorIndex = 1;
-                    string colAci = "";
-                    if (!_numColorLogged)
-                    {
-                        try { colAci = "ACI=" + num.ColorIndex; }
-                        catch (Exception eaCi) { colAci = "ACI回读异常(" + eaCi.Message + ")"; }
-                    }
+                    drawn = DrawVectorNumber(tm, label, center, numH, w, db, index);
+                }
+                catch (Exception exVec)
+                {
+                    Logger.Warn("第" + (index + 1) + "个编号矢量绘制失败（退回文字绘制）：" + exVec.ToString());
+                }
+                if (!drawn)
+                {
                     try
                     {
-                        num.Color = Autodesk.AutoCAD.Colors.Color.FromRgb(255, 0, 0);
+                        DrawTextNumber(tm, label, center, numH, w, db, index);
                     }
-                    catch (Exception exCol)
+                    catch (Exception exNum)
                     {
-                        Logger.Warn("第" + (index + 1) + "个编号真彩色设置失败（仍用 ACI 1）：" + exCol.Message);
+                        // 数字画不出来也要让用户看到红框，并在命令行/日志说明，不再静默全丢。
+                        Logger.Warn("第" + (index + 1) + "个编号文字绘制失败（红框已保留）：" + exNum.ToString());
+                        try { AcadUtil.Say("第" + (index + 1) + "张的数字没画出来，红框仍在；详情见日志。"); }
+                        catch { }
                     }
-                    if (!_numColorLogged)
-                    {
-                        // 回读一次：能区分「赋值被改回随层」和「值是对的、渲染不认」这两种情况。
-                        _numColorLogged = true;
-                        string rgb;
-                        try
-                        {
-                            rgb = "method=" + num.Color.ColorMethod + "，RGB=("
-                                + num.Color.Red + "," + num.Color.Green + "," + num.Color.Blue + ")";
-                        }
-                        catch (Exception ebRgb) { rgb = "RGB回读异常(" + ebRgb.Message + ")"; }
-                        Logger.Info("序号颜色：" + colAci + " → " + rgb + "（期望 ACI 1 / 255,0,0；若显示仍白则是渲染层问题）");
-                    }
-
-                    tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
-                    _marks.Add(new Mark { Ent = num, Db = db });
-                }
-                catch (Exception exNum)
-                {
-                    // 数字画不出来也要让用户看到红框，并在命令行/日志说明，不再静默全丢。
-                    Logger.Warn("第" + (index + 1) + "个编号文字绘制失败（红框已保留）：" + exNum.ToString());
-                    try { AcadUtil.Say("第" + (index + 1) + "张的数字没画出来，红框仍在；详情见日志。"); }
-                    catch { }
                 }
                 return true;
             }
@@ -501,6 +433,151 @@ namespace MPlot
                 Logger.Warn("图面编号单个绘制失败（第" + (index + 1) + "个）：" + ex.ToString());
                 return false;
             }
+        }
+
+        /// <summary>
+        /// 序号首选路径（第十六轮）：矢量实心数字。
+        /// 与红框同一条几何绘制路径 —— ACI 1 直接生效，不会像文字那样被重置成随层。
+        /// 返回 false 表示这条路没画出任何东西，调用方应退回文字绘制。
+        /// </summary>
+        private static bool DrawVectorNumber(TransientManager tm, string label, Point3d center,
+                                             double numH, double frameW, Database db, int index)
+        {
+            DigitArt art;
+            if (!VectorDigit.TryBuild(label, out art) || art == null) return false;
+
+            // 字高 ≡ 墨迹高（不是 em 高），居中 ≡ 墨迹包围盒对中：两者都是精确的，不再靠字宽估算。
+            double s = numH / art.Height;
+            double inkW = art.Width * s;
+            double inkH = art.Height * s;
+
+            // ★ 第十二轮留下的位数自适应：3 位数（≥100 张图）按框宽收字高，永远留在框里。
+            double maxW = frameW * 0.92;
+            if (inkW > maxW)
+            {
+                double k = maxW / inkW;
+                s *= k;
+                inkW = maxW;
+                inkH = art.Height * s;
+            }
+
+            double x = center.X - inkW * 0.5;
+            double y = center.Y - inkH * 0.5;
+
+            int ok = 0, fail = 0;
+            foreach (DigitQuad q in art.Quads)
+            {
+                // 单块失败不影响其它块，更不影响红框（红框早在前面画完并登记了）。
+                try
+                {
+                    // 实心梯形：四点顺序 (左下, 右下, 左上, 右上)，两种三角化约定都能铺满同一矩形。
+                    Autodesk.AutoCAD.DatabaseServices.Solid sd = new Autodesk.AutoCAD.DatabaseServices.Solid(
+                        new Point3d(x + q.XL0 * s, y + q.Y0 * s, 0),
+                        new Point3d(x + q.XR0 * s, y + q.Y0 * s, 0),
+                        new Point3d(x + q.XL1 * s, y + q.Y1 * s, 0),
+                        new Point3d(x + q.XR1 * s, y + q.Y1 * s, 0));
+                    sd.ColorIndex = 1;          // ACI 1 = 红，与红框同一套颜色
+                    tm.AddTransient(sd, TransientDrawingMode.Main, 0, AllViewports());
+                    _marks.Add(new Mark { Ent = sd, Db = db });
+                    ok++;
+                }
+                catch (Exception exOne)
+                {
+                    fail++;
+                    Logger.Verbose("编号实心块跳过（第" + (index + 1) + "个）：" + exOne.Message);
+                }
+            }
+
+            if (ok == 0)
+            {
+                Logger.Warn("第" + (index + 1) + "个编号的矢量块全部失败（" + fail + " 块），退回文字绘制。");
+                return false;
+            }
+
+            if (!_numDiagLogged)
+            {
+                _numDiagLogged = true;
+                Logger.Info("序号字体：矢量实心数字（" + art.Face + " 字形轮廓，离散步长 "
+                    + art.Flatness.ToString("0.#") + "，本框 " + ok + " 块实心梯形，失败 " + fail
+                    + "），颜色走与红框同一条 ACI 红路径，不新建文字样式。");
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 兜底路径：DBText 绘制序号（第十四、十五轮的做法）。
+        /// 真机已确认这条路上 Transient 会把文字颜色重置成随层（白字），所以只在矢量路径失败时才用。
+        /// 保留它的价值：万一机器上取不到任何 TrueType 轮廓，图上也必须有个能看见的序号。
+        /// </summary>
+        private static void DrawTextNumber(TransientManager tm, string label, Point3d center,
+                                           double numH, double frameW, Database db, int index)
+        {
+            bool useArial;
+            ObjectId styleId = EnsureNumberStyle(db, out useArial);
+            double numW = label.Length * numH * NumberWidthRatio(useArial);
+
+            if (!_numDiagLogged)
+            {
+                _numDiagLogged = true;
+                Logger.Info("序号字体：文字兜底路径 " + (styleId.IsNull ? "（未挂专用样式，退回图纸当前字体）" : NumberStyleName + " / " + (useArial ? "arial.ttf" : "simhei.ttf"))
+                    + "，单字宽比 " + NumberWidthRatio(useArial).ToString("0.###") + " 字高，每框 1 份 DBText。");
+            }
+
+            double maxW = frameW * 0.92;
+            if (numW > maxW) { double k = maxW / numW; numH *= k; numW = maxW; }
+            Point3d anchor = new Point3d(center.X - numW * 0.5, center.Y - numH * 0.5, 0);
+
+            DBText num = new DBText();
+            // 第十五轮：未入库实体先绑数据库默认值，否则 ColorIndex 会被当随层解析。顺序必须在设字高/位置之前。
+            try { num.SetDatabaseDefaults(db); }
+            catch (Exception exDef)
+            {
+                Logger.Warn("第" + (index + 1) + "个编号 SetDatabaseDefaults 失败（颜色可能变随层）：" + exDef.ToString());
+            }
+            num.TextString = label;
+            // 先挂样式，再设字高：换 TextStyleId 会把字高刷成样式默认值。
+            if (!styleId.IsNull)
+            {
+                try { num.TextStyleId = styleId; }
+                catch (Exception exStyle)
+                {
+                    Logger.Warn("第" + (index + 1) + "个编号挂专用黑体失败（退回图纸当前字体）：" + exStyle.Message);
+                }
+            }
+            num.Height = numH;
+            num.Position = anchor;      // 只给左基线点，不设 Justify / 不设 AlignmentPoint
+
+            num.ColorIndex = 1;
+            string colAci = "";
+            if (!_numColorLogged)
+            {
+                try { colAci = "ACI=" + num.ColorIndex; }
+                catch (Exception eaCi) { colAci = "ACI回读异常(" + eaCi.Message + ")"; }
+            }
+            try
+            {
+                num.Color = Autodesk.AutoCAD.Colors.Color.FromRgb(255, 0, 0);
+            }
+            catch (Exception exCol)
+            {
+                Logger.Warn("第" + (index + 1) + "个编号真彩色设置失败（仍用 ACI 1）：" + exCol.Message);
+            }
+            if (!_numColorLogged)
+            {
+                // 回读一次：能区分「赋值被改回随层」和「值是对的、渲染不认」这两种情况。
+                _numColorLogged = true;
+                string rgb;
+                try
+                {
+                    rgb = "method=" + num.Color.ColorMethod + "，RGB=("
+                        + num.Color.Red + "," + num.Color.Green + "," + num.Color.Blue + ")";
+                }
+                catch (Exception ebRgb) { rgb = "RGB回读异常(" + ebRgb.Message + ")"; }
+                Logger.Info("序号颜色：" + colAci + " → " + rgb + "（期望 ACI 1 / 255,0,0；若显示仍白则是渲染层问题）");
+            }
+
+            tm.AddTransient(num, TransientDrawingMode.Main, 0, AllViewports());
+            _marks.Add(new Mark { Ent = num, Db = db });
         }
 
         /// <summary>
