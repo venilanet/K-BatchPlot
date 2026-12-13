@@ -808,8 +808,22 @@ namespace MPlot
             if (rects == null || rects.Count == 0) { _conf.Text = "已取消点取范围"; return; }
             Extents2d r = rects[0];
 
-            // 列出候选文字让用户点选确认，返回所选文字的中心点
-            List<Tuple<string, Point3d>> cands = AttrReader.ListRegionTexts(r);
+            // ★ 第十七轮：点取图号/图名只关心「这一个图框」里的文字。
+            //   旧版没武装缓存，每次点取都把全图（模型 + 所有布局）每个实体递归一遍，
+            //   大图上框一个标题栏小格也要扫几万实体 —— 这就是交互卡的主因。
+            //   按图框范围武装一次缓存：范围外的块参照整棵子树跳过；图号/图名两次点取各扫一个框。
+            //   留 10% 余量，标题栏贴边时也不漏字；finally 保证异常时也解除，不影响别的读值路径。
+            Database pickDb = AcCore.DocumentManager.MdiActiveDocument == null
+                ? null : AcCore.DocumentManager.MdiActiveDocument.Database;
+            double pad = Math.Max(fw, fh) * 0.10;
+            List<Extents2d> textScope = new List<Extents2d>();
+            textScope.Add(new Extents2d(frame.MinPoint.X - pad, frame.MinPoint.Y - pad,
+                                        frame.MaxPoint.X + pad, frame.MaxPoint.Y + pad));
+            AttrReader.BeginTextCache(pickDb, textScope);
+            List<Tuple<string, Point3d>> cands;
+            try { cands = AttrReader.ListRegionTexts(r); }
+            finally { AttrReader.EndTextCache(); }
+
             if (cands.Count == 0)
             {
                 _conf.Text = "该区域未读到文字，请重新框选（要框住文字本身）";

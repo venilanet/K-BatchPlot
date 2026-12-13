@@ -651,6 +651,7 @@ namespace MPlot
         /// </summary>
         public static List<Tuple<string, Point3d>> ListRegionTexts(Extents2d region)
         {
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             List<Tuple<string, Point3d>> list = ScanTextsInRect(
                 region.MinPoint.X, region.MinPoint.Y, region.MaxPoint.X, region.MaxPoint.Y);
             list.Sort(delegate(Tuple<string, Point3d> a, Tuple<string, Point3d> b)
@@ -659,6 +660,13 @@ namespace MPlot
                 if (Math.Abs(dy) > 1) return dy > 0 ? 1 : -1;   // 先按 Y 从上到下
                 return a.Item2.X < b.Item2.X ? -1 : 1;          // 同一行按 X 从左到右
             });
+            sw.Stop();
+            // 真机可据此判断「卡」是在取文字还是在画图/弹窗；毫秒来自实测，不写估计值。
+            Logger.Info("点取候选文字：区域=(" + region.MinPoint.X.ToString("0") + ","
+                + region.MinPoint.Y.ToString("0") + ")~(" + region.MaxPoint.X.ToString("0") + ","
+                + region.MaxPoint.Y.ToString("0") + ")，读到 " + list.Count + " 段，耗时 "
+                + sw.ElapsedMilliseconds.ToString() + " ms"
+                + (_textCacheArmed ? "（走范围缓存）" : "（未武装缓存，全图遍历）"));
             return list;
         }
 
@@ -1057,7 +1065,7 @@ namespace MPlot
         {
             try
             {
-                PropertyInfo p = en.GetType().GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo p = PosProp(en.GetType());
                 if (p != null && p.CanRead && p.GetValue(en, null) is Point3d)
                     return (Point3d)p.GetValue(en, null);
             }
@@ -1096,35 +1104,66 @@ namespace MPlot
             {
                 try
                 {
-                    string[] dn = { "TextOverride", "DimensionText", "Text" };
-                    foreach (string nm in dn)
+                    foreach (PropertyInfo dp in TextProps(en.GetType(), "TextOverride", "DimensionText", "Text"))
                     {
-                        PropertyInfo dp = en.GetType().GetProperty(nm, BindingFlags.Public | BindingFlags.Instance);
-                        if (dp != null && dp.CanRead)
-                        {
-                            string s = Convert.ToString(dp.GetValue(en, null));
-                            if (!string.IsNullOrWhiteSpace(s)) return s.Replace("<>", "");
-                        }
+                        string s = Convert.ToString(dp.GetValue(en, null));
+                        if (!string.IsNullOrWhiteSpace(s)) return s.Replace("<>", "");
                     }
                 }
                 catch { }
             }
             try
             {
-                string[] names = { "TextString", "Text", "TextValue", "Content", "Caption" };
-                foreach (string nm in names)
+                foreach (PropertyInfo p in TextProps(en.GetType(),
+                    "TextString", "Text", "TextValue", "Content", "Caption"))
                 {
-                    PropertyInfo p = en.GetType().GetProperty(nm, BindingFlags.Public | BindingFlags.Instance);
-                    if (p != null && p.CanRead)
-                    {
-                        object v = p.GetValue(en, null);
-                        string s = Convert.ToString(v);
-                        if (!string.IsNullOrWhiteSpace(s)) return s;
-                    }
+                    string s = Convert.ToString(p.GetValue(en, null));
+                    if (!string.IsNullOrWhiteSpace(s)) return s;
                 }
             }
             catch { }
             return "";
+        }
+
+        // ★ 第十七轮：反射属性按实体类型缓存。
+        //   点取图号/图名时 ScanTextsCore 会遍历全图每个实体，旧版对每个 Line / Polyline / Circle
+        //   都做 5~8 次 GetProperty + GetValue —— 几万个实体就是几十万次反射，这是交互卡的主因之一。
+        //   同一类型的属性集合固定，按 Type 缓存一次后，非文字实体直接拿到空数组，零反射。
+        private static readonly Dictionary<Type, PropertyInfo[]> _textProps =
+            new Dictionary<Type, PropertyInfo[]>();
+        private static readonly object _textPropsLock = new object();
+
+        private static PropertyInfo[] TextProps(Type t, params string[] names)
+        {
+            PropertyInfo[] cached;
+            lock (_textPropsLock)
+            {
+                if (_textProps.TryGetValue(t, out cached)) return cached;
+                List<PropertyInfo> ps = new List<PropertyInfo>();
+                foreach (string nm in names)
+                {
+                    PropertyInfo p = t.GetProperty(nm, BindingFlags.Public | BindingFlags.Instance);
+                    if (p != null && p.CanRead) ps.Add(p);
+                }
+                cached = ps.ToArray();
+                _textProps[t] = cached;
+                return cached;
+            }
+        }
+
+        private static readonly Dictionary<Type, PropertyInfo> _posProps =
+            new Dictionary<Type, PropertyInfo>();
+
+        private static PropertyInfo PosProp(Type t)
+        {
+            PropertyInfo cached;
+            lock (_textPropsLock)
+            {
+                if (_posProps.TryGetValue(t, out cached)) return cached;
+                cached = t.GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
+                _posProps[t] = cached;
+                return cached;
+            }
         }
     }
 }

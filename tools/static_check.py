@@ -2853,6 +2853,56 @@ def check_round30():
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
 
+def check_round37():
+    """第十七轮：录入图框点取图号/图名的交互卡顿（反射缓存 + 图框范围文字缓存）。"""
+    checks, issues = [], []
+    attr = read("src/AttrReader.cs")
+    lib = read("src/UI/FrameLibraryForm.cs")
+    ov = read("src/SheetOrderOverlay.cs")
+
+    # ① 反射属性按类型缓存：非文字实体不再每个做 5~8 次 GetProperty
+    code = strip_code(attr)
+    if ("TextProps(en.GetType()" in code and "Dictionary<Type, PropertyInfo[]>" in code
+            and 'GetProperty(nm, BindingFlags.Public | BindingFlags.Instance)' in code):
+        checks.append("第十七轮：文字属性按实体类型缓存，Line/Polyline 等非文字实体零反射")
+    else:
+        issues.append("第十七轮回退：GetAnyText 又对每个实体直接反射，几万实体几十万次反射必卡")
+
+    # ② Position 反射同样缓存
+    if "PosProp(en.GetType())" in code and "Dictionary<Type, PropertyInfo>" in code:
+        checks.append("第十七轮：TryEntityPosition 的属性反射也按类型缓存")
+    else:
+        issues.append("第十七轮回退：InsertPosition 反射没缓存，候选文字多时仍会重复查属性")
+
+    # ③ 候选枚举有实测计时日志（真机可分清「卡在扫描」还是「卡在画图/弹窗」）
+    if ("Stopwatch.StartNew()" in attr and "点取候选文字：" in attr
+            and "sw.ElapsedMilliseconds" in attr):
+        checks.append("第十七轮：点取候选文字写实测毫秒与是否走缓存，真机可据此归因")
+    else:
+        issues.append("第十七轮回退：取消计时日志，真机再说不清卡在哪一步")
+
+    # ④ 点取按钮按图框范围武装缓存，且异常时也解除
+    seg = lib[lib.find("private void PickRegion"):lib.find("private bool TryToLocalNorm")]
+    if ("AttrReader.BeginTextCache(pickDb, textScope)" in seg
+            and "finally { AttrReader.EndTextCache(); }" in seg):
+        checks.append("第十七轮：点取图号/图名按图框范围建文字缓存，范围外实体整棵跳过")
+    else:
+        issues.append("第十七轮回退：点取又走全图遍历，框一个小标题栏要扫全图所有布局")
+
+    # ⑤ 缓存范围留 10% 余量，贴边标题栏不漏字
+    if "Math.Max(fw, fh) * 0.10" in seg:
+        checks.append("第十七轮：文字缓存范围按图框长边外扩 10%，标题栏贴边也不漏")
+    else:
+        issues.append("第十七轮回退：缓存范围没留余量，图框边缘文字可能读不到")
+
+    # ⑥ 不碰已真机确认的显示方案
+    if ("tm.AddTransient(sd," in ov and "DrawVectorNumber(" in ov
+            and "SimHei" in ov and "_modelessBatch" in read("src/Commands.cs")):
+        checks.append("第十七轮：红色矢量序号 / 直达 / 非模态清单均保持原样")
+    else:
+        issues.append("第十七轮回退：提速改动碰了已真机确认的显示或交互路径")
+    return checks, issues
+
 def check_round36():
     """第十六轮：序号改矢量实心数字（Solid），颜色与红框同一条几何路径。"""
     checks, issues = [], []
@@ -3564,6 +3614,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十七轮防回退自检（第十七轮：图号/图名点取提速）---")
+    r37_checks, r37_issues = check_round37()
+    for c in r37_checks:
+        print("  " + c)
+    for i in r37_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十六轮防回退自检（第十六轮：序号走矢量实心块）---")
     r36_checks, r36_issues = check_round36()
     for c in r36_checks:
@@ -3599,7 +3656,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")
