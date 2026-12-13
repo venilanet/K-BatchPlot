@@ -93,6 +93,9 @@
     <Compile Include="SheetOrderOverlay.cs" />
     <Compile Include="VectorDigit.cs" />
     <Compile Include="AutoArrange\AutoArrange.cs" />
+    <Compile Include="AutoArrange\FrameManualSelector.cs" />
+    <Compile Include="AutoArrange\FramePreviewRenderer.cs" />
+    <Compile Include="AutoArrange\CadTableExporter.cs" />
     <Compile Include="BlockPicker.cs" />
     <Compile Include="Naming.cs" />
     <Compile Include="Plotter.cs" />

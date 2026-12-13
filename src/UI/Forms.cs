@@ -7,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Windows.Forms;
 using Autodesk.AutoCAD.EditorInput;
+using MPlot.AutoArrange;
 using Extents2d = Autodesk.AutoCAD.DatabaseServices.Extents2d;
 using AcCore = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
@@ -541,6 +542,8 @@ namespace MPlot
         private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc, _autoArrange;
         private readonly ComboBox _mergeMode, _sort;
         private readonly NumericUpDown _textH;
+        // ---- 增量需求2：自动编排 CAD 预览参数 ----
+        private readonly NumericUpDown _pvLineW, _pvTextH, _pvOffset;
 
         public SettingsForm()
         {
@@ -554,7 +557,8 @@ namespace MPlot
                 "输出位置", "四边留白 (mm)", "PDF 打印机(PC3)", "打印样式 CTB", "颜色输出",
                 "打印偏移 X/Y (mm)", "出图比例", "自定义比例", "分子", "分母",
                 "Ghostscript", "合并通道", "排序方式", "CSV 文件名", "字高mm",
-                "项目前缀 P", "日期格式 D", "合集文件名"
+                "项目前缀 P", "日期格式 D", "合集文件名",
+                "预览红框线宽", "预览图号字高", "标注偏移距离"
             }, 16);
             ClientSize = new Size(Math.Max(760, lw + 560), 720);
             GlobalConfig c = GlobalConfig.Current;
@@ -612,6 +616,11 @@ namespace MPlot
             _desc = Ui.C("目录降序", c.SortDescending);
             _autoArrange = Ui.C("启用自动编排模块（仅控制菜单入口；命令 KB_AutoArrange 仍可用）", c.EnableAutoArrange);
             _textH = Ui.N(c.TableTextHeightMm, 1, 50, 1);
+            // 自动编排预览参数（0 = 按图框短边比例自动）
+            FramePreviewRenderer.Options pv = FramePreviewRenderer.CurrentOptions;
+            _pvLineW = Ui.N(pv.LineWidth, 0, 10000, 2);
+            _pvTextH = Ui.N(pv.TextHeight, 0, 10000, 2);
+            _pvOffset = Ui.N(pv.Offset, 0, 10000, 2);
             _mergeMode = Ui.D(new[] { "GS 优先（失败切内置合并）", "内置合并优先（零依赖，推荐）", "只用 Ghostscript" },
                               280, (int)c.MergeMode);
             _sort = Ui.D(new[] { "按排序优先级", "按图号（数字感知）", "按布局顺序", "按图框位置（从上到下）" },
@@ -665,6 +674,10 @@ namespace MPlot
             af.Controls.Add(Ui.L("── 新增模块 ──"));
             af.Controls.Add(Ui.Row(_autoArrange));
             af.Controls.Add(Ui.L("自动编排使用独立窗口和日志；关闭此项会隐藏菜单入口，不改动批量打印功能。", 0, 600));
+            af.Controls.Add(Ui.L("── 自动编排 CAD 预览（0 = 按图框短边自动）──"));
+            af.Controls.Add(Ui.Row(Ui.L("预览红框线宽", lw), _pvLineW, Ui.L("图形单位，0=短边2.5%")));
+            af.Controls.Add(Ui.Row(Ui.L("预览图号字高", lw), _pvTextH, Ui.L("图形单位，0=短边8%")));
+            af.Controls.Add(Ui.Row(Ui.L("标注偏移距离", lw), _pvOffset, Ui.L("相对右上角，0=短边4%")));
             af.Controls.Add(Ui.L("── 命名 ──"));
             af.Controls.Add(Ui.Row(Ui.L("项目前缀 P", lw), _prefix, Ui.L("日期格式 D"), _date));
             af.Controls.Add(Ui.L("── 辅助 ──"));
@@ -773,6 +786,13 @@ namespace MPlot
             c.TableTextHeightMm = (double)_textH.Value;
             c.SortMode = (SortMode)sortIdx; c.SortDescending = _desc.Checked;
             c.ProjectPrefix = _prefix.Text; c.DateFormat = _date.Text.Trim();
+
+            // 自动编排预览参数：独立 JSON，不污染打印配置（增量需求2）
+            FramePreviewRenderer.Options pv = FramePreviewRenderer.CurrentOptions;
+            pv.LineWidth = (double)_pvLineW.Value;
+            pv.TextHeight = (double)_pvTextH.Value;
+            pv.Offset = (double)_pvOffset.Value;
+            FramePreviewRenderer.SaveOptions();
 
             try
             {

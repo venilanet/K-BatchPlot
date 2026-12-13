@@ -51,6 +51,7 @@ namespace MPlot.AutoArrange
         }
 
         public static void Error(string message, Exception error) { Write("ERROR", message, error); }
+        public static void Warn(string message) { Write("WARN", message, null); }
         public static void Info(string message) { Write("INFO", message, null); }
     }
 
@@ -72,6 +73,8 @@ namespace MPlot.AutoArrange
         public bool NumberLocked;
         public bool IncludeNumber = true;
         public bool IncludeWrite = true;
+        /// <summary>增量需求1：图框来源（自动扫描 / 手动点选 / 手动框选）。</summary>
+        public string Source = FrameManualSelector.SourceScan;
     }
 
     /// <summary>
@@ -93,6 +96,9 @@ namespace MPlot.AutoArrange
         private readonly CheckBox _includeFrozen = new CheckBox();
         private readonly CheckBox _freeze = new CheckBox();
         private readonly Label _status = new Label();
+        // ---- 增量需求1/2：手动选取 + 预览 ----
+        private readonly CheckBox _clearBeforePick = new CheckBox();
+        private readonly CheckBox _previewToggle = new CheckBox();
         private readonly List<ArrangeRecord> _records = new List<ArrangeRecord>();
         private bool _internalUpdate;
 
@@ -109,7 +115,7 @@ namespace MPlot.AutoArrange
 
             FlowLayoutPanel top = new FlowLayoutPanel
             {
-                Dock = DockStyle.Top, Height = 88, Padding = new Padding(8),
+                Dock = DockStyle.Top, Height = 152, Padding = new Padding(8),
                 FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true
             };
             _scope.DropDownStyle = ComboBoxStyle.DropDownList; _scope.Width = 130;
@@ -125,7 +131,15 @@ namespace MPlot.AutoArrange
             _digits.Minimum = 1; _digits.Maximum = 6; _digits.Value = 2; _digits.Width = 52;
             _includeFrozen.Text = "包含冻结/锁定图层"; _includeFrozen.AutoSize = true;
             _freeze.Text = "冻结/锁定表格"; _freeze.Checked = true; _freeze.AutoSize = true;
+            _clearBeforePick.Text = "选取前清空列表"; _clearBeforePick.AutoSize = true;
+            _previewToggle.Text = "在CAD预览图框与图号"; _previewToggle.AutoSize = true;
             top.Controls.Add(MakeButton("扫描图框", Scan));
+            // ---- 增量需求1：手动点选 / 框选（和全图扫描并行）----
+            top.Controls.Add(MakeButton("手动点选图框", PickSingle));
+            top.Controls.Add(MakeButton("框选选取图框", PickWindow));
+            top.Controls.Add(_clearBeforePick);
+            // ---- 增量需求2：CAD 临时预览开关 ----
+            top.Controls.Add(_previewToggle);
             top.Controls.Add(new Label { Text = "扫描范围", AutoSize = true, Padding = new Padding(4, 8, 0, 0) });
             top.Controls.Add(_scope);
             top.Controls.Add(new Label { Text = "布局筛选", AutoSize = true, Padding = new Padding(4, 8, 0, 0) });
@@ -143,11 +157,34 @@ namespace MPlot.AutoArrange
             top.Controls.Add(MakeButton("写入选中图框", WriteSelected));
             top.Controls.Add(MakeButton("导出当前列表", ExportCurrentView));
 
+            // ---- 增量需求2/3：底部操作按钮（清理预览残留 / 导出CAD目录）----
+            FlowLayoutPanel bottom = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.LeftToRight,
+                Padding = new Padding(6, 5, 0, 0), WrapContents = false
+            };
+            bottom.Controls.Add(MakeButton("图上预览", PreviewOnCAD));
+            bottom.Controls.Add(MakeButton("清理预览残留", ClearPreviewResidue));
+            bottom.Controls.Add(MakeButton("导出CAD目录", ExportCadCatalog));
+
             _status.Dock = DockStyle.Bottom; _status.Height = 28; _status.Padding = new Padding(8, 5, 0, 0);
             _status.Text = "扫描后先检查映射与图号；写入前会生成 JSON 快照并再次确认。";
             ConfigureGrid();
-            Controls.Add(_grid); Controls.Add(_status); Controls.Add(top);
+            // Dock 顺序：Fill 先加，Bottom 后加，Top 最后加，否则 Fill 会把 Bottom/Top 盖住
+            Controls.Add(_grid); Controls.Add(_status); Controls.Add(bottom); Controls.Add(top);
 
+            _previewToggle.CheckedChanged += delegate
+            {
+                if (!_previewToggle.Checked)
+                {
+                    FramePreviewRenderer.Clear();
+                    _status.Text = "已关闭 CAD 预览，临时红框与图号已清除。";
+                    return;
+                }
+                // ★ 勾选预览必须让 CAD 拿到交互焦点并触发重绘，Transient 图形才显示；
+                //   只在这里静默 Render 是「勾了没反应」的根因。走与批打一致的让权流程。
+                PreviewOnCAD(null, EventArgs.Empty);
+            };
             _search.TextChanged += delegate { RefreshGrid(); };
             _layout.SelectedIndexChanged += delegate { RefreshGrid(); };
             _freeze.CheckedChanged += delegate { SetGridLock(); };
@@ -157,10 +194,11 @@ namespace MPlot.AutoArrange
                 if (_grid.IsCurrentCellDirty) _grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
             };
             _grid.CellValueChanged += GridCellValueChanged;
+            _grid.SelectionChanged += delegate { if (_previewToggle.Checked) RefreshPreview(); }; // 选中行红框加粗
             _grid.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
             _grid.CellEndEdit += delegate { SaveVisibleValues(); };
             KeyDown += FormKeyDown;
-            FormClosed += delegate { _records.Clear(); _grid.Rows.Clear(); };
+            FormClosed += delegate { FramePreviewRenderer.Clear(); _records.Clear(); _grid.Rows.Clear(); }; // 关窗清预览
             SetGridLock();
         }
 
@@ -175,6 +213,7 @@ namespace MPlot.AutoArrange
         {
             _grid.Dock = DockStyle.Fill; _grid.AllowUserToAddRows = false; _grid.AllowUserToDeleteRows = false;
             _grid.RowHeadersVisible = false; _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _grid.ColumnHeadersHeight = 34; // 中文表头（参与编号/图号TAG/图名TAG）默认行高压字，固定放宽
             _grid.MultiSelect = true; _grid.AutoGenerateColumns = false; _grid.EditMode = DataGridViewEditMode.EditOnEnter;
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Write", HeaderText = "写入", Width = 48 });
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Number", HeaderText = "参与编号", Width = 64 });
@@ -184,6 +223,7 @@ namespace MPlot.AutoArrange
             AddColumn("NoTag", "图号TAG", 95, false); AddColumn("DrawNo", "图号", 140, false);
             AddColumn("TitleTag", "图名TAG", 95, false); AddColumn("Title", "图名", 210, false);
             AddColumn("Dynamic", "动态块", 70, true); AddColumn("Status", "状态", 100, true);
+            AddColumn("Source", "来源", 90, true);   // 增量需求1：自动扫描 / 手动点选 / 手动框选
             _grid.Columns["Handle"].Frozen = true;
         }
 
@@ -209,6 +249,7 @@ namespace MPlot.AutoArrange
             {
                 if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
                 SaveVisibleValues();
+                if (_previewToggle.Checked) FramePreviewRenderer.Clear();   // 重新扫描先清旧预览
                 string specifiedLayout = _layout.SelectedItem == null ? "" : _layout.SelectedItem.ToString();
                 if (_scope.SelectedIndex == 2 && (string.IsNullOrEmpty(specifiedLayout) || specifiedLayout == "全部布局"))
                 { MessageBox.Show(this, "请先选择“全部布局”扫描一次，再选定布局进行指定布局扫描。", "自动编排"); return; }
@@ -241,6 +282,7 @@ namespace MPlot.AutoArrange
                             if (layer != null) { frozen = layer.IsFrozen; layerLocked = layer.IsLocked; off = layer.IsOff; }
                             if (!_includeFrozen.Checked && (frozen || off || layerLocked)) continue;
                             ArrangeRecord row = ReadRecord(sheet, br, tr, layer, frozen, layerLocked);
+                            row.Source = FrameManualSelector.SourceScan;   // 全图扫描来源
                             row.OriginalDrawNo = row.DrawNo ?? ""; row.OriginalTitle = row.Title ?? "";
                             ArrangeRecord previous;
                             if (old.TryGetValue(row.Handle, out previous))
@@ -261,6 +303,7 @@ namespace MPlot.AutoArrange
                 if (_scope.SelectedIndex == 2)
                 { for (int i = 0; i < _layout.Items.Count; i++) if (string.Equals(_layout.Items[i].ToString(), specifiedLayout, StringComparison.OrdinalIgnoreCase)) { _layout.SelectedIndex = i; break; } }
                 RefreshGrid();
+                RefreshPreview();
                 _status.Text = "扫描完成：" + _records.Count + " 个图框。外部参照图框本版不进入写入队列。";
                 AutoArrangeLog.Info("扫描完成，图框数=" + _records.Count + "，DWG=" + _owner.Name);
             }
@@ -339,7 +382,8 @@ namespace MPlot.AutoArrange
                     int i = _grid.Rows.Add(r.IncludeWrite, r.IncludeNumber, r.NumberLocked, r.Handle,
                         r.Sheet.LayoutName == BlockTableRecord.ModelSpace ? "模型空间" : r.Sheet.LayoutName,
                         r.Layer, r.DynamicName, r.NumberTag, r.DrawNo, r.TitleTag, r.Title,
-                        r.Dynamic ? "是" : "否", r.Frozen ? "冻结层" : (r.LayerLocked ? "锁定层" : ""));
+                        r.Dynamic ? "是" : "否", r.Frozen ? "冻结层" : (r.LayerLocked ? "锁定层" : ""),
+                        r.Source ?? FrameManualSelector.SourceScan);
                     _grid.Rows[i].Tag = r;
                 }
                 _status.Text = "当前显示 " + _grid.Rows.Count + " / 扫描 " + _records.Count + " 个图框。";
@@ -352,12 +396,265 @@ namespace MPlot.AutoArrange
             return (value ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        // ==================== 增量需求1：手动点选 / 框选图框 ====================
+
+        private void PickSingle(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                SaveVisibleValues();
+                if (_clearBeforePick.Checked) ClearRows();
+                FrameLibrary lib = LibraryForPick();
+                GlobalConfig cfg = ConfigForPick();
+                HashSet<ObjectId> existing = FrameManualSelector.ExistingIds(_records.Select(x => x.Sheet));
+                int startSeq = _records.Count == 0 ? 1 : _records.Max(x => x.Sheet.Seq) + 1;
+                FrameManualSelector.PickOutcome result;
+                using (Ui.StartInteraction(this))
+                    result = FrameManualSelector.PickSingle(lib, cfg, existing, startSeq);
+                ApplyPickResult(result, FrameManualSelector.SourcePick);
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("手动点选失败", ex);
+                MessageBox.Show(this, "手动点选失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void PickWindow(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                SaveVisibleValues();
+                if (_clearBeforePick.Checked) ClearRows();
+                FrameLibrary lib = LibraryForPick();
+                GlobalConfig cfg = ConfigForPick();
+                HashSet<ObjectId> existing = FrameManualSelector.ExistingIds(_records.Select(x => x.Sheet));
+                int startSeq = _records.Count == 0 ? 1 : _records.Max(x => x.Sheet.Seq) + 1;
+                FrameManualSelector.PickOutcome result;
+                using (Ui.StartInteraction(this))
+                    result = FrameManualSelector.PickWindow(_owner, lib, cfg, existing, _includeFrozen.Checked, startSeq);
+                ApplyPickResult(result, FrameManualSelector.SourceWindow);
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("框选图框失败", ex);
+                MessageBox.Show(this, "框选图框失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private FrameLibrary LibraryForPick()
+        {
+            using (Logger.BeginScoped(delegate(string level, string message, bool console) { AutoArrangeLog.Write("CAD-" + level, message, null); }))
+                return FrameLibrary.Load();
+        }
+
+        private static GlobalConfig ConfigForPick()
+        {
+            GlobalConfig cfg = MiniJson.ToObject<GlobalConfig>(MiniJson.Stringify(GlobalConfig.Current));
+            cfg.ScanPaperSpace = false;
+            cfg.ScanXrefFrames = false;
+            cfg.AutoRecognizeUnknownFrames = true;
+            return cfg;
+        }
+
+        private void ClearRows()
+        {
+            _records.Clear();
+            _grid.Rows.Clear();
+            if (_previewToggle.Checked) FramePreviewRenderer.Clear();
+        }
+
+        /// <summary>把手动选取的 SheetItem 复用 ReadRecord 转成 ArrangeRecord 追加（Esc 取消时原样不动）。</summary>
+        private void ApplyPickResult(FrameManualSelector.PickOutcome result, string source)
+        {
+            if (result == null) return;
+            if (result.Canceled) { _status.Text = "已取消选取，表格未改动。"; return; }
+            if (result.Sheets.Count == 0)
+            {
+                _status.Text = "没有新增图框。" + string.Join(" ", result.Notes.ToArray());
+                AutoArrangeLog.Info("手动选取无新增：" + string.Join(" ", result.Notes.ToArray()));
+                RefreshGrid();
+                return;
+            }
+            using (_owner.LockDocument())
+            using (Transaction tr = _owner.Database.TransactionManager.StartTransaction())
+            {
+                foreach (SheetItem sheet in result.Sheets)
+                {
+                    try
+                    {
+                        BlockReference br = tr.GetObject(sheet.BlockId, OpenMode.ForRead) as BlockReference;
+                        if (br == null || br.IsErased) continue;
+                        LayerTableRecord layer = tr.GetObject(br.LayerId, OpenMode.ForRead) as LayerTableRecord;
+                        bool frozen = false, layerLocked = false;
+                        if (layer != null) { frozen = layer.IsFrozen; layerLocked = layer.IsLocked; }
+                        ArrangeRecord row = ReadRecord(sheet, br, tr, layer, frozen, layerLocked);
+                        row.Source = source;   // 手动点选 / 手动框选
+                        row.OriginalDrawNo = row.DrawNo ?? ""; row.OriginalTitle = row.Title ?? "";
+                        _records.Add(row);
+                    }
+                    catch (System.Exception one) { AutoArrangeLog.Error("手动图框建行失败，已跳过", one); }
+                }
+                tr.Commit();
+            }
+            RefreshGrid();
+            RefreshPreview();
+            _status.Text = "已" + source + "追加 " + result.Sheets.Count + " 张。" + string.Join(" ", result.Notes.ToArray());
+            AutoArrangeLog.Info(source + "追加 " + result.Sheets.Count + " 张，现共 " + _records.Count + " 张。");
+        }
+
+        // ==================== 增量需求2：CAD 临时预览 ====================
+
+        private void RefreshPreview()
+        {
+            if (!_previewToggle.Checked) { FramePreviewRenderer.Clear(); return; }
+            try
+            {
+                FramePreviewRenderer.Render(BuildPreviewRows());
+            }
+            catch (System.Exception ex) { AutoArrangeLog.Error("刷新 CAD 预览失败", ex); }
+        }
+
+        /// <summary>把当前表格行转成预览数据（RefreshPreview / PreviewOnCAD 共用）。</summary>
+        private List<FramePreviewRenderer.Row> BuildPreviewRows()
+        {
+            SaveVisibleValues();
+            HashSet<string> selected = new HashSet<string>(_grid.SelectedRows.Cast<DataGridViewRow>()
+                .Select(x => x.Tag as ArrangeRecord).Where(x => x != null)
+                .Select(x => x.Handle), StringComparer.OrdinalIgnoreCase);
+            List<FramePreviewRenderer.Row> rows = new List<FramePreviewRenderer.Row>();
+            foreach (ArrangeRecord r in _records)
+            {
+                if (r == null || r.Sheet == null || r.Sheet.WindowWcs == null) continue;
+                rows.Add(new FramePreviewRenderer.Row
+                {
+                    Frame = r.Sheet.WindowWcs,
+                    DrawNo = r.DrawNo ?? "",
+                    IncludeNumber = r.IncludeNumber,
+                    Selected = selected.Contains(r.Handle)
+                });
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// 图上预览（真机验证路径，与批打 ShowOrderMarks 一致）：
+        /// 先从活动文档画 Transient，再让 CAD 拿到交互焦点并缩放到图框范围触发重绘，
+        /// 否则 Transient 图形在 WinForms 复选框事件里画了也看不到。
+        /// </summary>
+        private void PreviewOnCAD(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!_previewToggle.Checked) _previewToggle.Checked = true;
+                List<FramePreviewRenderer.Row> rows = BuildPreviewRows();
+                if (rows.Count == 0)
+                {
+                    _status.Text = "没有可预览的图框，请先扫描或手动选取。";
+                    return;
+                }
+                FramePreviewRenderer.Render(rows);
+                if (!FramePreviewRenderer.Visible)
+                {
+                    _status.Text = "预览未画出：请先点一下 CAD 绘图区，再点【图上预览】。详见自动编排日志。";
+                    AutoArrangeLog.Warn("图上预览：Transient 未生效，提示用户切回 CAD 视图重试。");
+                    return;
+                }
+
+                double x0 = double.MaxValue, y0 = double.MaxValue;
+                double x1 = double.MinValue, y1 = double.MinValue;
+                foreach (FramePreviewRenderer.Row r in rows)
+                {
+                    Extents2d f = r.Frame;
+                    x0 = Math.Min(x0, Math.Min(f.MinPoint.X, f.MaxPoint.X));
+                    y0 = Math.Min(y0, Math.Min(f.MinPoint.Y, f.MaxPoint.Y));
+                    x1 = Math.Max(x1, Math.Max(f.MinPoint.X, f.MaxPoint.X));
+                    y1 = Math.Max(y1, Math.Max(f.MaxPoint.Y, f.MaxPoint.Y));
+                }
+                if (AcadUtil.Ed == null) { _status.Text = "预览已画到图上；当前无活动编辑器，无法自动缩放。"; return; }
+                if (x1 > x0 && y1 > y0)
+                {
+                    double mx = (x1 - x0) * 0.06, my = (y1 - y0) * 0.06;
+                    using (Ui.StartInteraction(this))
+                    {
+                        AcadUtil.ZoomToRect(new Extents2d(
+                            new Autodesk.AutoCAD.Geometry.Point2d(x0 - mx, y0 - my),
+                            new Autodesk.AutoCAD.Geometry.Point2d(x1 + mx, y1 + my)));
+                        Autodesk.AutoCAD.EditorInput.PromptStringOptions opt =
+                            new Autodesk.AutoCAD.EditorInput.PromptStringOptions("\n已显示红框与图号，按回车返回自动编排窗口: ");
+                        opt.AllowSpaces = true;
+                        try { AcadUtil.Ed.GetString(opt); }
+                        catch { }
+                    }
+                }
+                _status.Text = "图上已标出 " + FramePreviewRenderer.Count / 2 + " 处红框与红色图号（临时图形，不写入 DWG）；回车已返回窗口。";
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("图上预览失败", ex);
+                _status.Text = "图上预览失败：" + ex.Message;
+            }
+        }
+
+        private void ClearPreviewResidue(object sender, EventArgs e)
+        {
+            FramePreviewRenderer.Clear();
+            _status.Text = "已清理全部 CAD 临时预览图形（红框与图号文字）；图纸永久实体未改动。";
+            AutoArrangeLog.Info("兜底清理预览残留完成。");
+        }
+
+        // ==================== 增量需求3：导出 CAD 目录 ====================
+
+        private void ExportCadCatalog(object sender, EventArgs e)
+        {
+            try
+            {
+                if (!IsOwnerActive()) { ShowDocumentWarning(); return; }
+                SaveVisibleValues();
+                List<CadTableExporter.Row> rows = _records.Select(r => new CadTableExporter.Row
+                {
+                    Index = r.Sheet == null ? "" : r.Sheet.Index.ToString(),
+                    DrawNo = r.DrawNo ?? "",
+                    Title = r.Title ?? "",
+                    // 图框大小与批打目录 Catalog.PaperCode 同源：纸张代号 A0/A1/A2/A3…
+                    PaperSize = (r.Sheet != null && r.Sheet.Config != null && r.Sheet.Config.Paper != null)
+                        ? (r.Sheet.Config.Paper.Preset ?? "") : "",
+                    IncludeNumber = r.IncludeNumber
+                }).ToList();
+                if (rows.Count == 0) { MessageBox.Show(this, "表格里没有可导出的图框。", "自动编排"); return; }
+
+                CadTableExporter.Options opt = new CadTableExporter.Options();
+                string message;
+                using (Ui.StartInteraction(this))
+                {
+                    if (!CadTableExporter.Export(rows, opt, out message))
+                    {
+                        if (message != "已取消") MessageBox.Show(this, "生成 CAD 目录失败：" + message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                _status.Text = message;
+            }
+            catch (System.Exception ex)
+            {
+                AutoArrangeLog.Error("导出 CAD 目录失败", ex);
+                MessageBox.Show(this, "导出 CAD 目录失败：" + ex.Message, "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void GridCellValueChanged(object sender, DataGridViewCellEventArgs e)
         {
             if (_internalUpdate || e.RowIndex < 0 || e.ColumnIndex < 0) return;
             ArrangeRecord r = _grid.Rows[e.RowIndex].Tag as ArrangeRecord;
             if (r == null) return;
             SaveRow(r, _grid.Rows[e.RowIndex]);
+            // 增量需求2：改了图号/参与编号，CAD 预览文字实时刷新
+            if (_previewToggle.Checked &&
+                (string.Equals(_grid.Columns[e.ColumnIndex].Name, "DrawNo", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(_grid.Columns[e.ColumnIndex].Name, "Number", StringComparison.OrdinalIgnoreCase)))
+                RefreshPreview();
         }
 
         private void SaveVisibleValues()
@@ -574,7 +871,7 @@ namespace MPlot.AutoArrange
 
         public bool BelongsTo(Document doc)
         {
-            return doc != null && _owner != null && object.ReferenceEquals(doc.Database, _owner.Database);
+            return SameDocument(doc, _owner);
         }
 
         public void ActiveDocumentChanged()
@@ -583,24 +880,50 @@ namespace MPlot.AutoArrange
             try
             {
                 if (InvokeRequired) { BeginInvoke(new MethodInvoker(ActiveDocumentChanged)); return; }
+                // 切到别的 DWG 不再清空数据：扫描/写入始终针对采集时那张图的 _owner.Database，
+                // 不会写错图。只有采集图被真正关闭时才提示重扫（见 IsOwnerActive）。
+                FramePreviewRenderer.Clear();   // 切换 CAD 文档一律清预览（临时图形只属于采集图）
                 if (!IsOwnerActive())
                 {
                     _records.Clear(); _grid.Rows.Clear();
-                    _status.Text = "CAD 已切换到另一张 DWG，当前数据已清空。切回原图后请重新扫描。";
+                    _status.Text = "采集图已关闭，当前数据已清空。请重新打开该图并重新扫描。";
                 }
             }
             catch { }
         }
 
+        /// <summary>
+        /// 采集图是否仍打开可用。不再用 ReferenceEquals(active.Database, _owner.Database)：
+        /// AutoCAD 里 Database 托管包装引用不稳定，切文档/重建都会误判，导致点扫描就被拦。
+        /// 身份用 Document 对象自身或文件名判定，稳定；扫描和写入都只认 _owner.Database。
+        /// </summary>
         private bool IsOwnerActive()
         {
-            Document active = AcCore.DocumentManager.MdiActiveDocument;
-            return active != null && _owner != null && object.ReferenceEquals(active.Database, _owner.Database);
+            if (_owner == null) return false;
+            try
+            {
+                foreach (Document doc in AcCore.DocumentManager)
+                    if (SameDocument(doc, _owner)) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool SameDocument(Document a, Document b)
+        {
+            if (a == null || b == null) return false;
+            if (object.ReferenceEquals(a, b)) return true;
+            try
+            {
+                string an = a.Name, bn = b.Name;
+                return !string.IsNullOrEmpty(an) && string.Equals(an, bn, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
         }
 
         private void ShowDocumentWarning()
         {
-            MessageBox.Show(this, "当前活动 DWG 已改变；请切回原图后重新扫描，禁止跨文档写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "采集图框所在的 DWG 已关闭；请重新打开该图并重新扫描。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private static bool IsReadOnlyDocument(Document doc)

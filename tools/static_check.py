@@ -2937,6 +2937,107 @@ def check_round38():
         checks.append("第十八轮：红色矢量序号 / 字宽实测 / 点取范围缓存全部保持原样")
     else:
         issues.append("第十八轮回退：自动编排接入改动了已真机确认的显示或提速路径")
+
+    # ⑨ 增量三功能：独立类 + UI 接入 + 清理规则（第十九轮）
+    sel = read("src/AutoArrange/FrameManualSelector.cs")
+    pv = read("src/AutoArrange/FramePreviewRenderer.cs")
+    tbl = read("src/AutoArrange/CadTableExporter.cs")
+    csproj_all = read("src/MPlot.csproj")
+    if (sel and pv and tbl
+            and "FrameManualSelector.cs" in csproj_all
+            and "FramePreviewRenderer.cs" in csproj_all
+            and "CadTableExporter.cs" in csproj_all):
+        checks.append("第十九轮：手动选取/临时预览/CAD目录三个独立类已建且已列入 csproj")
+    else:
+        issues.append("第十九轮回退：三个增量类缺文件或未编进 DLL")
+    if ("BlockPicker.PickAndBuildSheets" in sel
+            and "FrameScanner.ScanInRegions" in sel
+            and "IsHiddenLayer" in sel):
+        checks.append("第十九轮：手动点选/框选复用现有图框识别与图层过滤，不另起一套逻辑")
+    else:
+        issues.append("第十九轮回退：手动选取没复用 FrameScanner/BlockPicker，识别口径会分叉")
+    if ("EraseTransient" in pv and "Dispose()" in pv
+            and "row.IncludeNumber" in pv and "Selected" in pv):
+        checks.append("第十九轮：预览走 Transient（不写库）、灰框去字、选中加粗，Lifetime 可清理")
+    else:
+        issues.append("第十九轮回退：预览可能写库残留，或缺选中高亮/不参与编号变灰")
+    if ("AppendEntity(tb)" in tbl and "tr.Commit()" in tbl
+            and "Ui.StartInteraction" in auto and "PreviewOptionsStore" in pv):
+        checks.append("第十九轮：CAD 目录单事务建表可一次 UNDO，交互让权与独立预览配置就位")
+    else:
+        issues.append("第十九轮回退：CAD 目录缺事务保护，或预览配置污染了打印配置")
+    if ("清除预览" in auto or "ClearPreviewResidue" in auto) and "ExportCadCatalog" in auto:
+        checks.append("第十九轮：兜底清理按钮 + 导出CAD目录按钮已接入窗口")
+    else:
+        issues.append("第十九轮回退：清理残留/导出目录按钮没接进窗口")
+
+    # ⑩ 第二十轮真机三修：确认导出按钮 / 图框大小列 / 预览矢量红字
+    if ("确认导出" in tbl and "FlowDirection.RightToLeft" in tbl and "AcceptButton = ok" in tbl):
+        checks.append("第二十轮：目录设置窗底部有可见的「确认导出」按钮（FlowLayout 排布不再被 Anchor 挤出可视区）")
+    else:
+        issues.append("第二十轮回退：确认导出按钮又不见了，用户预览完无法生成目录")
+    if ("ColPaperSize" in tbl and "图框大小" in tbl and "PaperSize = " in auto and "Paper.Preset" in auto):
+        checks.append("第二十轮：目录含图框大小列，纸张代号与批打 Catalog 同源")
+    else:
+        issues.append("第二十轮回退：目录又缺图框大小，或来源与批打口径分叉")
+    if ("DrawVectorLabel" in pv and "VectorDigit.TryBuild" in pv
+            and "Autodesk.AutoCAD.DatabaseServices.Solid" in pv and "DigitQuad" in pv):
+        checks.append("第二十轮：预览图号走矢量实心 Solid 红字（与批打序号同路径，不再随层变白）")
+    else:
+        issues.append("第二十轮回退：预览图号又用 DBText，Transient 下会变白/不显示")
+    if ("r.IncludeNumber" in tbl and "OnlyNumbered" in tbl):
+        checks.append("第二十轮：「仅参与编号」真的过滤了（之前两分支相同，勾了等于没勾）")
+    else:
+        issues.append("第二十轮回退：仅参与编号又变成摆设")
+
+    # ⑪ 第二十一轮真机：预览「勾了没反应」根因修复（让 CAD 拿焦点重绘）+ 目录自定义字高
+    if ("PreviewOnCAD" in auto and "Ui.StartInteraction" in auto
+            and "ZoomToRect" in auto and "PreviewOnCAD(null" in auto):
+        checks.append("第二十一轮：勾选预览走让 CAD 拿焦点 + ZoomToRect 重绘路径（与批打 ShowOrderMarks 一致）")
+    else:
+        issues.append("第二十一轮回退：预览又在 WinForms 事件里静默画 Transient，勾了也看不到")
+    if ("TransientManager 不可用" in pv and "没有活动文档" in pv and "请求 \" + rows.Count" in pv):
+        checks.append("第二十一轮：预览每条静默分支都写诊断日志，真机能查到画没画/画几个")
+    else:
+        issues.append("第二十一轮回退：预览 again 静默 return，日志查不到根因")
+    if "public Database Db;" in pv and "Db = db" in pv:
+        checks.append("第二十一轮：预览实体登记 Database 引用，与批打一致，切文档不失效")
+    else:
+        issues.append("第二十一轮回退：预览实体没登记 db，切文档可能被回收")
+    if ("TextHeight" in tbl and "opt.TextHeight > 0" in tbl and "文字高度" in tbl):
+        checks.append("第二十一轮：导出 CAD 目录支持自定义文字高度（0 = 用全局默认）")
+    else:
+        issues.append("第二十一轮回退：目录文字高度又写死全局，用户不能自定义")
+
+    # ⑫ 第二十二轮真机：图号居中 + 大字 + 目录字高真正生效
+    if ("center.X - inkW * 0.5" in pv and "center.Y - inkH * 0.5" in pv
+            and "Point3d center = new Point3d((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0)" in pv):
+        checks.append("第二十二轮：预览图号按墨迹包围盒对中（与批打序号同款，不再挂右上角外）")
+    else:
+        issues.append("第二十二轮回退：预览图号又按左上角基线摆放，没居中")
+    if "minSide * 0.90" in pv and "frameW * 0.92" in pv:
+        checks.append("第二十二轮：预览图号默认字高短边 90%、按框宽 92% 收窄（批打同款大字不越框）")
+    else:
+        issues.append("第二十二轮回退：预览图号字高退回 8% 小字或没有越框保护")
+    if "cell.TextHeight = textH" in tbl and "导出 CAD 目录：文字高度" in tbl:
+        checks.append("第二十二轮：目录字高强类型写 Cell.TextHeight + 日志回报，弹窗改的值真生效")
+    else:
+        issues.append("第二十二轮回退：目录字高只靠反射且无日志，改了看不出生没生效")
+    if ("FlowLayoutPanel top2" in tbl and "文字高度(mm):" in tbl and "curH.ToString" in tbl):
+        checks.append("第二十二轮：字高框独立成行并填当前生效值，所见即所得（不再挤到换行空着）")
+    else:
+        issues.append("第二十二轮回退：字高框又和基点挤一行、默认空着，看着像没这功能")
+
+    # ⑬ 第二十三轮真机：目录列宽随字高自适应（字高放大后文字不再逐字竖排）
+    if ("BuildWidths(opt, data, headers, textH)" in tbl and "DisplayWidth" in tbl
+            and "ch > '\\u007f'" in tbl):
+        checks.append("第二十三轮：目录列宽按字高 + 每列内容最大显示宽度自动算（中文 1 字高/ASCII 0.56）")
+    else:
+        issues.append("第二十三轮回退：目录列宽又写死固定值，字高放大后文字竖排")
+    if "if (opt.ColIndex) w.Add(12 * mag)" not in tbl and "if (opt.ColIndex) w.Add(12 " not in tbl:
+        checks.append("第二十三轮：列宽不再是写死的 12/45/95/36")
+    else:
+        issues.append("第二十三轮回退：列宽又回到写死的固定值")
     return checks, issues
 
 def check_round37():
@@ -3700,7 +3801,7 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
-    print("\n--- 第三十八轮防回退自检（第十八轮：自动编排接入安全边界）---")
+    print("\n--- 第三十八~四十二轮防回退自检（自动编排接入 + 增量三功能 + 真机三修 + 预览焦点 + 居中字高）---")
     r38_checks, r38_issues = check_round38()
     for c in r38_checks:
         print("  " + c)
