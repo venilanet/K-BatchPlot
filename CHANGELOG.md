@@ -6,7 +6,7 @@
 - 框选：首次点框选不再先同步扫描全图；矩形选完后才懒加载一次缓存并统一计算居中基准，连续框选也只扫描一次。
 - 框选：PointMonitor 动态矩形加 25ms 节流、复用视口集合，减少复杂图下的 transient 重绘次数；交互结束仍全清，零残留。
 - 反馈：扫描旧图框按钮给出等待光标 + 「请稍候」提示 + 耗时统计，卡多久在状态和日志里可见。
-- 验证：真编译 PASS（AutoCAD 2014 R19.1）、静态第五十三轮 PASS、selftest 118/0。未推库、未部署。
+- 验证：真编译 PASS（AutoCAD 2014 R19.1）、静态第五十三轮 PASS、selftest 118/0。已推送 GitHub main（`9d255ae`）；未部署到本机插件目录，真机流畅度待用户确认。
 
 ## v4.0.0（2026-12-13）V2 自动套图框 —— 插入失败修复（eLockViolation）
 - 修复真机点「执行套框」报 `插入失败: eLockViolation`：根因是 `OnExecute` 从非模态窗体按钮事件触发、`FrameBlockInserter.Insert` 直接 `ForWrite` 打开模型空间而文档未锁。真机日志堆栈（Transaction.GetObject ← Insert）已确认。
