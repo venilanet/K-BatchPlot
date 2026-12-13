@@ -100,6 +100,25 @@
     <Compile Include="AutoArrange\DrawingDirectorySync.cs" />
     <Compile Include="AutoArrange\FramePreviewRenderer.cs" />
     <Compile Include="AutoArrange\CadTableExporter.cs" />
+    <!-- V2 自动套图框：Core/ 为纯逻辑层（不引用 AutoCAD），宿主层见 AutoFrame/*.cs -->
+    <Compile Include="AutoFrame\Core\AFPrimitives.cs" />
+    <Compile Include="AutoFrame\Core\RegionDetector.cs" />
+    <Compile Include="AutoFrame\Core\ScaleMatcher.cs" />
+    <Compile Include="AutoFrame\Core\PlacementEngine.cs" />
+    <Compile Include="AutoFrame\Core\AutoFrameConfig.cs" />
+    <Compile Include="AutoFrame\Core\OldFrameDetector.cs" />
+    <Compile Include="AutoFrame\DrawingScanner.cs" />
+    <Compile Include="AutoFrame\FrameTemplateManager.cs" />
+    <Compile Include="AutoFrame\ManualRegionPicker.cs" />
+    <Compile Include="AutoFrame\FramePreview.cs" />
+    <Compile Include="AutoFrame\FrameBlockInserter.cs" />
+    <Compile Include="AutoFrame\OldFrameReplacer.cs" />
+    <Compile Include="AutoFrame\AutoFrameEngine.cs" />
+    <Compile Include="AutoFrame\AutoFrameForm.cs" />
+    <Compile Include="AutoFrame\AutoFrameForm.Events.cs" />
+    <Compile Include="AutoFrame\TemplateManagerForm.cs" />
+    <Compile Include="AutoFrame\AutoFrameCommands.cs" />
+    <Compile Include="AutoFrame\AutoFrameLog.cs" />
     <Compile Include="BlockPicker.cs" />
     <Compile Include="Naming.cs" />
     <Compile Include="Plotter.cs" />

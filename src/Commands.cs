@@ -1112,6 +1112,20 @@ namespace MPlot
             }
         }
 
+        // ================================================================ V2 自动套图框（独立异常边界）
+        [CommandMethod("KB_AutoFrame")]
+        public static void AutoFrame()
+        {
+            try { MPlot.AutoFrame.AutoFrameCommands.Open(); }
+            catch (Exception ex)
+            {
+                MPlot.AutoFrame.AutoFrameLog.Error("自动套图框入口失败；主插件继续可用", ex);
+                try { MessageBox.Show("自动套图框模块暂不可用；批量打印功能仍可继续使用。\r\n" + ex.Message,
+                    "K-BatchPlot 自动套图框", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch { }
+            }
+        }
+
         // ================================================================ 附：重建菜单
         [CommandMethod("MP_MENU")]
         public static void RebuildMenu()

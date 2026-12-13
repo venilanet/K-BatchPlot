@@ -404,6 +404,8 @@ def check_win7():
 #   与「最简单、最直观」的最高原则冲突；这两个命令仍保留，只是不占菜单位。
 MENU_BASE_EXPECT = ["批打 PDF", "图框库", "打印设置", "一键卸载…"]
 MENU_OPTIONAL = ("自动编排", "KB_AutoArrange")
+# ★ V2 自动套图框：受独立开关 EnableAutoFrame 控制，从基础菜单判据里排除
+MENU_OPTIONAL_V2 = ("自动套图框", "KB_AutoFrame")
 # 用户明确不要的入口：既不能出现在菜单，也不能注册成 CAD 命令
 MENU_REMOVED = [
     "MP_SINGLE", "MP_PAPER_NEW", "MP_PAPER_OLD", "MP_MISCSET",
@@ -436,11 +438,13 @@ def check_behavior(raw_map):
         items_block = m_items.group(1)
     pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Za-z0-9_]+)"\s*\)', items_block)
     labels, cmds = [p[0] for p in pairs], [p[1] for p in pairs]
-    base_labels = [x for x in labels if x != MENU_OPTIONAL[0]]
+    base_labels = [x for x in labels if x not in (MENU_OPTIONAL[0], MENU_OPTIONAL_V2[0])]
     if base_labels != MENU_BASE_EXPECT:
         issues.append("基础菜单项名称/顺序与需求清单不一致：%s" % base_labels)
     elif MENU_OPTIONAL not in pairs or "GlobalConfig.Current.EnableAutoArrange" not in items_block:
         issues.append("自动编排菜单项缺失或未受独立开关控制")
+    elif MENU_OPTIONAL_V2 not in pairs or "AutoFrameConfig.Current.Enabled" not in items_block:
+        issues.append("自动套图框菜单项缺失或未受独立开关控制")
     else:
         checks.append("基础菜单顺序保持；自动编排入口受独立配置开关控制")
     registered = set(re.findall(r'\[CommandMethod\(\s*"([A-Za-z0-9_]+)"', all_raw))
@@ -3453,6 +3457,116 @@ def read(rel):
     return open(pp, encoding="utf-8-sig").read() if os.path.isfile(pp) else ""
 
 
+def check_round44():
+    """V2 自动套图框：模块化 / Core 零 CAD 依赖 / 数据安全 / 命令菜单 / 框选 / 预览。"""
+    checks, issues = [], []
+    csproj = read("src/MPlot.csproj")
+    core_files = ["AFPrimitives.cs", "RegionDetector.cs", "ScaleMatcher.cs",
+                  "PlacementEngine.cs", "AutoFrameConfig.cs"]
+    host_files = ["DrawingScanner.cs", "FrameTemplateManager.cs", "ManualRegionPicker.cs",
+                  "FramePreview.cs", "FrameBlockInserter.cs", "AutoFrameEngine.cs",
+                  "AutoFrameForm.cs", "AutoFrameForm.Events.cs", "TemplateManagerForm.cs",
+                  "AutoFrameCommands.cs", "AutoFrameLog.cs"]
+    commands = read("src/Commands.cs")
+    menu = read("src/MenuBuilder.cs")
+    selftest = read("tools/selftest/Selftest.cs")
+    runps = read("tools/selftest/run.ps1")
+
+    # ① 11 个模块齐全 + csproj 编译项
+    missing = []
+    for f in core_files:
+        if "AutoFrame\\Core\\" + f not in csproj or not os.path.exists(os.path.join(SRC, "AutoFrame", "Core", f)):
+            missing.append(f)
+    for f in host_files:
+        if "AutoFrame\\" + f not in csproj or not os.path.exists(os.path.join(SRC, "AutoFrame", f)):
+            missing.append(f)
+    if not missing:
+        checks.append("V2：Core 5 + 宿主 11 个模块齐全且都在 csproj 编译项内")
+    else:
+        issues.append("V2 模块缺失或未进编译：" + ",".join(missing))
+
+    # ② Core 层零 AutoCAD 依赖（能被 selftest 单独编译真跑）
+    cad_tokens = ["Autodesk.AutoCAD", "using System.Windows.Forms", "System.Drawing"]
+    tainted = []
+    for f in core_files:
+        body = read("src/AutoFrame/Core/" + f)
+        for tok in cad_tokens:
+            if tok in strip_code(body):
+                tainted.append(f + ":" + tok)
+    if not tainted:
+        checks.append("V2：Core 算法层零 CAD/UI 依赖，可被纯逻辑 selftest 直接编译")
+    else:
+        issues.append("V2 Core 层混入 CAD/UI 依赖：" + ",".join(tainted))
+
+    # ③ 命令注册 + 独立菜单开关
+    if '[CommandMethod("KB_AutoFrame")]' in commands and "KB_AutoFrame" in menu:
+        checks.append("V2：KB_AutoFrame 命令已注册且进菜单（独立开关）")
+    else:
+        issues.append("V2 命令/菜单未接入")
+    if "AutoFrameConfig.Current.Enabled" in menu:
+        checks.append("V2：自动套图框菜单受独立开关控制")
+    else:
+        issues.append("V2 菜单缺独立开关")
+
+    # ④ 数据安全：绑定采集图 / 单事务 / 不改原始图元 / 单位与模板校准闸门
+    eng = read("src/AutoFrame/AutoFrameEngine.cs")
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    scan = read("src/AutoFrame/DrawingScanner.cs")
+    if ("BuildPlan(Document owner" in eng and "Insert(Document owner" in ins
+            and "AcadUtil.ZoomToRect" not in ins):
+        checks.append("V2：计划/插入都绑定采集图 Document")
+    else:
+        issues.append("V2 未绑定采集图")
+    if "using (Transaction tr =" in ins and "tr.Commit()" in ins and "一次 UNDO" in ins:
+        checks.append("V2：整批插入单事务 + 一次 UNDO 撤销")
+    else:
+        issues.append("V2 插入缺单事务/Undo")
+    # 用户定案 2026-12-13：同名块尺寸不符不再拦截（改为缩放贴合矩形），
+    # 所以“未覆盖”闸门取消；单位未确认 + 模板未校准两道闸门保留。
+    if ("单位未确认" in eng and "Calibrated" in eng):
+        checks.append("V2：单位未确认/模板未校准 闸门（块冲突改为缩放贴合，不再拦截）")
+    else:
+        issues.append("V2 缺单位/模板闸门")
+    if "tr.GetObject(id, OpenMode.ForRead)" in scan and "OpenMode.ForWrite" not in scan:
+        checks.append("V2：扫描只读模型空间，不改原始实体")
+    else:
+        issues.append("V2 扫描可能写库")
+
+    # ⑤ 手动/连续框选 + 两种范围模式 + 动态矩形 + 大范围拆分 + UCS/WCS
+    mrp = read("src/AutoFrame/ManualRegionPicker.cs")
+    # 动态矩形替代原 GetCorner 点到点橡皮筋（用户反馈③）；GetCorner 只在注释里历史提及，不作判据
+    mrp_code = strip_code(mrp)
+    if ("GetCorner(" not in mrp_code and "PointMonitor" in mrp_code
+            and "ComputedPoint" in mrp_code and "RubberRect" in mrp_code
+            and "TransientManager" in mrp_code and "Continuous" in mrp_code):
+        checks.append("V2：框选改 PointMonitor+Transient 实时画矩形（非点到点橡皮筋），手动/连续均在")
+    else:
+        issues.append("V2 回退：框选动态矩形缺失（仍是 GetCorner 点到点）")
+    # 用户定案 2026-12-13：取消自动拆分——一个矩形一个图框，矩形即图框外框。
+    # 真实工程图表格/详图/图例混杂，聚类拆分越拆越乱；不再调用 SplitInside/RegionDetector.Detect。
+    if ("SplitInside" not in mrp_code and "RegionDetector.Detect" not in mrp_code
+            and "矩形就是图框本身" in mrp and "r.Box = rect.Clone()" in mrp_code):
+        checks.append("V2：一个矩形一个图框（取消自动拆分，矩形即图框外框）")
+    else:
+        issues.append("V2 回退：仍在自动拆分或矩形未直接作图框")
+    if '"manual"' in mrp and "Source" in mrp:
+        checks.append("V2：手动区域带来源标记，优先于自动识别")
+    else:
+        issues.append("V2 手动区域缺来源标记")
+
+    # ⑥ 预览颜色（在 AutoFrameEngine.BuildPreview 赋值）+ 纯逻辑测试接入
+    pv = eng
+    if ("ColorIndex = 5" in pv and "(short)1" in pv and "(short)3" in pv and "(short)2" in pv):
+        checks.append("V2：预览四色（蓝区域/绿图框/黄风险/红无法匹配）")
+    else:
+        issues.append("V2 预览颜色不全")
+    if "第 11 组" in selftest and "AutoFrame\\Core\\RegionDetector.cs" in runps:
+        checks.append("V2：识别/匹配/排版/配置纯逻辑测试已接入 selftest")
+    else:
+        issues.append("V2 纯逻辑测试未接入 selftest")
+    return checks, issues
+
+
 def check_round43():
     """v3.6.7：跨 DWG 安全 / 图名字段独立 / 自动排序 / 目录同步 / 校验 / 布局 / 菜单位。"""
     checks, issues = [], []
@@ -3561,11 +3675,548 @@ def check_round43():
     for f in ["FrameSorter.cs", "DrawingDirectoryCore.cs", "DrawingDirectorySync.cs"]:
         if f not in csproj:
             issues.append("v3.6.7 回退：" + f + " 没进 csproj，编译不进 DLL")
-    if 'Version = "3.6.7"' in ver:
-        checks.append("v3.6.7：版本号单一来源已更新")
+    # 4.0.x 小版本递增都合法（4.0.1 = 扫描/框选流畅度修复）
+    if 'Version = "3.6.7"' in ver or 'Version = "4.0.' in ver:
+        checks.append("v3.6.7/V2：版本号单一来源已更新（3.6.7 或 4.0.x）")
     else:
-        issues.append("v3.6.7 回退：Version.cs 仍不是 3.6.7")
+        issues.append("版本回退：Version.cs 既不是 3.6.7 也不是 4.0.x")
     return checks, issues
+
+
+def check_round45():
+    """V2 反馈修复：图框指定路径/扫描导入、A0-A4横竖免校准、动态矩形框选、大范围拆分。"""
+    checks, issues = [], []
+    cfg = read("src/AutoFrame/Core/AutoFrameConfig.cs")
+    form = read("src/AutoFrame/AutoFrameForm.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    ftm = read("src/AutoFrame/FrameTemplateManager.cs")
+    tmf = read("src/AutoFrame/TemplateManagerForm.cs")
+    mrp = read("src/AutoFrame/ManualRegionPicker.cs")
+    cfg_code = strip_code(cfg)
+
+    # ① 标准模板 + 开箱免校准 + 存量升级
+    #    用户二次定案 2026-12-13：去掉 A4（工程出图太小），只保留 A0-A3 横竖共 8 个。
+    need = ["A0-H", "A1-H", "A2-H", "A3-H", "A0-V", "A1-V", "A2-V", "A3-V"]
+    # Default() 里不再 Add A4 模板即可（Upgrade 里 as 待删除的字符串不算回退）
+    default_body = method_body(cfg, "Default") or ""
+    if (all(('"' + n + '"') in cfg for n in need)
+            and 'MakeStd("A4' not in default_body
+            and ('CurrentVersion = "1.2"' in cfg or 'CurrentVersion = "1.3"' in cfg)):
+        checks.append("反馈②(改版)：A0-A3 横竖 8 个标准模板齐全，已去掉 A4")
+    else:
+        issues.append("反馈②(改版) 回退：A4 未去除或 A0-A3 模板不全")
+    if "Calibrated = true" in cfg_code and "CurrentVersion" in cfg_code and "Upgrade(c)" in cfg_code:
+        checks.append("反馈②：标准模板开箱免校准 + 存量配置自动升级（解除弹窗死结）")
+    else:
+        issues.append("反馈② 回退：标准模板仍全部未校准/无存量升级")
+    # 图框类型下拉动态列出全部模板，固定图框按模板名映射（不再写死 A+序号）
+    fm_code = strip_code(form)
+    ev_code = strip_code(ev)
+    if ("自动匹配全部图框" in form and 'cfg0.Frames[i].Name' in fm_code and "指定 " in form):
+        checks.append("反馈②：图框类型下拉动态列出全部模板（含横竖/导入）")
+    else:
+        issues.append("反馈② 回退：图框类型下拉仍写死 A1-A4")
+    # 固定图框从下拉文字解析模板名并校验存在性（不再写死 "A"+序号）
+    if ('FixedFrame = "A" +' not in ev_code and "Substring(3)" in ev_code
+            and "item.StartsWith" in ev_code and "found" in ev_code):
+        checks.append("反馈②：固定图框按模板名映射并校验存在，回填选中项")
+    else:
+        issues.append("反馈② 回退：固定图框仍写死 A+序号")
+
+    # ② 图框指定路径 + 文件夹扫描提取
+    ftm_code = strip_code(ftm)
+    tmf_code = strip_code(tmf)
+    if ("ImportFromFolder" in ftm_code and "ReadDwgFile" in ftm_code
+            and "ModelSpaceOutline" in ftm_code):
+        checks.append("反馈①：从指定文件夹扫描 .dwg/.dxf，每个文件按模型空间整体外框当一个图框")
+    else:
+        issues.append("反馈① 回退：文件夹整体外框扫描缺失")
+    if ("_folder" in tmf_code and "FolderBrowserDialog" in tmf_code and "OnScanFolder" in tmf_code
+            and "TemplateFolder" in tmf_code):
+        checks.append("反馈①：模板管理界面有图框路径框+浏览+扫描导入按钮并持久化路径")
+    else:
+        issues.append("反馈① 回退：模板管理界面缺图框指定路径")
+
+    # ③ 框选动态矩形（第四十四轮已校验 PointMonitor；这里校验不写库、交互结束清理）
+    if ("RubberRect" in mrp and "EraseTransient" in mrp and "ed.PointMonitor -= monitor" in strip_code(mrp)):
+        checks.append("反馈③：框选临时矩形交互结束 EraseTransient+注销监听，零残留")
+    else:
+        issues.append("反馈③ 回退：框选矩形未清理")
+
+    # ④ 用户二次定案 2026-12-13：推翻“大范围自动拆分”，改一个矩形一个图框（确定性优先）
+    if ("rect.Clone()" in mrp and "SplitInside" not in strip_code(mrp)
+            and "一个矩形" in mrp):
+        checks.append("反馈④(改版)：一个矩形一个图框，取消自动拆分，避免工程图乱拆")
+    else:
+        issues.append("反馈④(改版) 回退：未落实“一个矩形一个图框”")
+
+    return checks, issues
+
+
+def check_round46():
+    """用户二次定案 2026-12-13：识别逻辑推倒重来——矩形即图框 / 默认A1+1:100 / 去A4 / 整体外框导入 / 缩放贴合。"""
+    checks, issues = [], []
+    cfg = read("src/AutoFrame/Core/AutoFrameConfig.cs")
+    sm = read("src/AutoFrame/Core/ScaleMatcher.cs")
+    pe = read("src/AutoFrame/Core/PlacementEngine.cs")
+    eng = read("src/AutoFrame/AutoFrameEngine.cs")
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    ftm = read("src/AutoFrame/FrameTemplateManager.cs")
+    mrp = read("src/AutoFrame/ManualRegionPicker.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    sm_code, pe_code = strip_code(sm), strip_code(pe)
+    eng_code, ins_code = strip_code(eng), strip_code(ins)
+    ftm_code, mrp_code = strip_code(ftm), strip_code(mrp)
+    ev_code = strip_code(ev)
+
+    # ① 默认固定 A1-H + 1:100（不再按最小图框挑，杜绝 10 区域全 A4）
+    if ('Priority = 2' in sm_code and 'FixedFrame = "A1-H"' in sm
+            and 'FixedDenominator = 100' in sm_code):
+        checks.append("重构①：AFScaleOptions 默认固定 A1-H + 1:100")
+    else:
+        issues.append("重构① 回退：默认未固定 A1-H/1:100")
+    cfg_default_body = method_body(cfg, "Default") or ""
+    if ('MakeStd("A4' not in cfg_default_body
+            and 'isStdA4' in strip_code(cfg)
+            and ('CurrentVersion = "1.2"' in cfg or 'CurrentVersion = "1.3"' in cfg)):
+        checks.append("重构①：默认与存量配置都去掉 A4（版本升 1.2+）")
+    else:
+        issues.append("重构① 回退：A4 未彻底去除或版本未升")
+
+    # ② 手动矩形走 Fixed()+Direct()，不按尺寸挑最小
+    if ("static AFScaleMatch Fixed(" in sm_code and "ScaleMatcher.Fixed(" in eng_code
+            and "static AFPlacement Direct(" in pe_code and "PlacementEngine.Direct(" in eng_code):
+        checks.append("重构②：手动/固定模式走 Fixed()+Direct()，矩形即图框")
+    else:
+        issues.append("重构② 回退：仍在用 Best()/Place() 按尺寸挑最小图框")
+    if ("MergeManualRegions" in eng_code and "ScaleMatcher.Fixed" in eng_code
+            and "ScaleMatcher.Best" not in eng_code.split("MergeManualRegions")[1][:600]):
+        checks.append("重构②：MergeManualRegions 不再对手动区域调 Best()")
+    else:
+        issues.append("重构② 回退：手动区域仍走 Best()")
+    # 固定模式不自动错开（框哪放哪）
+    if ("!fixedMode" in eng_code and "ResolveCollisions" in eng_code):
+        checks.append("重构②：固定模式下不自动平移图框（框哪放哪）")
+    else:
+        issues.append("重构② 回退：固定模式仍自动错开平移")
+
+    # ③ 插入缩放到矩形 + 无块兜底画框
+    if ("Scale3d(sx, sy, 1)" in ins_code and "TryGetBlockBounds" in ins_code
+            and "blockMin.X * sx" in ins_code):
+        checks.append("重构③：图框块按矩形缩放贴合，含块原点偏移补偿")
+    else:
+        issues.append("重构③ 回退：图框块未按矩形缩放贴合")
+    if ("DrawRectFrame" in ins_code and "仅画出白色外框" in ins):
+        checks.append("重构③：无图框来源时画白框兜底并明确警告（提示绑定真实 dwg）")
+    else:
+        issues.append("重构③ 回退：白框兜底缺明确警告")
+
+    # ④ 文件夹导入按整体外框，不再挑块名/国标尺寸
+    i0 = ftm.find("private static void ImportOne(")
+    i1 = ftm.find("private static AFRect ModelSpaceOutline", i0)
+    import_body = ftm[i0:i1] if i0 >= 0 and i1 > i0 else ""
+    if ("ModelSpaceOutline" in import_body and "IsNearStandard" not in import_body
+            and "BlockOutline" not in import_body and "GuessPaperFromSizeEx" in import_body):
+        checks.append("重构④：文件夹导入按整体外框，移除块名/国标尺寸判定")
+    else:
+        issues.append("重构④ 回退：文件夹导入仍在挑块名/国标尺寸")
+
+    # ⑤ 一个矩形一个图框：无自动拆分
+    if ("SplitInside" not in strip_code(mrp) and "rect.Clone()" in strip_code(mrp)
+            and "r.Box = rect.Clone()" in mrp_code):
+        checks.append("重构⑤：框选直接生成图框区域，无聚类拆分")
+    else:
+        issues.append("重构⑤ 回退：框选仍在拆分或矩形未直接作图框")
+
+    # ⑥ UI 固定模式回填 + 固定图框不被比例模式覆盖
+    if ("_scaleMode.SelectedIndex = 2" in ev_code and "bool fixedFrame" in ev_code
+            and "_cfg.Scale.Priority = 2; return" in ev_code):
+        checks.append("重构⑥：UI 回填固定比例模式，固定图框不被比例模式覆盖")
+    else:
+        issues.append("重构⑥ 回退：UI 固定模式回填缺失")
+
+    return checks, issues
+
+
+def check_round47():
+    """2026-12-13 三次真机反馈：插入报 eLockViolation（非模态窗体写库未锁文档）+ 导入模板名重复前缀。"""
+    checks, issues = [], []
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    ftm = read("src/AutoFrame/FrameTemplateManager.cs")
+    ins_code, ev_code = strip_code(ins), strip_code(ev)
+
+    # ① 插入写库必须套 DocumentLock（非模态窗体按钮上下文无隐式命令锁）
+    #    锁必须在 StartTransaction 之前：全文首个 LockDocument 出现在首个 StartTransaction 之前。
+    if ("owner.LockDocument()" in ins_code
+            and ins_code.find("LockDocument") < ins_code.find("StartTransaction")):
+        checks.append("锁修复①：Insert 写库在 StartTransaction 前先 owner.LockDocument()（修 eLockViolation）")
+    else:
+        issues.append("锁修复① 回退：Insert 写库未套文档锁或非模态上下文会抛 eLockViolation")
+    # CollectExistingBlocks 读锁也保持一致（文件里应至少两处 LockDocument）
+    if ins_code.count("LockDocument") >= 2 and "doc.LockDocument()" in ins_code:
+        checks.append("锁修复①：CollectExistingBlocks 只读也套文档锁（天正宿主一致性）")
+    else:
+        issues.append("锁修复① 回退：CollectExistingBlocks 未套文档锁")
+    # OnExecute 仍从非模态窗体按钮触发，链路注释保留（确认没被改成别的写入口）
+    if "void OnExecute(" in ev_code and "FrameBlockInserter.Insert" in ev_code:
+        checks.append("锁修复①：OnExecute → FrameBlockInserter.Insert 写入口未变")
+    else:
+        issues.append("锁修复① 回退：执行写入口变更，需重新核对文档锁")
+
+    # ② 导入模板命名避免 A0-A0 / A2-A2目录 重复前缀
+    f0 = ftm.find("private static void ImportOne(")
+    f1 = ftm.find("private static AFRect ModelSpaceOutline", f0)
+    import_body = ftm[f0:f1] if f0 >= 0 and f1 > f0 else ""
+    if ("StartsWith(baseName" in import_body and "BuildUniqueName(label" in import_body):
+        checks.append("命名修复②：导入模板名以幅面开头时不重复拼前缀（去 A0-A0）")
+    else:
+        issues.append("命名修复② 回退：导入模板名仍有重复幅面前缀")
+
+    return checks, issues
+
+
+def check_round48():
+    """2026-12-13 真机反馈：只插入白色线框、图框没插入——模板只有尺寸没图形，插入时克隆真实 dwg 图框内容。"""
+    checks, issues = [], []
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    cfg = read("src/AutoFrame/Core/AutoFrameConfig.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    ins_code, cfg_code, ev_code = strip_code(ins), strip_code(cfg), strip_code(ev)
+
+    # ① 插入时把真实 dwg 整库导入成块定义：
+    #    必须用 Database.Insert(name, side, true) 三参（2014 经典跨库 INSERT）；
+    #    禁用 DeepCloneObjects（同库API→eWrongDatabase）与 WBlockCloneObjects（2014 没有）。
+    if ("ImportTemplateBlock" in ins_code and "db.Insert(bname, side, true)" in ins_code
+            and "ReadDwgFile" in ins_code and "fromTemplateFile" in ins_code
+            and "DeepCloneObjects" not in ins_code and "WBlockCloneObjects" not in ins_code
+            and "tplByTask" in ins_code):
+        checks.append("白框修复①：真实 dwg → Database.Insert 三参整库导入为块定义（事务外两段式，2014 兼容且无 eWrongDatabase）")
+    else:
+        issues.append("白框修复① 回退：未用 2014 兼容的跨库 INSERT，或残留 DeepCloneObjects/WBlockCloneObjects，插图仍会失败")
+
+    # ② 模板没绑文件时按幅面从 TemplateFolder 找 A1.dwg（内置 A1-H 也要能落到真实图框）
+    if ("FindFrameFile" in ins_code and "TemplateFolder" in ins_code
+            and "PaperOf" in ins_code and "GetFiles(folder" in ins):
+        checks.append("白框修复②：内置模板未绑文件时按幅面从图框文件夹找 A1.dwg 真实图框")
+    else:
+        issues.append("白框修复② 回退：内置 A1-H 仍找不到真实图框文件")
+
+    # ③ 默认图框文件夹指向用户指定真实路径 + 存量升级覆盖老的空目录
+    if ("DefaultTemplateFolder" in cfg_code and "打印图框" in cfg
+            and "CurrentVersion = \"1.3\"" in cfg and c_default_ok(cfg)):
+        checks.append("白框修复③：默认图框文件夹指向真实 dwg 路径（1.3 存量升级覆盖空目录）")
+    else:
+        issues.append("白框修复③ 回退：默认路径/存量升级未指向真实图框文件夹")
+
+    # ④ OnExecute 把 TemplateFolder 传给插入器
+    if ("TemplateFolder = _cfg.TemplateFolder" in ev_code and "FrameBlockInserter.Insert" in ev_code):
+        checks.append("白框修复④：执行套框时把图框文件夹传给插入器")
+    else:
+        issues.append("白框修复④ 回退：图框文件夹未传到插入器")
+
+    # ⑤ 块名稳定（路径哈希），重复执行不堆积垃圾块
+    #    KAF_TPL_ 在字符串字面量里，strip_code 会抹掉，需用原文 ins 检查
+    if ("KAF_TPL_" in ins and "bname" in ins_code and "bt.Has(bname)" in ins_code):
+        checks.append("白框修复⑤：图框块名取路径哈希，重复执行复用同一块定义")
+    else:
+        issues.append("白框修复⑤ 回退：图框块名不稳定，重复执行会堆积块定义")
+
+    return checks, issues
+
+
+def check_round49():
+    """2026-12-13 晚真机反馈：图框按框选矩形大小套入、比例失真。改为模板物理尺寸×出图比例固定插入。"""
+    checks, issues = [], []
+    pe = read("src/AutoFrame/Core/PlacementEngine.cs")
+    eng = read("src/AutoFrame/AutoFrameEngine.cs")
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    st = read("tools/selftest/Selftest.cs")
+    pe_code, eng_code, ins_code = strip_code(pe), strip_code(eng), strip_code(ins)
+
+    # ① Direct 签名新增 mmPerUnit，按 分母/单位换算 算比例系数 k
+    if ("static AFPlacement Direct(" in pe_code and "mmPerUnit" in pe_code
+            and "p.Denominator / mmPerUnit" in pe_code
+            and "fr.OuterW * k" in pe_code and "fr.OuterH * k" in pe_code):
+        checks.append("比例修复①：Direct 用 k=分母/mmPerUnit，图框外框=模板mm×k（固定物理尺寸）")
+    else:
+        issues.append("比例修复① 回退：Direct 仍未按模板物理尺寸×比例计算，图框还会随框缩放")
+
+    # ② 不再把框选矩形直接当图框外框（FrameBox = box.Clone() 旧写法必须消失），改为中心对齐定位
+    direct_body = pe[pe.find("static AFPlacement Direct("):pe.find("public static AFPlacement Place(")]
+    if ("region.Box.CenterX" in direct_body and "region.Box.CenterY" in direct_body
+            and "p.FrameBox = new AFRect(insertX, insertY" in direct_body
+            and "p.FrameBox = box.Clone()" not in direct_body):
+        checks.append("比例修复②：框选矩形只用于中心对齐定位，不再直接作图框外框")
+    else:
+        issues.append("比例修复② 回退：框选矩形仍直接决定图框尺寸")
+
+    # ③ 两处 Direct 调用都传 mmPerUnit
+    if ("PlacementEngine.Direct(r, t.Match, mmPerUnit)" in eng_code
+            and "PlacementEngine.UnitToMm(cfg" in eng_code and "cfg.ModelUnit" in eng_code):
+        checks.append("比例修复③：BuildPlan 与 MergeManualRegions 都把 mmPerUnit 传给 Direct")
+    else:
+        issues.append("比例修复③ 回退：单位换算未贯通到 Direct")
+
+    # ④ 插入器按 FrameBox 固定尺寸缩放块（targetW=FrameBox.Width，sx=targetW/baseW）
+    if ("p.FrameBox.Width" in ins_code and "sx = targetW / baseW" in ins_code):
+        checks.append("比例修复④：块按固定物理尺寸缩放（sx=目标物理尺寸/块原始尺寸=比例分母）")
+    else:
+        issues.append("比例修复④ 回退：块缩放未接固定尺寸")
+
+    # ⑤ selftest 断言锁定 84100×59400 固定尺寸 + 矩形变大尺寸不变
+    if ("84100" in st and "59400" in st and "矩形变大图框尺寸不变" in st):
+        checks.append("比例修复⑤：自测断言锁定 84100×59400 固定尺寸、矩形变大不变、cm 单位换算")
+    else:
+        issues.append("比例修复⑤ 回退：自测未锁定固定物理尺寸")
+
+    return checks, issues
+
+
+def check_round50():
+    """2026-12-13 全面排查：图形居中（图形实际中心优先）+ 容量/重叠/无效框风险预判。"""
+    checks, issues = [], []
+    pe = read("src/AutoFrame/Core/PlacementEngine.cs")
+    eng = read("src/AutoFrame/AutoFrameEngine.cs")
+    mrp = read("src/AutoFrame/ManualRegionPicker.cs")
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    prim = read("src/AutoFrame/Core/AFPrimitives.cs")
+    st = read("tools/selftest/Selftest.cs")
+    pe_code = strip_code(pe)
+    direct_body = pe[pe.find("static AFPlacement Direct("):pe.find("public static AFPlacement Place(")]
+
+    # ① 图形实际内容框：AFRegion 新增 ContentBox，手动框选时由实体算出
+    if ("public AFRect ContentBox" in prim and "ComputeContentBox" in mrp
+            and "r.ContentBox = ComputeContentBox" in mrp):
+        checks.append("居中①：AFRegion 新增图形实际内容框，手动框选由框内实体算 ContentBox")
+    else:
+        issues.append("居中① 回退：无图形实际内容框，居中只能按手画矩形中心（框偏则不居中）")
+
+    # ② Direct 居中基准：内容框中心优先，退回矩形中心；CenterBasis 标记
+    if ("region.ContentBox" in direct_body and "CenterBasis" in direct_body
+            and "byGraphics ? g.CenterX" in direct_body and "region.Box.CenterX" in direct_body):
+        checks.append("居中②：Direct 用图形实际中心优先、矩形中心兜底，且记录居中基准")
+    else:
+        issues.append("居中② 回退：未用图形实际中心，或丢失矩形兜底")
+
+    # ③ 容量预判：OverflowW/H + Fits，装不下写 Note 警告
+    if ("p.OverflowW = Math.Max(0, gw - cw)" in direct_body
+            and "p.OverflowH = Math.Max(0, gh - ch)" in direct_body
+            and "bool Fits" in pe and "本比例装不下" in pe):
+        checks.append("居中③：算图形溢出量+Fits，装不下写 Note 警告")
+    else:
+        issues.append("居中③ 回退：无容量预判，图形套不住也不提示")
+
+    # ④ 无效框拒绝
+    if ("!region.Box.IsValid" in direct_body and "区域无效" in direct_body):
+        checks.append("居中④：退化/无效框拒绝插图框")
+    else:
+        issues.append("居中④ 回退：无效框仍插图框")
+
+    # ⑤ 重叠只标记不平移：MarkOverlaps 存在且不调用 Shift
+    mark_body = pe[pe.find("static int MarkOverlaps("):pe.find("public static List<int[]> DetectCollisions(")] if "static int MarkOverlaps(" in pe else ""
+    if ("static int MarkOverlaps(" in pe_code and "RiskOverlap = true" in mark_body
+            and "Shift(" not in mark_body and "PlacementEngine.MarkOverlaps" in eng):
+        checks.append("居中⑤：固定模式重叠只标记 RiskOverlap、不平移（居中优先），引擎已调用")
+    else:
+        issues.append("居中⑤ 回退：重叠被平移破坏居中，或未检测")
+
+    # ⑥ 风险可视化 + 执行前汇总 + 块尺寸兜底警告
+    if ("!t.Placement.Fits" in eng and "ColorIndex = c" in eng
+            and "装不进图框绘图区" in ev and "无法测量图框块" in ins):
+        checks.append("居中⑥：预览标红/黄 + 执行前风险汇总 + 块尺寸失败警告，风险传导到用户")
+    else:
+        issues.append("居中⑥ 回退：风险未传导到用户眼前")
+
+    # ⑦ selftest 第16组断言锁定
+    if ("第 16 组" in st and "居中②：有内容框" in st and "居中①：绘图区中心" in st):
+        checks.append("居中⑦：自测锁定图形中心居中、内容框优先、溢出/无效/重叠预判")
+    else:
+        issues.append("居中⑦ 回退：自测未锁定居中逻辑")
+
+    return checks, issues
+
+
+def check_round51():
+    """2026-12-13：推荐图框可编辑 + 指定图框不被校准闸门静默回退 A1。"""
+    checks, issues = [], []
+    sm = read("src/AutoFrame/Core/ScaleMatcher.cs")
+    eng = read("src/AutoFrame/AutoFrameEngine.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    form = read("src/AutoFrame/AutoFrameForm.cs")
+    st = read("tools/selftest/Selftest.cs")
+    sm_code = strip_code(sm)
+    ev_code = strip_code(ev)
+
+    # ① 幅面名匹配：指定 A0 命中 A0-A0 变体（PaperKey 前缀匹配）
+    if ("PaperKey" in sm_code and "PaperKey(wanted)" in sm_code
+            and "string[] keys = { \"A0\", \"A1\", \"A2\", \"A3\", \"A4\" }" in sm):
+        checks.append("可编辑①：Fixed 支持幅面名匹配，指定 A0 命中 A0-A0/A0-H 变体")
+    else:
+        issues.append("可编辑① 回退：只做精确名匹配，指定 A0 找不到导入模板变体")
+
+    # ② 回退明确标注，不再静默
+    if ("找不到指定图框" in sm and "fallbackNote" in sm_code and "m.Note = fallbackNote" in sm_code):
+        checks.append("可编辑②：Fixed 找不到指定图框时回退并明确写入 Note 警告")
+    else:
+        issues.append("可编辑② 回退：静默回退 A1 用户看不到原因")
+
+    # ③ 固定模式用全部模板池（含未校准导入模板），自动模式仍用已校准
+    if ("bool fixedMode = cfg.Scale != null && cfg.Scale.Priority == 2" in eng
+            and "matchPool = fixedMode ? cfg.Frames : usableFrames" in eng
+            and "ScaleMatcher.Fixed(matchPool" in eng):
+        checks.append("可编辑③：固定模式匹配池含未校准导入模板，不再被校准闸门挡掉")
+    else:
+        issues.append("可编辑③ 回退：固定模式仍只用已校准模板，指定 A0 被挡回退 A1")
+
+    # ④ UI 层 MatchPool + 表格可编辑下拉 + 改完立即重算（下拉列定义在 Events.cs 的 RefreshGrid）
+    if ("private List<AFFrameSpec> MatchPool()" in ev_code
+            and "GridCellValueChanged" in ev_code and "GridCellValidating" in ev_code
+            and "DataGridViewComboBoxColumn" in ev):
+        checks.append("可编辑④：表格图框/比例列改可编辑下拉，改完 CellValueChanged 立即重排版重预警")
+    else:
+        issues.append("可编辑④ 回退：表格推荐列不可编辑，或改了不重算")
+
+    # ⑤ 双击缩放不抢编辑列
+    if ("编辑列" in ev and "_grid.Columns[e.ColumnIndex].Name == \"Frame\"" in ev
+            and "_grid.Columns[e.ColumnIndex].Name == \"Scale\"" in ev):
+        checks.append("可编辑⑤：双击缩放排除图框/比例/执行列，不抢编辑焦点")
+    else:
+        issues.append("可编辑⑤ 回退：双击仍抢编辑列，下拉点不开")
+
+    # ⑥ plan.Message 预警不被覆盖
+    if ("string warn = plan.Message" in eng and "if (!string.IsNullOrEmpty(warn)) plan.Message += warn" in eng):
+        checks.append("可编辑⑥：扫描预警保留，不再被基础消息覆盖")
+    else:
+        issues.append("可编辑⑥ 回退：装不下/重叠预警被基础消息覆盖看不到")
+
+    # ⑦ selftest 第17组锁定
+    if ("第 17 组" in st and "指定图框①" in st and "旧框识别④" in st):
+        checks.append("可编辑⑦：自测锁定指定图框解析与旧框识别")
+    else:
+        issues.append("可编辑⑦ 回退：自测未锁定新逻辑")
+    return checks, issues
+
+
+def check_round52():
+    """2026-12-13：批量替换图框——几何识别旧框 + 冻结图层保留 + 手动补充。"""
+    checks, issues = [], []
+    det = read("src/AutoFrame/Core/OldFrameDetector.cs")
+    rep = read("src/AutoFrame/OldFrameReplacer.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    form = read("src/AutoFrame/AutoFrameForm.cs")
+    csproj = read("src/MPlot.csproj")
+    st = read("tools/selftest/Selftest.cs")
+    det_code = strip_code(det)
+    rep_code = strip_code(rep)
+
+    # ① 几何判定不依赖块名：宽高比√2 + 短边阈值
+    if ("IsPaperLike" in det_code and "1.41421356" in det and "minShortSide" in det_code
+            and "e.BlockName" in det):
+        checks.append("替换①：旧框按幅面宽高比√2+尺寸判定，不依赖块名（中文院框也能认）")
+    else:
+        issues.append("替换① 回退：旧框识别靠块名，设计院中文块名认不出")
+
+    # ② 只看块参照/闭合矩形，排除设备块/本院图框/外参照
+    if ("e.IsDeviceBlock || e.IsFrame || e.IsXref" in det_code
+            and "e.IsBlockRef" in det_code and "e.IsClosedOutline" in det_code):
+        checks.append("替换②：旧框识别排除设备块/本院图框/外参照，只认块参照与闭合矩形")
+    else:
+        issues.append("替换② 回退：旧框识别可能误伤设备块/本院新框")
+
+    # ③ 冻结而非删除 + 关闭/冻结/禁打印 + 独立事务文档锁
+    if ("OldLayer = \"K-OLD-FRAME\"" in rep and "IsOff = true" in rep_code
+            and "IsFrozen = true" in rep_code and "IsPlottable = false" in rep_code
+            and "owner.LockDocument()" in rep_code and "ent.Layer = OldLayer" in rep_code):
+        checks.append("替换③：旧框移到 K-OLD-FRAME 关闭+冻结+禁打印（不删除），文档锁独立事务")
+    else:
+        issues.append("替换③ 回退：旧框处理不是冻结保留，或图层未禁打印")
+
+    # ④ 去重 + 自动扫描旧框 + 手动框选补充
+    if ("Dedup" in det_code and "OnScanOldFrames" in ev
+            and "_manualRegions.Count" in ev and "_replaceBoxes" in ev):
+        checks.append("替换④：旧框去重 + 自动扫描 + 手动框选补充，统一走替换任务列表")
+    else:
+        issues.append("替换④ 回退：缺少旧框扫描或手动补充")
+
+    # ⑤ 执行时先冻结后插新框
+    if ("_replaceMode.Checked && _replaceBoxes.Count > 0" in ev
+            and "OldFrameReplacer.Freeze" in ev and "FrameBlockInserter.Insert" in ev):
+        checks.append("替换⑤：执行时先冻结旧框再插本院新框，冻结失败不阻断并记日志")
+    else:
+        issues.append("替换⑤ 回退：执行未串接冻结+插框")
+
+    # ⑥ 两个新文件都进编译（csproj + selftest）
+    if ("AutoFrame\\Core\\OldFrameDetector.cs" in csproj and "AutoFrame\\OldFrameReplacer.cs" in csproj
+            and "AutoFrame\\Core\\OldFrameDetector.cs" in read("tools/selftest/run.ps1")):
+        checks.append("替换⑥：新增两个源文件已进主工程与自测编译列表")
+    else:
+        issues.append("替换⑥ 回退：新文件未进编译，运行时类型缺失")
+
+    # ⑦ UI 替换模式开关 + 扫描旧框按钮
+    if ("_replaceMode" in form and "OnScanOldFrames" in form and "替换旧图框模式" in form):
+        checks.append("替换⑦：UI 有替换模式开关与扫描旧图框入口")
+    else:
+        issues.append("替换⑦ 回退：UI 无替换入口")
+    return checks, issues
+
+
+def check_round53():
+    """2026-12-13：扫描/框选卡顿优化——网格护栏、块范围缓存、懒加载、矩形节流。"""
+    checks, issues = [], []
+    rd = read("src/AutoFrame/Core/RegionDetector.cs")
+    scan = read("src/AutoFrame/DrawingScanner.cs")
+    mrp = read("src/AutoFrame/ManualRegionPicker.cs")
+    ev = read("src/AutoFrame/AutoFrameForm.Events.cs")
+    rd_code = strip_code(rd)
+    scan_code = strip_code(scan)
+    mrp_code = strip_code(mrp)
+    ev_code = strip_code(ev)
+
+    # ① 网格护栏：跨度超过 maxSpan 的实体不登记，避免大框跨几百格把扫描卡死
+    if ("spanCells" in rd_code and "maxSpan / cell" in rd
+            and "cx1[i] - cx0[i] > spanCells" in rd_code):
+        checks.append("流畅①：超大实体不进空间网格（自身跨度>合并上限，语义不变、杜绝网格爆炸）")
+    else:
+        issues.append("流畅① 回退：空间网格仍可能因大图框跨百万格而卡死")
+
+    # ② 块参照范围缓存：同定义+同缩放旋转只算一次局部外包框
+    if ("blockExtCache" in scan_code and "CachedBlockExtents" in scan_code
+            and "BlockTransformKey" in scan_code and "ScaleFactors" in scan_code):
+        checks.append("流畅②：块参照外包框按定义+变换缓存，重复设备块不再逐块遍历几何")
+    else:
+        issues.append("流畅② 回退：扫描仍对每个块参照重复计算 GeometricExtents")
+
+    # ③ 手动框选前不扫描：懒加载 + 交互结束后一次性算居中基准
+    if ("EntityProvider" in mrp_code and "opt.EntityProvider()" in mrp_code
+            and "r.ContentBox = ComputeContentBox" in mrp_code
+            and "EntityProvider = GetCachedEntities" in ev_code
+            and "Pick(_owner, null, pickOpt" in ev_code):
+        checks.append("流畅③：首次框选不再先卡全图扫描；连续框选只取一次缓存并一次算居中")
+    else:
+        issues.append("流畅③ 回退：框选按钮仍同步扫描全图，或多个矩形重复遍历实体")
+
+    # ④ PointMonitor 节流 + 复用视口集合，降低 transient 重绘次数
+    if ("MinFrameTicks" in mrp_code and "now - _lastDrawTicks" in mrp_code
+            and "_vps" in mrp_code and "AddTransient(ln, TransientDrawingMode.Main, 128, _vps)" in mrp_code):
+        checks.append("流畅④：动态矩形 25ms 节流并复用 IntegerCollection，显著减少视图重绘")
+    else:
+        issues.append("流畅④ 回退：鼠标每帧仍重建 4 条线+4 个视口集合并整视图重绘")
+
+    # ⑤ 耗时操作有等待光标/提示与耗时日志，卡多久看得见
+    if ("BeginBusy(\"正在扫描图纸，请稍候…\")" in ev and "BeginBusy(\"正在扫描旧图框，请稍候…\")" in ev
+            and "Cursors.WaitCursor" in ev_code and "耗时 " in ev and "ElapsedMilliseconds" in ev):
+        checks.append("流畅⑤：扫描/扫描旧框给出等待光标+提示+耗时统计，不再像死机")
+    else:
+        issues.append("流畅⑤ 回退：扫描期间界面无反馈、无耗时数字，无法定位卡顿")
+    return checks, issues
+
+
+def c_default_ok(cfg):
+    """1.3 升级必须把老的 AutoFrame\\Frames 空目录改指真实路径。"""
+    return ("AutoFrame\\\\Frames" in cfg and "DefaultTemplateFolder" in cfg
+            and "!Directory.Exists(c.TemplateFolder)" in cfg)
 
 
 def main():
@@ -3931,6 +4582,76 @@ def main():
     for i in r43_issues:
         print("  [X] " + i)
 
+    print("\n--- 第四十四轮防回退自检（V2 自动套图框）---")
+    r44_checks, r44_issues = check_round44()
+    for c in r44_checks:
+        print("  " + c)
+    for i in r44_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第四十五轮防回退自检（反馈修复：图框路径/全套模板/动态矩形/大范围拆分）---")
+    r45_checks, r45_issues = check_round45()
+    for c in r45_checks:
+        print("  " + c)
+    for i in r45_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第四十六轮防回退自检（识别逻辑重构：矩形即图框/默认A1+1:100/去A4/整体外框）---")
+    r46_checks, r46_issues = check_round46()
+    for c in r46_checks:
+        print("  " + c)
+    for i in r46_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第四十七轮防回退自检（插入文档锁 / 导入命名去重）---")
+    r47_checks, r47_issues = check_round47()
+    for c in r47_checks:
+        print("  " + c)
+    for i in r47_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第四十八轮防回退自检（白框修复：克隆真实 dwg 图框内容）---")
+    r48_checks, r48_issues = check_round48()
+    for c in r48_checks:
+        print("  " + c)
+    for i in r48_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第四十九轮防回退自检（比例修复：图框按固定物理尺寸插入）---")
+    r49_checks, r49_issues = check_round49()
+    for c in r49_checks:
+        print("  " + c)
+    for i in r49_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十轮防回退自检（图形居中 + 容量/重叠/无效框预判）---")
+    r50_checks, r50_issues = check_round50()
+    for c in r50_checks:
+        print("  " + c)
+    for i in r50_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十一轮防回退自检（推荐图框可编辑 + 指定图框不回退 A1）---")
+    r51_checks, r51_issues = check_round51()
+    for c in r51_checks:
+        print("  " + c)
+    for i in r51_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十二轮防回退自检（批量替换图框：几何识别旧框 + 冻结保留）---")
+    r52_checks, r52_issues = check_round52()
+    for c in r52_checks:
+        print("  " + c)
+    for i in r52_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十三轮防回退自检（扫描/框选卡顿优化）---")
+    r53_checks, r53_issues = check_round53()
+    for c in r53_checks:
+        print("  " + c)
+    for i in r53_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十七轮防回退自检（第十七轮：图号/图名点取提速）---")
     r37_checks, r37_issues = check_round37()
     for c in r37_checks:
@@ -3973,7 +4694,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or r44_issues or r45_issues or r46_issues or r47_issues or r48_issues or r49_issues or r50_issues or r51_issues or r52_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

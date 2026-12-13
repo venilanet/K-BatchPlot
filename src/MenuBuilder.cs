@@ -46,6 +46,10 @@ namespace MPlot
                     new MenuItemDef("图框库", "MP_LIBRARY"),
                     new MenuItemDef("打印设置", "MP_PRINTSET")
                 };
+                // ★ V2：自动套图框入口放在「打印设置」下方；受独立开关 EnableAutoFrame 控制，
+                //   关闭时菜单结构不变。原有自动编排开关与顺序不受影响。
+                try { if (MPlot.AutoFrame.Core.AutoFrameConfig.Current.Enabled) items.Add(new MenuItemDef("自动套图框", "KB_AutoFrame")); }
+                catch { }
                 try { if (GlobalConfig.Current.EnableAutoArrange) items.Add(new MenuItemDef("自动编排", "KB_AutoArrange")); }
                 catch { /* 配置异常时只隐藏新增菜单，不影响既有菜单。 */ }
                 items.Add(new MenuItemDef("一键卸载…", "MP_UNINSTALL"));

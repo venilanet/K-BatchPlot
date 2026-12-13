@@ -509,8 +509,331 @@ namespace MPlot
             }
             catch (Exception ex) { Check("图纸校验组", false, ex.GetType().Name + ": " + ex.Message); }
 
+            Console.WriteLine("--- 第 11 组：自动套图框 · 独立平面图识别 ---");
+            try
+            {
+                var ents = new List<MPlot.AutoFrame.Core.AFEntity>();
+                // 区域A：密集簇，中心(0,0)，30×20，含轮廓+设备块+文字
+                AddCluster(ents, 0, 0, 30000, 20000, 12, true);
+                // 区域B：另一个完整平面图，中心(60000,0)
+                AddCluster(ents, 60000, 0, 30000, 20000, 12, true);
+                // 区域C：小图例，图元少，应被过滤
+                AddCluster(ents, 120000, 0, 2000, 1500, 3, false);
+                // 远距说明文字：孤立，应被剔除出范围或单独过滤
+                ents.Add(new MPlot.AutoFrame.Core.AFEntity {
+                    Handle = "far", TypeName = "MText", IsText = true,
+                    Box = new MPlot.AutoFrame.Core.AFRect(500000, 500000, 501000, 501000) });
+
+                var opt = new MPlot.AutoFrame.Core.AFRegionOptions();
+                opt.MinArea = 100000; opt.MinEntityCount = 4;
+                opt.GapTolerance = 2500; opt.MaxMergeSpan = 80000;
+                var regions = MPlot.AutoFrame.Core.RegionDetector.Detect(ents, opt);
+                if (regions.Count != 2) Console.WriteLine("    [诊断] 区域数=" + regions.Count
+                    + " 输入图元=" + ents.Count);
+                Check("识别出 2 个独立平面图（图例/远字被滤）",
+                      regions.Count == 2, "count=" + regions.Count);
+                if (regions.Count >= 2)
+                {
+                    Check("两平面图未被错误合并",
+                          Math.Abs(regions[0].Box.CenterX - regions[1].Box.CenterX) > 10000,
+                          regions[0].Box.CenterX + " vs " + regions[1].Box.CenterX);
+                    bool noFar = regions.TrueForAll(r => r.Box.MaxX < 200000);
+                    Check("远距说明文字未撑大区域范围", noFar, "");
+                }
+                // 近距但各自完整的两个区域：应保持独立
+                var near = new List<MPlot.AutoFrame.Core.AFEntity>();
+                AddCluster(near, 0, 0, 20000, 20000, 15, true);
+                AddCluster(near, 26000, 0, 20000, 20000, 15, true);
+                var nearRegions = MPlot.AutoFrame.Core.RegionDetector.Detect(near,
+                    new MPlot.AutoFrame.Core.AFRegionOptions {
+                        MinArea = 100000, MinEntityCount = 4, GapTolerance = 1500, MaxMergeSpan = 60000 });
+                Check("距离近但均完整的两图不被合并",
+                      nearRegions.Count == 2, "count=" + nearRegions.Count);
+            }
+            catch (Exception ex) { Check("自动套框识别组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 12 组：自动套图框 · 图框/比例匹配 ---");
+            try
+            {
+                var frames = new List<MPlot.AutoFrame.Core.AFFrameSpec> {
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A1", OuterW=841, OuterH=594, ContentW=760, ContentH=480, Calibrated=true },
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A2", OuterW=594, OuterH=420, ContentW=520, ContentH=340, Calibrated=true },
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A3", OuterW=420, OuterH=297, ContentW=360, ContentH=230, Calibrated=true }
+                };
+                var sopt = new MPlot.AutoFrame.Core.AFScaleOptions();
+                sopt.MarginMm = 10;
+                // 本组测的是 Best() 自动匹配策略本身；新默认值 Priority=2(固定A1-H)是 UI 口径，
+                // 这里显式回到 Priority=4(综合最佳)以覆盖自动匹配分支。
+                sopt.Priority = 4;
+                // 平面图 32000×18000mm：1:50 → 640×360，A1 有效(740×460)可容纳；A2(500×320) 高 360>320 不行
+                var m = MPlot.AutoFrame.Core.ScaleMatcher.Best(32000, 18000, frames, sopt);
+                Check("大平面图匹配到 A1 + 1:50",
+                      m.Feasible && m.FrameName == "A1" && Math.Abs(m.Denominator - 50) < 1e-9,
+                      m.FrameName + " 1:" + m.Denominator + " feasible=" + m.Feasible);
+                // 小平面图 8000×5000mm：大比例优先 → 1:20 只有 A2 装得下(400×250 ≤ 500×320)，A3(340×230)装不下
+                var ms = MPlot.AutoFrame.Core.ScaleMatcher.Best(8000, 5000, frames, sopt);
+                Check("小平面图大比例优先选 A2@1:20",
+                      ms.Feasible && ms.FrameName == "A2" && Math.Abs(ms.Denominator - 20) < 1e-9,
+                      ms.FrameName + " 1:" + ms.Denominator);
+                // 同比例下选较小图框：优先小图框模式
+                sopt.Priority = 1;
+                var ms2 = MPlot.AutoFrame.Core.ScaleMatcher.Best(8000, 5000, frames, sopt);
+                Check("优先小图框模式生效",
+                      ms2.Feasible && ms2.Frame == frames[2], ms2.FrameName + " 1:" + ms2.Denominator);
+                sopt.Priority = 4;
+                // 固定比例模式
+                sopt.Priority = 3; sopt.FixedDenominator = 100;
+                var mf = MPlot.AutoFrame.Core.ScaleMatcher.Best(32000, 18000, frames, sopt);
+                Check("固定比例模式只出 1:100",
+                      Math.Abs(mf.Denominator - 100) < 1e-9, "1:" + mf.Denominator);
+                // 无法容纳：超大图
+                sopt = new MPlot.AutoFrame.Core.AFScaleOptions();
+                var mfail = MPlot.AutoFrame.Core.ScaleMatcher.Best(5000000, 4000000, frames, sopt);
+                Check("无法容纳时明确报 error 不静默",
+                      !mfail.Feasible && mfail.Note.Contains("没有图框"), mfail.Note);
+                // 单位换算
+                Check("单位换算 cm=10 / m=1000",
+                      MPlot.AutoFrame.Core.PlacementEngine.UnitToMm("cm") == 10
+                      && MPlot.AutoFrame.Core.PlacementEngine.UnitToMm("m") == 1000, "");
+            }
+            catch (Exception ex) { Check("自动套框匹配组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 13 组：自动套图框 · 排版居中/碰撞 ---");
+            try
+            {
+                var fr = new MPlot.AutoFrame.Core.AFFrameSpec {
+                    Name="A1", OuterW=841, OuterH=594, ContentW=760, ContentH=480,
+                    ContentOffsetX=40, ContentOffsetY=57, Calibrated=true };
+                var region = new MPlot.AutoFrame.Core.AFRegion {
+                    Id=1, Box=new MPlot.AutoFrame.Core.AFRect(10000, 10000, 42000, 28000) };
+                var match = new MPlot.AutoFrame.Core.AFScaleMatch {
+                    Frame=fr, FrameName="A1", Denominator=50, Feasible=true };
+                var p = MPlot.AutoFrame.Core.PlacementEngine.Place(region, match,
+                    new MPlot.AutoFrame.Core.AFPlacementOptions { Center=true });
+                // 有效绘图区中心应等于区域中心(26000,19000)
+                Check("图形居中于有效绘图区（非纸张中心）",
+                      Math.Abs(p.ContentBox.CenterX - 26000) < 1e-6
+                      && Math.Abs(p.ContentBox.CenterY - 19000) < 1e-6,
+                      p.ContentBox.CenterX + "," + p.ContentBox.CenterY);
+                // 标题栏避让：内容区左边应偏移 40
+                Check("标题栏避让：内容区偏移生效",
+                      Math.Abs((p.ContentBox.MinX - p.FrameBox.MinX) - 40) < 1e-6, "");
+                // 碰撞检测
+                var p2 = new MPlot.AutoFrame.Core.AFPlacement {
+                    FrameBox = new MPlot.AutoFrame.Core.AFRect(p.FrameBox.MinX+10, p.FrameBox.MinY, p.FrameBox.MaxX+10, p.FrameBox.MaxY) };
+                var hits = MPlot.AutoFrame.Core.PlacementEngine.DetectCollisions(
+                    new List<MPlot.AutoFrame.Core.AFPlacement> { p, p2 }, 50);
+                Check("图框重叠被检测出", hits.Count == 1, "hits=" + hits.Count);
+                var resolved = new List<MPlot.AutoFrame.Core.AFPlacement> { p, p2 };
+                MPlot.AutoFrame.Core.PlacementEngine.ResolveCollisions(resolved,
+                    new MPlot.AutoFrame.Core.AFPlacementOptions { MinFrameGap=50, CollisionMode=1 });
+                var hits2 = MPlot.AutoFrame.Core.PlacementEngine.DetectCollisions(resolved, 50);
+                Check("自动错开后不再重叠", hits2.Count == 0, "hits=" + hits2.Count);
+            }
+            catch (Exception ex) { Check("自动套框排版组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 14 组：自动套图框 · 配置持久化 ---");
+            try
+            {
+                var c = MPlot.AutoFrame.Core.AutoFrameConfig.Default();
+                // 用户定案 2026-12-13：去掉 A4，A0-A3 横竖共 8 个；默认固定 A1-H + 1:100
+                Check("默认含 A0-A3 横竖 8 个标准模板（无 A4）",
+                      c.Frames.Count == 8 && !c.Frames.Exists(f => f.Name == "A4-H")
+                          && !c.Frames.Exists(f => f.Name == "A4-V"), "n=" + c.Frames.Count);
+                Check("横竖齐全：A0-H/A3-V 都在",
+                      c.Frames.Exists(f => f.Name == "A0-H") && c.Frames.Exists(f => f.Name == "A3-V"), "");
+                Check("默认固定图框 A1-H + 比例 1:100",
+                      c.Scale.Priority == 2 && c.Scale.FixedFrame == "A1-H"
+                          && Math.Abs(c.Scale.FixedDenominator - 100) < 1e-9, "");
+                Check("标准模板开箱免校准（解除无已校准模板弹窗）",
+                      c.Frames.TrueForAll(f => f.Calibrated), "");
+                Check("标准模板有效绘图区为正且不超过外框",
+                      c.Frames.TrueForAll(f => f.ContentW > 0 && f.ContentH > 0
+                          && f.ContentW <= f.OuterW && f.ContentH <= f.OuterH), "");
+                Check("默认图框文件夹指向真实 dwg 路径（修白框）",
+                      c.TemplateFolder == @"C:\Users\Lenovo\Downloads\打印图框"
+                          && c.Version == "1.3", c.TemplateFolder + " v" + c.Version);
+                string json = MiniJson.Stringify(c);
+                var back = MiniJson.ToObject<MPlot.AutoFrame.Core.AutoFrameConfig>(json);
+                Check("配置 JSON 往返：模板数与单位",
+                      back.Frames.Count == 8 && back.ModelUnit == "mm", json.Length + " chars");
+                Check("配置 JSON 往返：图框文件夹路径保留",
+                      back.TemplateFolder == c.TemplateFolder, back.TemplateFolder);
+            }
+            catch (Exception ex) { Check("自动套框配置组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 15 组：自动套图框 · 矩形即图框（固定A1+1:100 / 无自动拆分）---");
+            try
+            {
+                var frames = new List<MPlot.AutoFrame.Core.AFFrameSpec> {
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A1-H", OuterW=841, OuterH=594, ContentW=746, ContentH=504, Calibrated=true },
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A0-H", OuterW=1189, OuterH=841, ContentW=1104, ContentH=784, Calibrated=true }
+                };
+                var opt = new MPlot.AutoFrame.Core.AFScaleOptions(); // 默认 Priority=2 / A1-H / 1:100
+                // 固定模式：任意尺寸矩形都拿 A1-H + 1:100，不再挑最小（杜绝 10 区域全 A4）
+                var m1 = MPlot.AutoFrame.Core.ScaleMatcher.Fixed(frames, opt);
+                Check("固定匹配：任意矩形都拿 A1-H + 1:100",
+                      m1.Feasible && m1.FrameName == "A1-H" && Math.Abs(m1.Denominator - 100) < 1e-9,
+                      m1.FrameName + " 1:" + m1.Denominator);
+                var m2 = MPlot.AutoFrame.Core.ScaleMatcher.Fixed(frames, opt);
+                Check("固定匹配：同一图框不因区域大小改变（不再塞小图框）",
+                      m2.FrameName == m1.FrameName, m1.FrameName + " vs " + m2.FrameName);
+                // Direct 排版：图框外框 = 模板物理尺寸×比例，与框选矩形大小无关（mm单位）
+                //   A1-H 841×594mm @1:100 → 84100×59400 图形单位
+                var region = new MPlot.AutoFrame.Core.AFRegion {
+                    Id = 7, Box = new MPlot.AutoFrame.Core.AFRect(1000, 2000, 4300, 3750) };
+                var place = MPlot.AutoFrame.Core.PlacementEngine.Direct(region, m1, 1.0);
+                Check("固定比例排版：外框=84100×59400（模板841×594@1:100），不随矩形变",
+                      place.FrameBox != null && Math.Abs(place.FrameBox.Width - 84100) < 1e-6
+                          && Math.Abs(place.FrameBox.Height - 59400) < 1e-6,
+                      place.FrameBox == null ? "null" : place.FrameBox.Width + "×" + place.FrameBox.Height);
+                // 图形中心=矩形中心(2650,2875)；有效绘图区默认 offset(40,30)→(4000,3000)，
+                //   ContentW=746→74600, H=504→50400，偏移与尺寸都按1:100放大。
+                //   中心对齐 → insertX=2650-(4000+37300)=-38650, insertY=2875-(3000+25200)=-25325
+                Check("固定比例排版：图框绘图区中心对齐框选矩形中心（含标题栏偏移×比例）",
+                      Math.Abs(place.InsertX - (-38650)) < 1e-6
+                          && Math.Abs(place.InsertY - (-25325)) < 1e-6
+                          && Math.Abs(place.Denominator - 100) < 1e-9,
+                      place.InsertX + "," + place.InsertY);
+                // 换个更大的矩形，图框尺寸不变（只平移定位）——杜绝"框多大套多大"
+                var region2 = new MPlot.AutoFrame.Core.AFRegion {
+                    Id = 8, Box = new MPlot.AutoFrame.Core.AFRect(50000, 60000, 90000, 90000) };
+                var place2 = MPlot.AutoFrame.Core.PlacementEngine.Direct(region2, m1, 1.0);
+                Check("固定比例排版：矩形变大图框尺寸不变（仍是84100×59400）",
+                      place2.FrameBox != null && Math.Abs(place2.FrameBox.Width - 84100) < 1e-6
+                          && Math.Abs(place2.FrameBox.Height - 59400) < 1e-6,
+                      place2.FrameBox == null ? "null" : place2.FrameBox.Width + "×" + place2.FrameBox.Height);
+                // cm 单位（1图形单位=10mm）：A1@1:100 → 8410×5940 图形单位
+                var place3 = MPlot.AutoFrame.Core.PlacementEngine.Direct(region, m1, 10.0);
+                Check("固定比例排版：cm单位换算正确（8410×5940）",
+                      place3.FrameBox != null && Math.Abs(place3.FrameBox.Width - 8410) < 1e-6
+                          && Math.Abs(place3.FrameBox.Height - 5940) < 1e-6,
+                      place3.FrameBox == null ? "null" : place3.FrameBox.Width + "×" + place3.FrameBox.Height);
+
+                // ===== 第16组：图形居中 + 容量/重叠预判（2026-12-13 全面排查）=====
+                Console.WriteLine("--- 第 16 组：自动套图框 · 图形居中与风险预判 ---");
+                // ① 无内容框时居中基准=框选矩形中心，且绘图区中心=图形中心（锁死数学）
+                Check("居中①：无内容框时基准=框选矩形中心",
+                      place.CenterBasis == "rect", place.CenterBasis);
+                double ccx = place.ContentBox.CenterX, ccy = place.ContentBox.CenterY;
+                Check("居中①：绘图区中心=图形中心(框选矩形2650,2875)",
+                      Math.Abs(ccx - 2650) < 1e-6 && Math.Abs(ccy - 2875) < 1e-6,
+                      ccx + "," + ccy);
+                // ② 有内容框（图形比框偏）时，改用图形实际中心居中
+                var regionG = new MPlot.AutoFrame.Core.AFRegion {
+                    Id = 9, Box = new MPlot.AutoFrame.Core.AFRect(1000, 2000, 4300, 3750),
+                    ContentBox = new MPlot.AutoFrame.Core.AFRect(2000, 2500, 3500, 3500) }; // 中心(2750,3000)
+                var placeG = MPlot.AutoFrame.Core.PlacementEngine.Direct(regionG, m1, 1.0);
+                Check("居中②：有内容框时基准=图形实际中心",
+                      placeG.CenterBasis == "graphics"
+                          && Math.Abs(placeG.ContentBox.CenterX - 2750) < 1e-6
+                          && Math.Abs(placeG.ContentBox.CenterY - 3000) < 1e-6,
+                      placeG.CenterBasis + " " + placeG.ContentBox.CenterX + "," + placeG.ContentBox.CenterY);
+                // ③ 容量预判：小图形装得下；大图形标 Overflow
+                Check("预判③：小图形装得下(Fits=true)", place.Fits && place.OverflowW <= 0 && place.OverflowH <= 0,
+                      place.OverflowW + "," + place.OverflowH);
+                var regionBig = new MPlot.AutoFrame.Core.AFRegion {
+                    Id = 10, Box = new MPlot.AutoFrame.Core.AFRect(0, 0, 100000, 70000),
+                    ContentBox = new MPlot.AutoFrame.Core.AFRect(0, 0, 100000, 70000) }; // >74600×50400
+                var placeBig = MPlot.AutoFrame.Core.PlacementEngine.Direct(regionBig, m1, 1.0);
+                Check("预判③：大图形装不下(OverflowW>0,Fits=false)",
+                      !placeBig.Fits && placeBig.OverflowW > 0,
+                      "overflow=" + placeBig.OverflowW + "×" + placeBig.OverflowH);
+                // ④ 无效框拒绝：宽=0
+                var regionBad = new MPlot.AutoFrame.Core.AFRegion {
+                    Id = 11, Box = new MPlot.AutoFrame.Core.AFRect(1000, 2000, 1000, 3750) };
+                var placeBad = MPlot.AutoFrame.Core.PlacementEngine.Direct(regionBad, m1, 1.0);
+                Check("预判④：退化框拒绝(FrameBox=null,Note提示无效)",
+                      placeBad.FrameBox == null && placeBad.Note.Contains("无效"),
+                      placeBad.Note);
+                // ⑤ 重叠标记：只标记不平移，图框中心保持不变
+                var po1 = MPlot.AutoFrame.Core.PlacementEngine.Direct(
+                    new MPlot.AutoFrame.Core.AFRegion { Id = 1, Box = new MPlot.AutoFrame.Core.AFRect(0, 0, 100, 100) }, m1, 1.0);
+                var po2 = MPlot.AutoFrame.Core.PlacementEngine.Direct(
+                    new MPlot.AutoFrame.Core.AFRegion { Id = 2, Box = new MPlot.AutoFrame.Core.AFRect(500, 500, 600, 600) }, m1, 1.0);
+                double oxBefore = po2.InsertX, oyBefore = po2.InsertY;
+                int marked = MPlot.AutoFrame.Core.PlacementEngine.MarkOverlaps(
+                    new List<MPlot.AutoFrame.Core.AFPlacement> { po1, po2 }, 0);
+                Check("预判⑤：重叠标记2个且不平移(居中优先)",
+                      marked == 2 && po1.RiskOverlap && po2.RiskOverlap
+                          && Math.Abs(po2.InsertX - oxBefore) < 1e-9 && Math.Abs(po2.InsertY - oyBefore) < 1e-9,
+                      "marked=" + marked);
+            }
+            catch (Exception ex) { Check("居中与风险预判组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            // ===== 第17组：可编辑图框/指定图框不回退 + 批量替换旧框识别（2026-12-13）=====
+            Console.WriteLine("--- 第 17 组：指定图框解析 + 旧图框识别 ---");
+            try
+            {
+                // ① 指定幅面名 A0 命中未校准的导入模板 A0-A0（真机「指定 A0 却显示 A1」根因）
+                var framesAll = new List<MPlot.AutoFrame.Core.AFFrameSpec> {
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A1-H", OuterW=841, OuterH=594, ContentW=746, ContentH=504, Calibrated=true },
+                    new MPlot.AutoFrame.Core.AFFrameSpec { Name="A0-A0", OuterW=1189, OuterH=841, ContentW=1104, ContentH=784, Calibrated=false, TemplatePath="A0.dwg" }
+                };
+                var optA0 = new MPlot.AutoFrame.Core.AFScaleOptions();
+                optA0.Priority = 2; optA0.FixedFrame = "A0"; optA0.FixedDenominator = 100;
+                var mA0 = MPlot.AutoFrame.Core.ScaleMatcher.Fixed(framesAll, optA0);
+                Check("指定图框①：指定A0命中未校准的A0-A0变体，不回退A1",
+                      mA0.Feasible && mA0.FrameName == "A0-A0" && !mA0.Note.Contains("回退"),
+                      mA0.FrameName + " / " + mA0.Note);
+                // ② 精确名指定同样命中
+                optA0.FixedFrame = "A0-A0";
+                var mA0b = MPlot.AutoFrame.Core.ScaleMatcher.Fixed(framesAll, optA0);
+                Check("指定图框②：精确名A0-A0命中", mA0b.FrameName == "A0-A0" && !mA0b.Note.Contains("回退"), mA0b.FrameName);
+                // ③ 找不到指定名时回退但明确标注（不再静默）
+                optA0.FixedFrame = "A9-不存在";
+                var mFb = MPlot.AutoFrame.Core.ScaleMatcher.Fixed(framesAll, optA0);
+                Check("指定图框③：找不到时回退且Note明确标注", mFb.Note.Contains("回退") && mFb.Note.Contains("A9"), mFb.Note);
+
+                // ④ 旧框几何判定：A1 幅面(841×594 放大100倍)命中；小设备块不命中
+                var A1FrameBox = new MPlot.AutoFrame.Core.AFRect(0, 0, 84100, 59400);
+                Check("旧框识别④：标准幅面大框命中", MPlot.AutoFrame.Core.OldFrameDetector.IsPaperLike(A1FrameBox), "84100×59400");
+                var smallBlock = new MPlot.AutoFrame.Core.AFRect(0, 0, 800, 600);
+                Check("旧框识别⑤：小设备块不命中", !MPlot.AutoFrame.Core.OldFrameDetector.IsPaperLike(smallBlock), "800×600");
+
+                // ⑥ 从实体识别旧框：块参照命中，设备块/小图形排除
+                var ents = new List<MPlot.AutoFrame.Core.AFEntity> {
+                    new MPlot.AutoFrame.Core.AFEntity { Handle="1", IsBlockRef=true, BlockName="设计院图框", Box=A1FrameBox },
+                    new MPlot.AutoFrame.Core.AFEntity { Handle="2", IsBlockRef=true, IsDeviceBlock=true, Box=smallBlock }
+                };
+                var oldRegs = MPlot.AutoFrame.Core.OldFrameDetector.Detect(ents, 8000, 0.18);
+                Check("旧框识别⑥：块参照识别为旧框，设备块排除", oldRegs.Count == 1
+                      && oldRegs[0].Source == "oldframe" && oldRegs[0].Box.Width == 84100,
+                      "count=" + oldRegs.Count);
+
+                // ⑦ 去重：块参照 + 同位置闭合矩形 → 保留块参照，只留1个
+                var dupEnts = new List<MPlot.AutoFrame.Core.AFEntity> {
+                    new MPlot.AutoFrame.Core.AFEntity { Handle="1", IsBlockRef=true, BlockName="院框", Box=new MPlot.AutoFrame.Core.AFRect(0,0,84100,59400) },
+                    new MPlot.AutoFrame.Core.AFEntity { Handle="2", IsClosedOutline=true, Box=new MPlot.AutoFrame.Core.AFRect(5,5,84105,59405) }
+                };
+                var dupRegs = MPlot.AutoFrame.Core.OldFrameDetector.Dedup(
+                    MPlot.AutoFrame.Core.OldFrameDetector.Detect(dupEnts, 8000, 0.18), 50);
+                Check("旧框识别⑦：块+外框去重为1个", dupRegs.Count == 1 && dupRegs[0].Members[0].IsBlockRef,
+                      "count=" + dupRegs.Count);
+            }
+            catch (Exception ex) { Check("指定图框与旧框识别组", false, ex.GetType().Name + ": " + ex.Message); }
+
             Console.WriteLine("RESULT PASS=" + _pass + " FAIL=" + _fail);
             return _fail == 0 ? 0 : 1;
+        }
+
+        private static void AddCluster(List<MPlot.AutoFrame.Core.AFEntity> list,
+            double cx, double cy, double w, double h, int count, bool complete)
+        {
+            double step = Math.Max(w, h) / 8.0;
+            for (int i = 0; i < count; i++)
+            {
+                double ox = -w/2 + (i % 4) * step;
+                double oy = -h/2 + ((i / 4) % 4) * step;
+                bool structEl = complete && i < 2;
+                list.Add(new MPlot.AutoFrame.Core.AFEntity {
+                    Handle = "c" + cx + "_" + i, TypeName = structEl ? "LWPOLYLINE" : "LINE",
+                    IsClosedOutline = structEl && i == 0,
+                    IsDeviceBlock = structEl && i == 1,
+                    IsBlockRef = structEl && i == 1,
+                    Box = new MPlot.AutoFrame.Core.AFRect(cx+ox, cy+oy, cx+ox+step*0.6, cy+oy+step*0.6)
+                });
+            }
         }
     }
 }
