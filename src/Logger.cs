@@ -12,6 +12,30 @@ namespace MPlot
         private static readonly object _lock = new object();
         private static string _sessionFile;
         private static bool _disabled;
+        // 新模块可在同步调用范围内临时重定向既有扫描器的诊断输出；默认 null，原打印日志行为不变。
+        [System.ThreadStatic]
+        private static Action<string, string, bool> _scopedSink;
+
+        private sealed class ScopedLog : IDisposable
+        {
+            private readonly Action<string, string, bool> _previous;
+            private bool _disposed;
+            public ScopedLog(Action<string, string, bool> previous) { _previous = previous; }
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _scopedSink = _previous;
+                _disposed = true;
+            }
+        }
+
+        /// <summary>临时隔离可复用扫描器的日志；离开 using 后恢复主打印模块原日志通道。</summary>
+        public static IDisposable BeginScoped(Action<string, string, bool> sink)
+        {
+            Action<string, string, bool> previous = _scopedSink;
+            _scopedSink = sink;
+            return new ScopedLog(previous);
+        }
 
         public static string SessionFile
         {
@@ -41,6 +65,12 @@ namespace MPlot
 
         private static void Write(string level, string msg, bool toConsole)
         {
+            Action<string, string, bool> scoped = _scopedSink;
+            if (scoped != null)
+            {
+                try { scoped(level, msg, toConsole); } catch { }
+                return;
+            }
             if (_disabled) return;
             try
             {

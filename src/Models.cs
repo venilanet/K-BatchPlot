@@ -639,6 +639,8 @@ namespace MPlot
         public bool HideSystemPrinters { get; set; }
         /// <summary>配置版本号：用于一次性迁移。</summary>
         public int ConfigVersion { get; set; }
+        /// <summary>自动编排模块菜单入口开关；命令 KB_AutoArrange 始终保留。</summary>
+        public bool EnableAutoArrange { get; set; }
 
         // ---- 其余设置 ----
         public string OutputDir { get; set; }             // 空 = 当前 DWG 同目录 \PDF输出
@@ -780,6 +782,7 @@ namespace MPlot
             RotateToBestFit = true;
             HideSystemPrinters = true;
             ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 3
+            EnableAutoArrange = true;     // 新模块默认开：只多一个菜单项，不影响既有打印流程
 
             OutputDir = "";
             GhostscriptPath = "";

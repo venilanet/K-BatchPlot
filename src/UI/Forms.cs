@@ -538,7 +538,7 @@ namespace MPlot
         private readonly NumericUpDown _ox, _oy, _num, _den;
         // ---- 高级：输出 / 合并 / 目录 / 命名 ----
         private readonly TextBox _gs, _csv, _prefix, _date;
-        private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc;
+        private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc, _autoArrange;
         private readonly ComboBox _mergeMode, _sort;
         private readonly NumericUpDown _textH;
 
@@ -610,6 +610,7 @@ namespace MPlot
             _table = Ui.C("在当前 DWG 内生成 CAD 原生 TABLE 目录", c.CatalogTable);
             _askPt = Ui.C("生成 TABLE 时询问插入点", c.TableAskForInsertPoint);
             _desc = Ui.C("目录降序", c.SortDescending);
+            _autoArrange = Ui.C("启用自动编排模块（仅控制菜单入口；命令 KB_AutoArrange 仍可用）", c.EnableAutoArrange);
             _textH = Ui.N(c.TableTextHeightMm, 1, 50, 1);
             _mergeMode = Ui.D(new[] { "GS 优先（失败切内置合并）", "内置合并优先（零依赖，推荐）", "只用 Ghostscript" },
                               280, (int)c.MergeMode);
@@ -661,6 +662,9 @@ namespace MPlot
             af.Controls.Add(Ui.Row(Ui.L("排序方式", lw), _sort, _desc));
             af.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
             af.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
+            af.Controls.Add(Ui.L("── 新增模块 ──"));
+            af.Controls.Add(Ui.Row(_autoArrange));
+            af.Controls.Add(Ui.L("自动编排使用独立窗口和日志；关闭此项会隐藏菜单入口，不改动批量打印功能。", 0, 600));
             af.Controls.Add(Ui.L("── 命名 ──"));
             af.Controls.Add(Ui.Row(Ui.L("项目前缀 P", lw), _prefix, Ui.L("日期格式 D"), _date));
             af.Controls.Add(Ui.L("── 辅助 ──"));
@@ -734,6 +738,7 @@ namespace MPlot
         private void Save()
         {
             GlobalConfig c = GlobalConfig.Current;
+            bool autoArrangeWasEnabled = c.EnableAutoArrange;
             // 保存前的快照：落盘失败时用它把内存回滚，保证「内存 = 磁盘」。
             string before = "";
             try { before = MiniJson.Stringify(c); } catch { }
@@ -747,6 +752,7 @@ namespace MPlot
             c.OutputDir = _out.Text.Trim();
             c.MergedFileName = _merged.Text.Trim();
             c.MergePdf = _merge.Checked;
+            c.EnableAutoArrange = _autoArrange.Checked;
             c.WindowMarginMm = (double)_margin.Value;
 
             c.PlotDevice = _dev.Text; c.StyleSheet = _ctb.Text;
@@ -781,6 +787,11 @@ namespace MPlot
                 return;
             }
             PaperMatcher.InvalidateCache();
+            if (autoArrangeWasEnabled != c.EnableAutoArrange)
+            {
+                try { MenuBuilder.RebuildMenu(); }
+                catch (System.Exception menuError) { MPlot.AutoArrange.AutoArrangeLog.Error("切换菜单入口失败；打印设置已保存", menuError); }
+            }
             string msg = "打印设置已保存";
             if (clamped.Count > 0)
                 msg += "\r\n\r\n以下下拉项的值不在可选范围内，已按默认值保存：\r\n· " + string.Join("\r\n· ", clamped.ToArray());

@@ -92,6 +92,7 @@
     <Compile Include="FrameScanner.cs" />
     <Compile Include="SheetOrderOverlay.cs" />
     <Compile Include="VectorDigit.cs" />
+    <Compile Include="AutoArrange\AutoArrange.cs" />
     <Compile Include="BlockPicker.cs" />
     <Compile Include="Naming.cs" />
     <Compile Include="Plotter.cs" />

@@ -14,8 +14,8 @@ namespace MPlot
     }
 
     /// <summary>
-    /// 顶部菜单栏「K-批量打印」，★ 第三批只留三项：
-    ///   批打 PDF / 打印设置 / 一键卸载…。不加分隔符、不加图标。
+    /// 顶部菜单栏「K-批量打印」：既有批打 / 图框库 / 设置 / 卸载入口保持；
+    /// 自动编排菜单项受单独配置开关控制，关闭时既有菜单结构不变。
     ///
     /// 旧版是「批打到文件 (通用型) / 批打到文件 (图框型) / 打印设置 / 一键卸载」四项，
     /// 第一次用的人得先做选择题（我该点哪个？），与「最简单、最直观」的最高原则冲突。
@@ -33,13 +33,22 @@ namespace MPlot
     {
         public const string MenuTitle = "K-批量打印";
 
-        public static readonly MenuItemDef[] Items = {
-            new MenuItemDef("批打 PDF",   "MP_BATCH"),
-            // ★ 第四轮：图框库原来只藏在清单右键里，用户以为没有这个功能。菜单给常驻入口。
-            new MenuItemDef("图框库",     "MP_LIBRARY"),
-            new MenuItemDef("打印设置",   "MP_PRINTSET"),
-            new MenuItemDef("一键卸载…",  "MP_UNINSTALL")
-        };
+        public static MenuItemDef[] Items
+        {
+            get
+            {
+                List<MenuItemDef> items = new List<MenuItemDef> {
+                    new MenuItemDef("批打 PDF", "MP_BATCH"),
+                    // ★ 第四轮：图框库原来只藏在清单右键里，用户以为没有这个功能。菜单给常驻入口。
+                    new MenuItemDef("图框库", "MP_LIBRARY")
+                };
+                try { if (GlobalConfig.Current.EnableAutoArrange) items.Add(new MenuItemDef("自动编排", "KB_AutoArrange")); }
+                catch { /* 配置异常时只隐藏新增菜单，不影响既有菜单。 */ }
+                items.Add(new MenuItemDef("打印设置", "MP_PRINTSET"));
+                items.Add(new MenuItemDef("一键卸载…", "MP_UNINSTALL"));
+                return items.ToArray();
+            }
+        }
 
         /// <summary>菜单上不显示、但仍然可用的命令（清单「高级」入口 / 命令行）。</summary>
         public static readonly MenuItemDef[] HiddenCommands = {

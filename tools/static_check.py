@@ -399,12 +399,11 @@ def check_win7():
     return checks, issues
 
 
-# ★ 第三批：菜单只留三项「批打 PDF / 打印设置 / 一键卸载…」，名称与顺序逐字一致。
+# ★ 第三批：基础菜单名称与顺序逐字一致；第十八轮起「自动编排」按配置开关可选显示。
 #   旧的「批打到文件 (通用型) / (图框型)」两个入口会让第一次用的人先做选择题，
 #   与「最简单、最直观」的最高原则冲突；这两个命令仍保留，只是不占菜单位。
-MENU_EXPECT = [
-    "批打 PDF", "图框库", "打印设置", "一键卸载…",
-]
+MENU_BASE_EXPECT = ["批打 PDF", "图框库", "打印设置", "一键卸载…"]
+MENU_OPTIONAL = ("自动编排", "KB_AutoArrange")
 # 用户明确不要的入口：既不能出现在菜单，也不能注册成 CAD 命令
 MENU_REMOVED = [
     "MP_SINGLE", "MP_PAPER_NEW", "MP_PAPER_OLD", "MP_MISCSET",
@@ -432,24 +431,42 @@ def check_behavior(raw_map):
     # ★ 第三批：只取菜单上真正显示的那一组（Items）；HiddenCommands 是「不在菜单上、命令行仍可用」
     #   的命令（MP_FRAME / MP_GENERAL / MP_MENU），不能算进菜单项。
     items_block = ""
-    m_items = re.search(r'MenuItemDef\[\]\s+Items\s*=\s*\{(.*?)\};', mb, re.S)
+    m_items = re.search(r'public static MenuItemDef\[\]\s+Items\s*\{(.*?)\n        \}', mb, re.S)
     if m_items:
         items_block = m_items.group(1)
-    pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Z0-9_]+)"\s*\)', items_block)
+    pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Za-z0-9_]+)"\s*\)', items_block)
     labels, cmds = [p[0] for p in pairs], [p[1] for p in pairs]
-    if labels != MENU_EXPECT:
-        issues.append("菜单 %d 项名称/顺序与需求清单不一致：%s" % (len(MENU_EXPECT), labels))
+    base_labels = [x for x in labels if x != MENU_OPTIONAL[0]]
+    if base_labels != MENU_BASE_EXPECT:
+        issues.append("基础菜单项名称/顺序与需求清单不一致：%s" % base_labels)
+    elif MENU_OPTIONAL not in pairs or "GlobalConfig.Current.EnableAutoArrange" not in items_block:
+        issues.append("自动编排菜单项缺失或未受独立开关控制")
     else:
-        checks.append("菜单 %d 项名称与顺序：逐字一致" % len(MENU_EXPECT))
-    registered = set(re.findall(r'\[CommandMethod\(\s*"([A-Z0-9_]+)"', all_raw))
+        checks.append("基础菜单顺序保持；自动编排入口受独立配置开关控制")
+    registered = set(re.findall(r'\[CommandMethod\(\s*"([A-Za-z0-9_]+)"', all_raw))
     # 菜单项 + 不在菜单上的命令都必须已注册
-    hidden_pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Z0-9_]+)"\s*\)', mb)
+    hidden_pairs = re.findall(r'new MenuItemDef\(\s*"([^"]+)"\s*,\s*"([A-Za-z0-9_]+)"\s*\)', mb)
     all_cmds = [p[1] for p in hidden_pairs]
     notreg = [c for c in all_cmds if c not in registered]
     if notreg:
         issues.append("菜单项调用了未注册命令：%s" % notreg)
     else:
         checks.append("菜单 %d 项 → 命令注册全部命中" % len(cmds))
+    # ★ 第十八轮：自动编排是独立模块，必须守住「不影响既有打印」的边界
+    auto = raw_map.get("AutoArrange/AutoArrange.cs", "")
+    models = raw_map.get("Models.cs", "")
+    logger = raw_map.get("Logger.cs", "")
+    commands = raw_map.get("Commands.cs", "")
+    if '[CommandMethod("KB_AutoArrange")]' not in all_raw:
+        issues.append("KB_AutoArrange 命令行备用入口未注册")
+    if "EnableAutoArrange" not in models or "GlobalConfig.Current.EnableAutoArrange" not in mb:
+        issues.append("自动编排独立开关未同时接入配置和菜单")
+    if "AutoArrangeLog" not in auto or "Logger.BeginScoped" not in auto or "_scopedSink" not in logger:
+        issues.append("自动编排扫描日志没有与原打印日志隔离")
+    if "WriteSnapshot(selected)" not in auto or "tr.Commit()" not in auto or "_owner.LockDocument()" not in auto:
+        issues.append("自动编排写入缺少快照/事务/短周期文档锁安全边界")
+    if "主插件继续可用" not in commands:
+        issues.append("自动编排入口没有独立异常边界，异常可能拖垮主打印插件")
     badreg = [c for c in MENU_REMOVED if c in registered]
     if badreg:
         issues.append("仍注册了用户要求移除的命令：%s" % badreg)
@@ -2853,6 +2870,75 @@ def check_round30():
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
 
+def check_round38():
+    """第十八轮：外部「自动编排 v1」增量接入——写入安全边界与既有功能不回退。"""
+    checks, issues = [], []
+    auto = read("src/AutoArrange/AutoArrange.cs")
+    models = read("src/Models.cs")
+    csproj = read("src/MPlot.csproj")
+    ov = read("src/SheetOrderOverlay.cs")
+    attr = read("src/AttrReader.cs")
+    if not auto:
+        issues.append("第十八轮缺文件：src/AutoArrange/AutoArrange.cs 不存在，菜单点了会报错")
+        return checks, issues
+    code = strip_code(auto)
+
+    # ① 写入前只读拦截 + 活动文档隔离
+    if "IsReadOnlyDocument(_owner)" in auto and "IsOwnerActive()" in auto and "ActiveDocumentChanged" in auto:
+        checks.append("第十八轮：只读图纸拦截 + 活动文档切换隔离，不会跨文档写错图")
+    else:
+        issues.append("第十八轮回退：只读/跨文档校验没了，可能写进错误的图纸")
+
+    # ② 二次确认 + 整份重复图号阻断
+    if "MessageBoxButtons.YesNo" in auto and "resultingNumbers.GroupBy" in auto:
+        checks.append("第十八轮：写入有二次确认，且整份扫描结果重复图号直接阻断")
+    else:
+        issues.append("第十八轮回退：缺二次确认或重复号检查，可能覆盖用户已有编号")
+
+    # ③ 快照先落盘，再单事务写入；异常时不 commit
+    seg = auto[auto.find("private void WriteSelected"):auto.find("private static AttributeReference FindAttribute")] \
+        if "private void WriteSelected" in auto else ""
+    if ("WriteSnapshot(selected)" in seg and "_owner.LockDocument()" in seg
+            and "commitCompleted = true" in seg and "tr.Commit()" in seg
+            and seg.find("WriteSnapshot(selected)") < seg.find("tr.Commit()")):
+        checks.append("第十八轮：先写 JSON 快照再单事务更新，任一步失败整批不提交")
+    else:
+        issues.append("第十八轮回退：快照/事务/失败不提交三者有缺失，无法保证原子性")
+
+    # ④ 只改块属性值，不碰其它图元、不 AppendEntity / Erase
+    if ("number.TextString =" in auto and "title.TextString =" in auto
+            and "AppendEntity" not in code and ".Erase(" not in code):
+        checks.append("第十八轮：写入只改用户映射的 ATTRIB 文本，不建图元、不删实体")
+    else:
+        issues.append("第十八轮回退：写入开始动其它图元/图层，超出 v1 授权范围")
+
+    # ⑤ 日志轮转只删自己的 .log.1，路径固定在 AutoArrange 目录
+    if ('path + ".1"' in auto and "File.Delete(old)" in auto
+            and 'Path.Combine(FrameLibrary.EnsureDir(), "AutoArrange", "auto-arrange.log")' in auto):
+        checks.append("第十八轮：独立日志在 %APPDATA%/MPlot/AutoArrange，轮转只删自己的备份")
+    else:
+        issues.append("第十八轮回退：日志路径或轮转范围变了，可能误删用户文件")
+
+    # ⑥ 默认开启但可关闭：新用户看得到菜单，老用户可关
+    if "EnableAutoArrange = true" in models and "EnableAutoArrange = _autoArrange.Checked" in read("src/UI/Forms.cs"):
+        checks.append("第十八轮：菜单开关默认开、设置窗可关，且开关即时重建菜单")
+    else:
+        issues.append("第十八轮回退：开关没接进配置/设置窗，默认菜单状态不可控")
+
+    # ⑦ 新模块被真正编译进 DLL（不是躺在磁盘上）
+    if "AutoArrange\\AutoArrange.cs" in csproj or "AutoArrange/AutoArrange.cs" in csproj:
+        checks.append("第十八轮：新模块已列入 csproj，真编译会把它打进 MPlot.dll")
+    else:
+        issues.append("第十八轮回退：新模块没进 csproj，代码在磁盘上但 DLL 里没有")
+
+    # ⑧ 已真机确认的既有功能一律不许被顺手改掉
+    if ("tm.AddTransient(sd," in ov and "center.X - inkW * 0.5" in ov
+            and "TextProps(en.GetType()" in attr and "BeginTextCache(pickDb, textScope)" in read("src/UI/FrameLibraryForm.cs")):
+        checks.append("第十八轮：红色矢量序号 / 字宽实测 / 点取范围缓存全部保持原样")
+    else:
+        issues.append("第十八轮回退：自动编排接入改动了已真机确认的显示或提速路径")
+    return checks, issues
+
 def check_round37():
     """第十七轮：录入图框点取图号/图名的交互卡顿（反射缓存 + 图框范围文字缓存）。"""
     checks, issues = [], []
@@ -3614,6 +3700,13 @@ def main():
     for i in r31_issues:
         print("  [X] " + i)
 
+    print("\n--- 第三十八轮防回退自检（第十八轮：自动编排接入安全边界）---")
+    r38_checks, r38_issues = check_round38()
+    for c in r38_checks:
+        print("  " + c)
+    for i in r38_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十七轮防回退自检（第十七轮：图号/图名点取提速）---")
     r37_checks, r37_issues = check_round37()
     for c in r37_checks:
@@ -3656,7 +3749,7 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or st_issues)
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

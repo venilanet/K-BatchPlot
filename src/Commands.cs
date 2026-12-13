@@ -1098,6 +1098,20 @@ namespace MPlot
             catch (Exception ex) { Logger.Error("打印设置窗口失败", ex); }
         }
 
+        // ================================================================ 新增：自动编排（独立异常边界，备用命令入口）
+        [CommandMethod("KB_AutoArrange")]
+        public static void AutoArrange()
+        {
+            try { MPlot.AutoArrange.AutoArrangeCommands.Open(); }
+            catch (Exception ex)
+            {
+                MPlot.AutoArrange.AutoArrangeLog.Error("自动编排入口失败；主插件继续可用", ex);
+                try { MessageBox.Show("自动编排模块暂不可用；批量打印功能仍可继续使用。\r\n" + ex.Message,
+                    "K-BatchPlot 自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch { }
+            }
+        }
+
         // ================================================================ 附：重建菜单
         [CommandMethod("MP_MENU")]
         public static void RebuildMenu()
