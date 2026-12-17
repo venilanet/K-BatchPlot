@@ -671,6 +671,9 @@ namespace MPlot
                         // ★ 第五轮：先收集候选，再统一过滤 + 去重；不再「选一个画一个编号」。
                         List<Extents2d> candidates = new List<Extents2d>();
                         List<ObjectId> candidateIds = new List<ObjectId>();
+                        // ★ v4.0.23：单次选择内共享块定义包围盒缓存（只活在本事务里，不跨命令）。
+                        //   同一图框块/设备块在框选里出现 N 次，块定义只遍历 1 次；图框库或块定义被改后下次选择重新算。
+                        Dictionary<ObjectId, Extents3d> defCache = new Dictionary<ObjectId, Extents3d>();
                         using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
                         {
                             foreach (SelectedObject so in psr.Value)
@@ -694,7 +697,7 @@ namespace MPlot
                                         bool known = cfgEntry != null;
 
                                         Extents3d? bexOpt = null;
-                                        AcadUtil.FrameExtentsInfo fex = AcadUtil.FrameExtentsEx(br, tr, null);
+                                        AcadUtil.FrameExtentsInfo fex = AcadUtil.FrameExtentsEx(br, tr, defCache);
                                         if (fex != null)
                                         {
                                             Extents3d fx = fex.Extents;
@@ -932,6 +935,12 @@ namespace MPlot
         private static void RunFrameScanAndConfirmOnce(FrameLibrary lib, bool askRegions, out bool reselect)
         {
             reselect = false;
+            // ★ v4.0.23：框选/扫描阶段的 Info/Verbose 日志也进内存缓冲（v4.0.17 只缓冲了导出阶段）。
+            //   旧版每个被忽略块都同步 File.AppendAllText（开→写→关），选择阶段块多时明显卡手；
+            //   现在整个「框选→扫描→画编号→开清单」阶段进缓冲，结束/异常统一刷盘，绝不丢日志。
+            Logger.BeginBuffered();
+            try
+            {
             // ★ 第四轮：分段计时。用户问「框选后卡是选择慢还是扫描慢」——不再猜，命令行直接给毫秒数。
             System.Diagnostics.Stopwatch swAll = System.Diagnostics.Stopwatch.StartNew();
             long selectMs = 0;
@@ -1110,6 +1119,11 @@ namespace MPlot
                     SheetOrderOverlay.Clear();
                     AcadUtil.ClearHighlight();
                 }
+            }
+            }
+            finally
+            {
+                Logger.Flush();   // ★ v4.0.23：刷出框选/扫描阶段缓冲的日志
             }
         }
 

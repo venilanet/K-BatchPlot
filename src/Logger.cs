@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
@@ -16,6 +16,9 @@ namespace MPlot
         //   避免每张打印写多条日志、每条都 File.AppendAllText（开→写→关）造成的同步磁盘 IO 卡顿。
         private static readonly StringBuilder _buffer = new StringBuilder();
         private static bool _buffered;
+        // ★ v4.0.23：支持嵌套缓冲。框选/扫描阶段与导出阶段各自 Begin/Flush，
+        //   内层 Flush 只减计数，最外层才真正刷盘，避免内层提前把外层日志刷掉或把缓冲关掉。
+        private static int _bufferDepth;
         // 新模块可在同步调用范围内临时重定向既有扫描器的诊断输出；默认 null，原打印日志行为不变。
         [System.ThreadStatic]
         private static Action<string, string, bool> _scopedSink;
@@ -57,13 +60,18 @@ namespace MPlot
 
         public static void ResetSession() { _sessionFile = null; }
 
-        /// <summary>★ v4.0.17：开启日志缓冲（批打开始时调用）；Info/Verbose 进内存，Warn/Error 仍即时落盘。</summary>
-        public static void BeginBuffered() { lock (_lock) { _buffered = true; } }
-        /// <summary>★ v4.0.17：刷出缓冲日志并关闭缓冲（批打结束/异常时调用）。</summary>
+        /// <summary>★ v4.0.17：开启日志缓冲（批打/框选扫描开始时调用）；Info/Verbose 进内存，Warn/Error 仍即时落盘。</summary>
+        public static void BeginBuffered()
+        {
+            lock (_lock) { _buffered = true; _bufferDepth++; }
+        }
+        /// <summary>★ v4.0.17：刷出缓冲日志并关闭缓冲（批打/框选扫描结束或异常时调用）。</summary>
         public static void Flush()
         {
             lock (_lock)
             {
+                if (_bufferDepth > 0) _bufferDepth--;
+                if (_bufferDepth > 0) return;   // 外层还开着，等最外层统一刷
                 _buffered = false;
                 if (_buffer.Length == 0) return;
                 try { File.AppendAllText(SessionFile, _buffer.ToString(), new UTF8Encoding(false)); }

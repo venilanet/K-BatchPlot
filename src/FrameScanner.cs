@@ -231,6 +231,15 @@ namespace MPlot
         /// <summary>构建一张图框的几何上下文（Scan / 点选 / 录入共用）。</summary>
         public static FrameGeom BuildGeom(BlockReference br, Transaction tr, Extents2d wcs)
         {
+            return BuildGeom(br, tr, wcs, null);
+        }
+
+        /// <summary>★ v4.0.23：带单次扫描内块定义包围盒缓存的版本。
+        /// 同一张图框在 FrameExtentsEx 里刚算过定义包围盒，这里直接复用，不再二次遍历块定义；
+        /// 缓存只挂在单次扫描上下文（或单次选择事务）里，绝不跨命令，块定义修改后下次重新算。</summary>
+        public static FrameGeom BuildGeom(BlockReference br, Transaction tr, Extents2d wcs,
+                                          Dictionary<ObjectId, Extents3d> defCache)
+        {
             FrameGeom g = new FrameGeom();
             g.Wcs = wcs;
             g.LocalBox = new Extents3d(new Point3d(0, 0, 0), new Point3d(1, 1, 0));
@@ -248,6 +257,12 @@ namespace MPlot
                 ObjectId defId = AcadUtil.EvaluatedDefinitionId(br);
                 if (!defId.IsNull)
                 {
+                    Extents3d cached;
+                    if (defCache != null && defCache.TryGetValue(defId, out cached))
+                    {
+                        g.LocalBox = cached;
+                        return g;
+                    }
                     BlockTableRecord def = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
                     if (def != null)
                     {
@@ -266,7 +281,11 @@ namespace MPlot
                             maxX = Math.Max(maxX, v.MaxPoint.X); maxY = Math.Max(maxY, v.MaxPoint.Y);
                             any = true;
                         }
-                        if (any) g.LocalBox = new Extents3d(new Point3d(minX, minY, 0), new Point3d(maxX, maxY, 0));
+                        if (any)
+                        {
+                            g.LocalBox = new Extents3d(new Point3d(minX, minY, 0), new Point3d(maxX, maxY, 0));
+                            if (defCache != null) defCache[defId] = g.LocalBox;
+                        }
                     }
                 }
             }
@@ -571,7 +590,8 @@ namespace MPlot
             double hMm = (y1 - y0) * ctx.MmPerUnit;
 
             // 几何上下文：锚点/区域换算必须走块局部坐标 + BlockTransform（P0-6）
-            FrameGeom geom = BuildGeom(br, ctx.Tr, wcs);
+            // ★ v4.0.23：复用本批扫描的块定义缓存，同一块定义不再二次遍历
+            FrameGeom geom = BuildGeom(br, ctx.Tr, wcs, ctx.DefCache);
 
             // 每张图单独一份配置：纸张按「插入比例还原后的尺寸」自动识别，锚点按本批学习结果补齐。
             // 库内原条目不动；同一块名不同可见性/不同比例时，各张按各自还原尺寸出纸。
@@ -584,6 +604,9 @@ namespace MPlot
             double lhMm = (geom.LocalBox.MaxPoint.Y - geom.LocalBox.MinPoint.Y) * ctx.MmPerUnit;
             double cw = lwMm > 0 ? lwMm * sc.X : wMm / sc.X;
             double ch = lhMm > 0 ? lhMm * sc.Y : hMm / sc.Y;
+            // ★ v4.0.23：未录入块在「猜纸张 / 读属性文字」之前就判像不像图框。
+            //   旧实现排在读属性之后：设备块/家具块也要把属性、标题栏文字全扫一遍才被丢掉。
+            if (unknownFrame && !LooksLikeFrame(name, cw, ch)) return;
             // ★ v4.0.8：库纸张与「还原后的块定义纸面尺寸」比（旧实现拿含插入缩放的 cw/ch 去比 841×594，
             //   1:100 图框每次都被判不一致而重猜）。幅面名仅标签，容差 <2%（单边≤3mm）。
             double baseW = sc.X > 0 ? cw / sc.X : cw;
@@ -603,8 +626,7 @@ namespace MPlot
                 if (g != null && (!g.IsCustom || fc.Paper == null || saneCustom)) { fc.Paper = g; paperAuto = true; }
                 // 猜不到标准幅面时保留库纸张；真正出纸尺寸由 PrintSizing 按实测外框算，不受标签影响。
             }
-            // ★ 第三批：未录入块必须「像图框」才收，否则图纸里的设备块 / 家具块会全涌进清单。
-            if (unknownFrame && !LooksLikeFrame(name, cw, ch)) return;
+            // （未录入块的「像不像图框」判定已提前到 cw/ch 之后，读属性之前）
             bool dnAnchorManual = f.HasDnAnchor, ttAnchorManual = f.HasTtAnchor;
             // ★ 学习键加布局 + 纸张 + 方向 + 动态状态：旧实现只按块名记第一张，
             //   第一张错就带偏整批（审计 P1）。本批学到的锚点一律按局部坐标存（AnchorSpace=1）。

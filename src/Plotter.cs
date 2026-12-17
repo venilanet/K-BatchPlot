@@ -300,6 +300,11 @@ namespace MPlot
             bool plotBegun = false, docBegun = false, pageBegun = false;
             PlotEngine pe = null;
             PlotProgressDialog ppd = null;
+            // ★ v4.0.23：单张打印分段计时（只观测不改流程）：等引擎 / 页面设置 / 绘图 / 落盘校验。
+            //   真机日志给出每段毫秒数，用来判断「每张固定开销」到底花在哪，再决定后续优化。
+            System.Diagnostics.Stopwatch swSheet = System.Diagnostics.Stopwatch.StartNew();
+            System.Diagnostics.Stopwatch swPhase = System.Diagnostics.Stopwatch.StartNew();
+            long tWaitMs = 0, tSetupMs = 0, tPlotMs = 0, tFileMs = 0;
 
             try
             {
@@ -317,6 +322,8 @@ namespace MPlot
                     Logger.Warn("打印引擎等待超时：" + st + "（已泵消息 2.5 秒仍未释放）");
                     return false;
                 }
+                tWaitMs = swPhase.ElapsedMilliseconds;
+                swPhase.Restart();
 
                 ObjectId layoutId = req.LayoutId;
                 if (layoutId.IsNull)
@@ -445,6 +452,8 @@ namespace MPlot
                         }
                         catch { /* 回读只作诊断，绝不因诊断失败影响打印 */ }
 
+                        tSetupMs = swPhase.ElapsedMilliseconds;
+                        swPhase.Restart();
                         pe = PlotFactory.CreatePublishEngine();
                         ppd = new PlotProgressDialog(false, 1, req.ShowProgress);
                         ppd.IsVisible = req.ShowProgress;
@@ -476,6 +485,8 @@ namespace MPlot
                         ppd.OnEndPlot();
                         pe.EndPlot(null);
                         plotBegun = false;
+                        tPlotMs = swPhase.ElapsedMilliseconds;
+                        swPhase.Restart();
                     }
                     tr.Commit();
                 }
@@ -505,11 +516,17 @@ namespace MPlot
                 {
                     producedPath = "(纸张)";
                 }
+                tFileMs = swPhase.ElapsedMilliseconds;
+                Logger.Verbose("[计时] 单张打印 " + req.OutputStem + "：等引擎 " + tWaitMs + "ms，页面设置 "
+                    + tSetupMs + "ms，绘图 " + tPlotMs + "ms，落盘校验 " + tFileMs + "ms，合计 "
+                    + swSheet.ElapsedMilliseconds + "ms");
                 return true;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
+                Logger.Verbose("[计时] 单张打印失败 " + (req.OutputStem ?? "") + "：" + ex.Message
+                    + "（等引擎 " + tWaitMs + "ms，已耗时 " + swSheet.ElapsedMilliseconds + "ms）");
                 Logger.Error("打印失败：" + req.OutputStem, ex);
                 return false;
             }

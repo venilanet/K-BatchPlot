@@ -160,20 +160,32 @@ namespace MPlot
                 ObjectId defId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
                 if (!defId.IsNull)
                 {
-                    BlockTableRecord def = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
-                    if (def != null && def.HasAttributeDefinitions)
+                    // ★ v4.0.23：同一次扫描里同一块定义只遍历一次属性定义（模板按定义 Id 缓存，
+                    //   BeginTextCache/EndTextCache 清空，绝不跨命令，定义被改后下次重新读）。
+                    List<AttrInfo> defAttrs = null;
+                    bool hit = _textCacheArmed && _attrDefCache != null
+                               && _attrDefCache.TryGetValue(defId, out defAttrs);
+                    if (!hit)
                     {
-                        foreach (ObjectId id in def)
+                        BlockTableRecord def = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
+                        defAttrs = ReadAttributeDefinitions(def, tr);
+                        if (_textCacheArmed)
                         {
-                            AttributeDefinition ad = tr.GetObject(id, OpenMode.ForRead) as AttributeDefinition;
-                            if (ad == null) continue;
-                            string tag = ad.Tag ?? "";
+                            if (_attrDefCache == null) _attrDefCache = new Dictionary<ObjectId, List<AttrInfo>>();
+                            _attrDefCache[defId] = defAttrs;
+                        }
+                    }
+                    if (defAttrs != null)
+                    {
+                        foreach (AttrInfo da in defAttrs)
+                        {
+                            string tag = da.Tag ?? "";
                             if (list.Any(a => string.Equals(a.Tag, tag, StringComparison.OrdinalIgnoreCase))) continue;
                             list.Add(new AttrInfo
                             {
                                 Tag = tag,
-                                Value = CleanText(ad.TextString),
-                                Position = ad.Position,
+                                Value = da.Value,
+                                Position = da.Position,
                                 FromDefinition = true
                             });
                         }
@@ -182,6 +194,26 @@ namespace MPlot
             }
             catch (Exception ex) { Logger.Verbose("读取块属性定义失败：" + ex.Message); }
             return DedupeAttributes(list, frameWcs);
+        }
+
+        /// <summary>★ v4.0.23：读一个块定义里的属性定义模板（Tag / 默认值 / 定义内坐标）。</summary>
+        private static List<AttrInfo> ReadAttributeDefinitions(BlockTableRecord def, Transaction tr)
+        {
+            List<AttrInfo> defs = new List<AttrInfo>();
+            if (def == null || !def.HasAttributeDefinitions) return defs;
+            foreach (ObjectId id in def)
+            {
+                AttributeDefinition ad = tr.GetObject(id, OpenMode.ForRead) as AttributeDefinition;
+                if (ad == null) continue;
+                defs.Add(new AttrInfo
+                {
+                    Tag = ad.Tag ?? "",
+                    Value = CleanText(ad.TextString),
+                    Position = ad.Position,
+                    FromDefinition = true
+                });
+            }
+            return defs;
         }
 
         /// <summary>
@@ -818,6 +850,8 @@ namespace MPlot
         // ★ P0-6：缓存按「空间」建——旧实现模型空间 + 全部布局一起扫，
         //   模型里的图框会读到布局里同坐标的无关文字（图号张冠李戴）。
         private static List<Tuple<string, Point3d>> _textCache;
+        // ★ v4.0.23：单次扫描内「块定义属性定义模板」缓存（按定义 ObjectId），只活在 Begin/EndTextCache 之间。
+        private static Dictionary<ObjectId, List<AttrInfo>> _attrDefCache;
         private static Database _textCacheDb;
         private static ObjectId _textCacheSpace = ObjectId.Null;
         private static bool _textCacheArmed;
@@ -848,6 +882,7 @@ namespace MPlot
         public static void BeginTextCache(Database db, IList<Extents2d> regions = null)
         {
             _textCache = null;
+            _attrDefCache = null;   // ★ v4.0.23：每轮扫描重新缓存属性定义模板
             _truncWarned = false;   // 每轮扫描重新计一次截断告警
             _textCacheDb = db;
             _textCacheSpace = ObjectId.Null;
@@ -879,6 +914,7 @@ namespace MPlot
         public static void EndTextCache()
         {
             _textCache = null;
+            _attrDefCache = null;
             _textCacheDb = null;
             _textCacheSpace = ObjectId.Null;
             _textCacheArmed = false;

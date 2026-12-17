@@ -4348,7 +4348,7 @@ def check_round56():
         issues.append("点选外框① 回退：又用裸调 GeometricExtents，天正/动态块抛 eInvalidExtents 被静默忽略")
 
     # ② 改用和扫描同一套稳健取法 FrameExtentsEx
-    if "AcadUtil.FrameExtentsEx(br, tr, null)" in cm_code:
+    if "AcadUtil.FrameExtentsEx(br, tr, defCache)" in cm_code:
         checks.append("点选外框②：改用 FrameExtentsEx（块定义几何×变换 + 参照兜底）")
     else:
         issues.append("点选外框② 回退：点选没用 FrameExtentsEx，与扫描入口逻辑不一致")
@@ -4697,12 +4697,12 @@ def check_round62():
     # ⑦ 清单：三组数值 tooltip、标签不一致标橙、手改纸张标记、自定义尺寸改写入口
     if ("private static string PaperTip(SheetItem s)" in form
             and "识别幅面" in form and "实测还原" in form and "将出纸张" in form
-            and "row.Cells[C_PAPER].ToolTipText = PaperTip(s)" in form):
+            and "row.Cells[C_PAPER].ToolTipText = PaperTip(s, szPaper)" in form):
         checks.append("v4.0.8⑮：清单纸张格 tooltip 三组数值（识别幅面/实测还原/将出纸张）")
     else:
         issues.append("v4.0.8⑮ 回退：清单看不到识别/实测/将出三组尺寸")
 
-    if ("if (PrintSizing.LabelMismatch(s, _cfg))" in form
+    if ("if (PrintSizing.LabelMismatch(s, _cfg, szCfg))" in form
             and "DarkOrange" in form
             and "s.PaperManualOverride = true" in form
             and "s.ManualScale = false;" in form):
@@ -4824,7 +4824,7 @@ def check_round63():
             and "Ui.StartInteraction(this)" in fb and "AcadUtil.PickPointEx(" in fb
             and "if (cancelled)" in fb and "未绘制、未写 CSV，清单保留" in fb
             and "Catalog.DrawCatalog(_items, topLeft, _cfg, out err)" in fb
-            and "SyncRow(i);" in fb and "RenumberIndex();" in fb):
+            and "SyncAllRows();" in fb and "RenumberIndex();" in fb):
         checks.append("v4.0.9⑨：清单「生成目录」= 提交编辑/重编序号 → 目录设置 → 点左上角（Esc 不生成不写 CSV 清单保留）→ 直线文字 + CSV")
     else:
         issues.append("v4.0.9⑨ 回退：清单生成目录链路缺项（设置/取消不残留/清单联动）")
@@ -4932,8 +4932,8 @@ def check_round65():
     else:
         issues.append("v4.0.11⑤ 回退：预检未报「比例待校准」")
 
-    if ('if (psz.Valid && psz.ScaleNeedsCheck) return "待校准";' in form
-            and "denNeedsCheck = pszDen.Valid && pszDen.ScaleNeedsCheck;" in form
+    if ('if (psz != null && psz.Valid && psz.ScaleNeedsCheck) return "待校准";' in form
+            and "denNeedsCheck = szCfg != null && szCfg.Valid && szCfg.ScaleNeedsCheck;" in form
             and "row.Cells[C_DEN].Style.ForeColor = Color.DarkOrange;" in form
             and "比例待校准" in form and "unverified.Count > 0" in form):
         checks.append("v4.0.11⑥：清单比例列校验不过显示「待校准」并标橙，导出前汇总提示确认（可取消回清单）")
@@ -4959,7 +4959,7 @@ def check_round65():
     else:
         issues.append("v4.0.11⑨ 回退：自测第24组覆盖不全")
 
-    if ('public const string Version = "4.0.22";' in ver or 'public const string Version = "4.0.14";' in ver
+    if ('public const string Version = "4.0.23";' in ver or 'public const string Version = "4.0.14";' in ver
             or 'public const string Version = "4.0.12";' in ver):
         checks.append("v4.0.11⑩：版本号已升（当前 4.0.17，含 v4.0.11 改动）")
     else:
@@ -5115,11 +5115,11 @@ def check_round66():
     else:
         issues.append("v4.0.12⑮ 回退：自测第25组覆盖不全")
 
-    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
+    if ('public const string Version = "4.0.23";' in ver and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
         checks.append("v4.0.12⑯：版本号已升级并同步 Version.cs / AssemblyInfo / PackageContents（当前 4.0.17）")
     else:
-        issues.append("v4.0.12⑯ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.12⑯ 回退：版本号未同步 4.0.23")
     return checks, issues
 
 
@@ -5289,11 +5289,11 @@ def check_round67():
         checks.append("v4.0.13⑭：selftest 第26组覆盖字体查找顺序/占位不算缺失/外部参照跳过/去重导出/冲突不覆盖/清单内容")
     else:
         issues.append("v4.0.13⑭ 回退：selftest 第26组或编译文件清单缺失")
-    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.13⑮：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    if ('public const string Version = "4.0.23";' in ver and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.13⑮：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.13⑮ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.13⑮ 回退：版本号未同步 4.0.23")
     return checks, issues
 
 
@@ -5386,11 +5386,11 @@ def check_round68():
         checks.append("v4.0.14⑥：selftest 第27组覆盖自动打开策略/缺 TAG 兜底开关/字体候选列表")
     else:
         issues.append("v4.0.14⑥ 回退：selftest 第27组覆盖不全")
-    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.14⑦：版本号已同步 4.0.22")
+    if ('public const string Version = "4.0.23";' in ver and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.14⑦：版本号已同步 4.0.23")
     else:
-        issues.append("v4.0.14⑦ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.14⑦ 回退：版本号未同步 4.0.23")
     return checks, issues
 
 
@@ -5470,11 +5470,11 @@ def check_round69():
         checks.append("v4.0.15⑤：selftest 第28组覆盖默认不打开/单项替换/写入根因")
     else:
         issues.append("v4.0.15⑤ 回退：selftest 第28组覆盖不全")
-    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.15⑥：版本号已同步 4.0.22")
+    if ('public const string Version = "4.0.23";' in ver and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.15⑥：版本号已同步 4.0.23")
     else:
-        issues.append("v4.0.15⑥ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.15⑥ 回退：版本号未同步 4.0.23")
     return checks, issues
 
 
@@ -5519,12 +5519,12 @@ def check_round70():
         issues.append("v4.0.16② 回退：字体单项替换仍被「无缺失无需替换」拦住，或外部参照保护丢失")
 
     # ③ 版本号 4.0.16 三处同步
-    if ('public const string Version = "4.0.22";' in ver
-            and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
-        checks.append("v4.0.16③：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
+        checks.append("v4.0.16③：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.16③ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.16③ 回退：版本号未同步 4.0.23")
 
     # ---------------------------------------------------------------- 第七十轮 v4.0.17
     # ① 非块图框单行文字兜底：FrameWritePolicy.PureTextAllowed 新增 + BuildPlan 不再因 BlockId.IsNull 硬跳过
@@ -5583,31 +5583,31 @@ def check_round70():
     else:
         issues.append("v4.0.18① 回退：空标题栏格读不到文字时未记录锚点落点，兜底文字仍会掉到图框角落")
 
-    # ② 版本号 4.0.22 三处同步
-    if ('public const string Version = "4.0.22";' in ver
-            and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
-        checks.append("v4.0.22②：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    # ② 版本号 4.0.23 三处同步
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
+        checks.append("v4.0.23②：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.22② 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.23② 回退：版本号未同步 4.0.23")
 
 
-    # ---------------------------------------------------------------- 第七十二轮 v4.0.22
+    # ---------------------------------------------------------------- 第七十二轮 v4.0.23
     # ① 兜底单行文字字高按「纸面 4mm × 出图比例」换算（1:100 A2 → 400），不再固定 2.5~5mm 上限
     if ("public double FrameShortSideUnits { get; set; }" in fw
             and "Math.Max(2.5, Math.Min(5.0" not in fw
             and "e.FrameShortSideUnits = (wcsW > 1 && wcsH > 1) ? Math.Min(wcsW, wcsH) : 0;" in fb
             and "FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw
             and "FrameShortSideUnits, r.FrameScaleDen, out nbTextErr" in fw):
-        checks.append("v4.0.22①：单行文字字高 = 4mm(纸面) × (图纸单位短边/纸面短边=出图比例)——1:100 A2 → 400，其它纸张/比例等比自适应")
+        checks.append("v4.0.23①：单行文字字高 = 4mm(纸面) × (图纸单位短边/纸面短边=出图比例)——1:100 A2 → 400，其它纸张/比例等比自适应")
     else:
-        issues.append("v4.0.22① 回退：兜底单行文字字高仍固定 2.5~5mm 或未传图纸单位短边，1:100 图框里文字小到看不见")
+        issues.append("v4.0.23① 回退：兜底单行文字字高仍固定 2.5~5mm 或未传图纸单位短边，1:100 图框里文字小到看不见")
 
     return checks, issues
 
 
 def check_round73():
-    """v4.0.22：字高按每张图自己的出图比例自动反推（不只 1:100 写死）；
+    """v4.0.23：字高按每张图自己的出图比例自动反推（不只 1:100 写死）；
     图名与图号写入链路对称复查（扫描落点/写入判定/单行文字兜底/图名属性回写）。"""
     checks, issues = [], []
 
@@ -5630,9 +5630,9 @@ def check_round73():
             and "e.FrameScaleDen = (scaleDen > 0 && !double.IsNaN(scaleDen)" in fb
             and "r.TitlePos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw
             and "r.DrawNoPos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw):
-        checks.append("v4.0.22①：单行文字字高按每张图自己的比例分母自动反推（4mm×比例：1:50→200/1:100→400/1:200→800），与比例列/打印同源")
+        checks.append("v4.0.23①：单行文字字高按每张图自己的比例分母自动反推（4mm×比例：1:50→200/1:100→400/1:200→800），与比例列/打印同源")
     else:
-        issues.append("v4.0.22① 回退：字高未按每张图比例分母自动反推，仍用单一比值或写死 400")
+        issues.append("v4.0.23① 回退：字高未按每张图比例分母自动反推，仍用单一比值或写死 400")
 
     # ② 图名写入链路与图号对称：扫描落点兜底、学习锚点、BuildPlan 判定、Commit 写入/回读
     if ("!meta.TitlePos.HasValue && fc.HasTtAnchor" in fs
@@ -5643,24 +5643,24 @@ def check_round73():
             and "ttAttr.TextString = r.NewTitle;" in fw
             and "r.NewTitle, false," in fw
             and "r.TitlePos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out nbTextErr" in fw):
-        checks.append("v4.0.22②：图名与图号写入链路对称（锚点落点兜底/学习/TitleAsText 判定/属性回写/非块单行文字兜底都在）")
+        checks.append("v4.0.23②：图名与图号写入链路对称（锚点落点兜底/学习/TitleAsText 判定/属性回写/非块单行文字兜底都在）")
     else:
-        issues.append("v4.0.22② 回退：图名写入链路缺项，可能与图号行为不一致")
+        issues.append("v4.0.23② 回退：图名写入链路缺项，可能与图号行为不一致")
 
-    # ③ 版本号 4.0.22 三处同步
+    # ③ 版本号 4.0.23 三处同步
     pkg = open(os.path.join(ROOT, "Bundle/MPlot.bundle/PackageContents.xml"), encoding="utf-8-sig").read()
-    if ('public const string Version = "4.0.22";' in ver
-            and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.22③：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.23③：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.22③ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.23③ 回退：版本号未同步 4.0.23")
 
     return checks, issues
 
 
 def check_round74():
-    """v4.0.22：增强属性块优先写属性（不再叠写单行文字）；无属性图框单行文字以锚点为中心居中。"""
+    """v4.0.23：增强属性块优先写属性（不再叠写单行文字）；无属性图框单行文字以锚点为中心居中。"""
     checks, issues = [], []
 
     def rd(rel):
@@ -5682,15 +5682,15 @@ def check_round74():
             and 'new[] { "图号", "图纸编号", "DRAWNO"' in ar
             and 'new[] { "图名", "图纸名称", "TITLE"' in ar
             and "if (actualTags.Count == 0) return cfg;" in ar):
-        checks.append("v4.0.22①：增强属性块写入前解析真实 TAG（配置多候选/旧值匹配/GuessTags/常见名），有属性就写属性，不再叠写单行文字")
+        checks.append("v4.0.23①：增强属性块写入前解析真实 TAG（配置多候选/旧值匹配/GuessTags/常见名），有属性就写属性，不再叠写单行文字")
     else:
-        issues.append("v4.0.22① 回退：块属性 TAG 解析缺失，属性块图框仍会被写成单行文字造成覆盖")
+        issues.append("v4.0.23① 回退：块属性 TAG 解析缺失，属性块图框仍会被写成单行文字造成覆盖")
 
     # ② 属性原本为空时允许补写（扫描旧值可能来自标题栏散字，不误判成手工修改）
     if fw.count("!(cur.Length == 0 && old.Length > 0)") >= 4:
-        checks.append("v4.0.22②：空属性补写放行（图号图名在 VerifyCurrent 与 Commit 两处检查一致），非空被改仍阻断")
+        checks.append("v4.0.23②：空属性补写放行（图号图名在 VerifyCurrent 与 Commit 两处检查一致），非空被改仍阻断")
     else:
-        issues.append("v4.0.22② 回退：空属性补写仍被误判为手工修改阻断，或两处检查不一致")
+        issues.append("v4.0.23② 回退：空属性补写仍被误判为手工修改阻断，或两处检查不一致")
 
     # ③ 锚点=原文字中心 → 单行文字水平+垂直居中，修图名不居中
     if ("bool centerAtPreferred = false;" in fw
@@ -5698,23 +5698,23 @@ def check_round74():
             and "text.VerticalMode = TextVerticalMode.TextVerticalMid;" in fw
             and "text.AlignmentPoint = new Point3d(x, y, z);" in fw
             and "centerAtPreferred = true;" in fw):
-        checks.append("v4.0.22③：单行文字兜底以锚点（原文字中心）水平+垂直居中，图名/图号不再偏出格子")
+        checks.append("v4.0.23③：单行文字兜底以锚点（原文字中心）水平+垂直居中，图名/图号不再偏出格子")
     else:
-        issues.append("v4.0.22③ 回退：单行文字仍按左下基线写入，图名不居中")
+        issues.append("v4.0.23③ 回退：单行文字仍按左下基线写入，图名不居中")
 
-    # ④ 版本号 4.0.22 三处同步
-    if ('public const string Version = "4.0.22";' in ver
-            and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.22④：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    # ④ 版本号 4.0.23 三处同步
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.23④：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.22④ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.23④ 回退：版本号未同步 4.0.23")
 
     return checks, issues
 
 
 def check_round75():
-    """v4.0.22：图框库录入/定位后批打不生效修复：
+    """v4.0.23：图框库录入/定位后批打不生效修复：
     ① 录入新图框立即落盘 + 同名条目覆盖不追加重复；
     ② 同名条目匹配优先带锚点的新条目（不再只认第一条）；
     ③ 校准锚点取“文字中心”、校准后按锚点重读。"""
@@ -5737,17 +5737,17 @@ def check_round75():
             and "_lib.Frames[idx] = e;" in fl
             and "try { _lib.Save(); }" in fl
             and "if (!_cancelClicked)" in fl):
-        checks.append("v4.0.22①：图框库录入新图框立即落盘；同名块提示覆盖原条目（不再追加重复）；点 X 关闭也自动保存")
+        checks.append("v4.0.23①：图框库录入新图框立即落盘；同名块提示覆盖原条目（不再追加重复）；点 X 关闭也自动保存")
     else:
-        issues.append("v4.0.22① 回退：录入图框仍可能未落盘/追加同名重复条目")
+        issues.append("v4.0.23① 回退：录入图框仍可能未落盘/追加同名重复条目")
 
     if ("int score = exact ? 100000 : 0;" in fs
             and "if (f.HasDnAnchor) score += 400;" in fs
             and "if (f.HasTtAnchor) score += 400;" in fs
             and "if (score > bestScore) { bestScore = score; best = f; }" in fs):
-        checks.append("v4.0.22②：图框库同名多条匹配按「精确块名 > 带图号/图名锚点 > 较新录入」择优，旧条目不再挡住新锚点")
+        checks.append("v4.0.23②：图框库同名多条匹配按「精确块名 > 带图号/图名锚点 > 较新录入」择优，旧条目不再挡住新锚点")
     else:
-        issues.append("v4.0.22② 回退：同名条目仍可能只认第一条，新录入锚点被忽略")
+        issues.append("v4.0.23② 回退：同名条目仍可能只认第一条，新录入锚点被忽略")
 
     if ("public static string ReadRegionValueDetailed(Extents2d region, string prefer, out Point3d center)" in ar
             and "if (bestTuple != null) center = new Point3d(bestTuple.Item2.X, bestTuple.Item2.Y, 0);" in ar
@@ -5758,16 +5758,122 @@ def check_round75():
             and "FrameScanner.ApplyRegionAnchor(entry, gCal, meta, entry.HasDnAnchor, entry.HasTtAnchor);" in fb
             and "private FrameLibrary _lib;" in fb
             and "_lib = lib;" in fb):
-        checks.append("v4.0.22③：校准锚点取文字中心（不再用框选范围中心）+ 校准后按锚点重读 + 管理图框库后清单引用同步新库")
+        checks.append("v4.0.23③：校准锚点取文字中心（不再用框选范围中心）+ 校准后按锚点重读 + 管理图框库后清单引用同步新库")
     else:
-        issues.append("v4.0.22③ 回退：校准锚点/校准后重读/图框库引用同步缺项")
+        issues.append("v4.0.23③ 回退：校准锚点/校准后重读/图框库引用同步缺项")
 
-    if ('public const string Version = "4.0.22";' in ver
-            and 'AssemblyVersion("4.0.22.0")' in asm
-            and 'AppVersion="4.0.22"' in pkg):
-        checks.append("v4.0.22④：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.23④：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
     else:
-        issues.append("v4.0.22④ 回退：版本号未同步 4.0.22")
+        issues.append("v4.0.23④ 回退：版本号未同步 4.0.23")
+
+    return checks, issues
+
+
+def check_round76():
+    """v4.0.23：批打卡顿低风险优化——日志缓冲扩到框选扫描、定义缓存与未知块前置、
+    清单批量同步/按需预检、预览确认取消、取消后不写目录不开 PDF、单张打印分段计时。"""
+    checks, issues = [], []
+
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    lg = rd("Logger.cs")
+    cm = rd("Commands.cs")
+    fs = rd("FrameScanner.cs")
+    ar = rd("AttrReader.cs")
+    fb = rd("UI/FrameBatchForm.cs")
+    be = rd("BatchEngine.cs")
+    pl = rd("Plotter.cs")
+    ps = rd("PrintSizing.cs")
+    ver = rd("Version.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+    pkg = open(os.path.join(ROOT, "Bundle/MPlot.bundle/PackageContents.xml"), encoding="utf-8-sig").read()
+
+    # ① 日志缓冲可嵌套 + 框选/扫描阶段进缓冲
+    if ("private static int _bufferDepth;" in lg
+            and "_buffered = true; _bufferDepth++;" in lg
+            and "if (_bufferDepth > 0) return;" in lg
+            and "Logger.BeginBuffered();" in cm
+            and "Logger.Flush();   // ★ v4.0.23：刷出框选/扫描阶段缓冲的日志" in cm):
+        checks.append("v4.0.23①：日志缓冲支持嵌套；框选/扫描阶段 Info/Verbose 进内存缓冲，结束/异常统一刷盘")
+    else:
+        issues.append("v4.0.23① 回退：框选/扫描阶段仍在逐条同步写日志文件")
+
+    # ② 单次选择/扫描内定义缓存复用 + 未知块前置判定
+    if ("Dictionary<ObjectId, Extents3d> defCache = new Dictionary<ObjectId, Extents3d>();" in cm
+            and "AcadUtil.FrameExtentsEx(br, tr, defCache)" in cm
+            and "BuildGeom(BlockReference br, Transaction tr, Extents2d wcs,\n                                          Dictionary<ObjectId, Extents3d> defCache)" in fs
+            and "FrameGeom geom = BuildGeom(br, ctx.Tr, wcs, ctx.DefCache);" in fs
+            and "_attrDefCache" in ar
+            and "ReadAttributeDefinitions(def, tr)" in ar):
+        checks.append("v4.0.23②：块定义包围盒/属性定义模板在单次选择或扫描内复用（不跨命令），同一块定义只遍历一次")
+    else:
+        issues.append("v4.0.23② 回退：定义缓存缺失，或又做成跨命令静态缓存")
+
+    idx_check = fs.find("if (unknownFrame && !LooksLikeFrame(name, cw, ch)) return;")
+    idx_attr = fs.find("SheetMeta meta = AttrReader.Read(br, ctx.Tr, fc, wcs")
+    if idx_check > 0 and idx_attr > idx_check:
+        checks.append("v4.0.23③：未录入块在猜纸张/读属性文字之前就判像不像图框（设备块不再读完整属性）")
+    else:
+        issues.append("v4.0.23③ 回退：未知块判定仍排在读属性之后，或判定被删除")
+
+    # ③ 清单：批量同步行 + 刷新挂起布局 + 按需预检 + 单次尺寸解析
+    fb_no_space = fb
+    if ("private void SyncAllRows()" in fb
+            and "private void SyncRowCore(int row)" in fb
+            and "for (int i = 0; i < _items.Count; i++) SyncRow(i);" not in fb
+            and "_grid.SuspendLayout();" in fb and "_grid.ResumeLayout();" in fb
+            and "if (mode == 4) ComputeErrorRows();" in fb
+            and "ComputeErrorRows();\n            MarkDuplicates();" not in fb
+            and "PaperDisplay(s, szPaper)" in fb
+            and "ScaleText(s, szCfg, effDen)" in fb
+            and "LabelMismatch(SheetItem s, GlobalConfig cfg, SheetPrintSize r)" in ps):
+        checks.append("v4.0.23④：清单整表动作改 SyncAllRows（O(N²)→O(N)）、刷新挂起布局、每行只解析一次尺寸、预检只在筛选异常时算")
+    else:
+        issues.append("v4.0.23④ 回退：清单仍逐行触发全表标红/统计，或每次刷新全表预检")
+
+    # ④ 预览：张数确认 + 进度可取消 + 忙碌禁用 + 关窗保护
+    if ("title + \"：将逐张生成 \" + rows.Count + \" 张临时预览 PDF" in fb
+            and "new ProgressForm(title)" in fb
+            and "pf.CancelRequested" in fb
+            and "SetBusy(true);" in fb
+            and "(_busy || _previewing) && eClose.CloseReason == CloseReason.UserClosing" in fb):
+        checks.append("v4.0.23⑤：预览多张先确认张数；进度窗可取消；预览期间禁用控件并拦关窗")
+    else:
+        issues.append("v4.0.23⑤ 回退：预览仍可能误点跑整本/无法取消/可被关窗打断")
+
+    # ⑤ 取消批打后不再写目录、不再自动打开 PDF
+    if ("if (res.Success > 0 && !res.Canceled)" in be
+            and "if (toFile && cfg.OpenPdfMode == OpenPdfMode.AfterBatch && !res.Canceled)" in be):
+        checks.append("v4.0.23⑥：用户取消批打后不再生成图纸目录、不再自动打开 PDF")
+    else:
+        issues.append("v4.0.23⑥ 回退：取消后仍继续写目录/打开 PDF")
+
+    # ⑥ 单张打印分段计时（只加观测）
+    if ("[计时] 单张打印" in pl and "tWaitMs" in pl and "tSetupMs" in pl and "tPlotMs" in pl and "tFileMs" in pl):
+        checks.append("v4.0.23⑦：单张打印增加分段计时日志（等引擎/页面设置/绘图/落盘校验），先量数据不改打印流程")
+    else:
+        issues.append("v4.0.23⑦ 回退：单张打印分段计时缺失")
+
+    # ⑦ 查重前置：跨图框查重只在实际有写入时执行
+    i_writes = fb.find("if (plan.Writes.Count == 0)")
+    i_scan = fb.find("FrameAttrWriter.ScanOtherFrameNumbers(doc.Database, _items, out otherCount)")
+    if i_writes > 0 and i_scan > i_writes:
+        checks.append("v4.0.23⑧：跨图框查重只在有实际写入时执行（无修改直接提示，不再白扫模型空间）")
+    else:
+        issues.append("v4.0.23⑧ 回退：跨图框查重仍在 Writes==0 前置扫描")
+
+    # ⑧ 版本号 4.0.23 三处同步
+    if ('public const string Version = "4.0.23";' in ver
+            and 'AssemblyVersion("4.0.23.0")' in asm
+            and 'AppVersion="4.0.23"' in pkg):
+        checks.append("v4.0.23⑨：版本号 4.0.23 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.23⑨ 回退：版本号未同步 4.0.23")
 
     return checks, issues
 
@@ -6359,28 +6465,35 @@ def main():
     for i in r70_issues:
         print("  [X] " + i)
 
-    print("\n--- 第七十三轮防回退自检（v4.0.22：字高按比例自动反推 + 图名写入链路对称）---")
+    print("\n--- 第七十三轮防回退自检（v4.0.23：字高按比例自动反推 + 图名写入链路对称）---")
     r73_checks, r73_issues = check_round73()
     for c in r73_checks:
         print("  " + c)
     for i in r73_issues:
         print("  [X] " + i)
 
-    print("\n--- 第七十四轮防回退自检（v4.0.22：属性块优先写属性 + 单行文字居中）---")
+    print("\n--- 第七十四轮防回退自检（v4.0.23：属性块优先写属性 + 单行文字居中）---")
     r74_checks, r74_issues = check_round74()
     for c in r74_checks:
         print("  " + c)
     for i in r74_issues:
         print("  [X] " + i)
 
-    print("\\n--- 第七十五轮防回退自检（v4.0.22：图框库录入落盘/同名匹配/校准锚点）---")
+    print("\\n--- 第七十五轮防回退自检（v4.0.23：图框库录入落盘/同名匹配/校准锚点）---")
     r75_checks, r75_issues = check_round75()
     for c in r75_checks:
         print("  " + c)
     for i in r75_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or r44_issues or r45_issues or r46_issues or r47_issues or r48_issues or r49_issues or r50_issues or r51_issues or r52_issues or r53_issues or r54_issues or r55_issues or r56_issues or r57_issues or r58_issues or r59_issues or r60_issues or r61_issues or r62_issues or r63_issues or r65_issues or r66_issues or r67_issues or r68_issues or r69_issues or r70_issues or r73_issues or r74_issues or r75_issues or st_issues)
+    print("\\n--- 第七十六轮防回退自检（v4.0.23：批打卡顿低风险优化）---")
+    r76_checks, r76_issues = check_round76()
+    for c in r76_checks:
+        print("  " + c)
+    for i in r76_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or r44_issues or r45_issues or r46_issues or r47_issues or r48_issues or r49_issues or r50_issues or r51_issues or r52_issues or r53_issues or r54_issues or r55_issues or r56_issues or r57_issues or r58_issues or r59_issues or r60_issues or r61_issues or r62_issues or r63_issues or r65_issues or r66_issues or r67_issues or r68_issues or r69_issues or r70_issues or r73_issues or r74_issues or r75_issues or r76_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

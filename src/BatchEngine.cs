@@ -1053,7 +1053,8 @@ namespace MPlot
 
             // ---- 图纸目录（重试时用全量范围出目录，只是不再往 DWG 里插第二张目录）----
             List<SheetItem> scope = fullScope ?? sheets;
-            if (res.Success > 0)
+            // ★ v4.0.23：用户取消后不再生成图纸目录、不再自动打开 PDF（旧版取消后照写目录、照弹阅读器）。
+            if (res.Success > 0 && !res.Canceled)
             {
                 bool doCsv = cfg.CatalogCsv;
                 bool doDraw = cfg.CatalogTable && !skipCatalogTable;
@@ -1083,7 +1084,8 @@ namespace MPlot
             }
 
             // ★ v4.0.14：整批结束后只启动一次阅读器。优先打开合并 PDF；没合并成功时打开第一张成功的单页。
-            if (toFile && cfg.OpenPdfMode == OpenPdfMode.AfterBatch)
+            // ★ v4.0.23：用户取消整批时不自动打开 PDF。
+            if (toFile && cfg.OpenPdfMode == OpenPdfMode.AfterBatch && !res.Canceled)
                 OpenPdfAfterBatchQuiet(res, producedForOpen);
 
             // ---- 结果汇总文件（便于交付/复核）----

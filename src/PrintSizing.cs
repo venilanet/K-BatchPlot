@@ -66,11 +66,17 @@ namespace MPlot
         /// <summary>用户填写的纸张尺寸是否与当前自动识别的幅面标签不一致（用于清单高亮，超过 2mm 即算不一致）。</summary>
         public static bool LabelMismatch(SheetItem s, GlobalConfig cfg)
         {
+            return LabelMismatch(s, cfg, null);
+        }
+
+        /// <summary>★ v4.0.23：带预计算尺寸的重载（清单刷新每行只解析一次，避免重复 Resolve）。</summary>
+        public static bool LabelMismatch(SheetItem s, GlobalConfig cfg, SheetPrintSize r)
+        {
             if (s == null || s.Config == null || s.Config.Paper == null) return false;
             PaperSpec p = s.Config.Paper;
             if (p.IsCustom) return false;
-            SheetPrintSize r = Resolve(s, cfg);
-            if (!r.Valid) return false;
+            if (r == null) r = Resolve(s, cfg);
+            if (r == null || !r.Valid) return false;
             double pw = Math.Max(p.WidthMm, p.HeightMm), ph = Math.Min(p.WidthMm, p.HeightMm);
             double tw = Math.Max(r.PaperWMm, r.PaperHMm), th = Math.Min(r.PaperWMm, r.PaperHMm);
             return Math.Abs(pw - tw) > 2.0 || Math.Abs(ph - th) > 2.0;
