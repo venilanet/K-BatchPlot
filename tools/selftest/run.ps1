@@ -4,6 +4,7 @@
   用法：powershell -ExecutionPolicy Bypass -File tools\selftest\run.ps1
   ★ 本文件必须保存为 UTF-8 with BOM。
 #>
+param([string]$RealPdf = '')
 $ErrorActionPreference = 'Stop'
 # Win7 的 PowerShell 2.0 用系统 ANSI 代码页输出中文。
 if ($PSVersionTable -and $PSVersionTable.PSVersion.Major -ge 3) { try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { } }
@@ -28,8 +29,13 @@ $files = @(
   (Join-Path $here 'Selftest.cs'),
   (Join-Path $src 'MiniJson.cs'),
   (Join-Path $src 'Models.cs'),
+  (Join-Path $src 'PrintSizing.cs'),
+  (Join-Path $src 'PdfMediaTable.cs'),
+  (Join-Path $src 'FontTool.cs'),
+  (Join-Path $src 'FrameWritePolicy.cs'),
   (Join-Path $src 'Naming.cs'),
   (Join-Path $src 'BuiltInPdfMerge.cs'),
+  (Join-Path $src 'PdfPageFitter.cs'),
   (Join-Path $src 'AutoArrange\FrameSorter.cs'),
   (Join-Path $src 'AutoArrange\DrawingDirectoryCore.cs'),
   (Join-Path $src 'AutoFrame\Core\AFPrimitives.cs'),
@@ -37,7 +43,8 @@ $files = @(
   (Join-Path $src 'AutoFrame\Core\ScaleMatcher.cs'),
   (Join-Path $src 'AutoFrame\Core\PlacementEngine.cs'),
   (Join-Path $src 'AutoFrame\Core\AutoFrameConfig.cs'),
-  (Join-Path $src 'AutoFrame\Core\OldFrameDetector.cs')
+  (Join-Path $src 'AutoFrame\Core\OldFrameDetector.cs'),
+  (Join-Path $src 'CatalogLayout.cs')
 )
 foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { Write-Host ('FAIL  缺文件 ' + $f) -ForegroundColor Red; exit 1 } }
 # ★ 必须先删掉上一轮的 exe：否则编译失败时 Test-Path 仍然为真，
@@ -53,7 +60,7 @@ if ($cscCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
 Write-Host ('  OK  selftest.exe  ' + (Get-Item -LiteralPath $exe).Length + ' bytes') -ForegroundColor Green
 
 Write-Host '=== [C] 运行 7 组纯逻辑断言 ===' -ForegroundColor Cyan
-& $exe $work 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+& $exe $work $RealPdf 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
 $logicCode = $LASTEXITCODE
 
 Write-Host '=== [D] 独立校验合并产物（xref / 页树 / 内容流）===' -ForegroundColor Cyan

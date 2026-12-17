@@ -44,14 +44,19 @@ namespace MPlot
                     new MenuItemDef("批打 PDF", "MP_BATCH"),
                     // ★ 第四轮：图框库原来只藏在清单右键里，用户以为没有这个功能。菜单给常驻入口。
                     new MenuItemDef("图框库", "MP_LIBRARY"),
-                    new MenuItemDef("打印设置", "MP_PRINTSET")
+                    new MenuItemDef("打印设置", "MP_PRINTSET"),
+                    // ★ v4.0.13：字体是出图前的事，紧挨打印设置放，用户找得到。
+                    // ★ v4.0.14：按反馈把「导出字体文件」从主菜单移除；仍在字体检查窗口里保留按钮，
+                    //   命令行 MP_FONTEXPORT 也可用，避免污染批打菜单。
+                    new MenuItemDef("字体检查", "MP_FONTCHECK")
                 };
-                // ★ V2：自动套图框入口放在「打印设置」下方；受独立开关 EnableAutoFrame 控制，
-                //   关闭时菜单结构不变。原有自动编排开关与顺序不受影响。
-                try { if (MPlot.AutoFrame.Core.AutoFrameConfig.Current.Enabled) items.Add(new MenuItemDef("自动套图框", "KB_AutoFrame")); }
-                catch { }
+                // 自动编排紧跟字体/导出之后（v4.0.13 菜单顺序：批打 PDF、图框库、打印设置、
+                // 字体检查、导出字体文件、自动编排、[自动套图框]、一键卸载），两者都受独立开关控制。
                 try { if (GlobalConfig.Current.EnableAutoArrange) items.Add(new MenuItemDef("自动编排", "KB_AutoArrange")); }
                 catch { /* 配置异常时只隐藏新增菜单，不影响既有菜单。 */ }
+                // V2：自动套图框受独立开关 EnableAutoFrame 控制；关闭时菜单结构不变。
+                try { if (MPlot.AutoFrame.Core.AutoFrameConfig.Current.Enabled) items.Add(new MenuItemDef("自动套图框", "KB_AutoFrame")); }
+                catch { }
                 items.Add(new MenuItemDef("一键卸载…", "MP_UNINSTALL"));
                 return items.ToArray();
             }
@@ -61,6 +66,8 @@ namespace MPlot
         public static readonly MenuItemDef[] HiddenCommands = {
             new MenuItemDef("批打到文件 · 框选范围（图框型）", "MP_FRAME"),
             new MenuItemDef("批打到文件 · 按布局（通用型）",   "MP_GENERAL"),
+            new MenuItemDef("导出字体文件", "MP_FONTEXPORT"),
+            new MenuItemDef("版本自检（查当前加载的 DLL 版本/路径）", "MP_VERSION"),
             new MenuItemDef("重建菜单",                       "MP_MENU")
         };
 

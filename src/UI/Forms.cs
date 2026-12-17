@@ -539,9 +539,9 @@ namespace MPlot
         private readonly NumericUpDown _ox, _oy, _num, _den;
         // ---- 高级：输出 / 合并 / 目录 / 命名 ----
         private readonly TextBox _gs, _csv, _prefix, _date;
-        private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc, _autoArrange;
+        private readonly CheckBox _overwrite, _keep, _bg, _csvOn, _table, _askPt, _desc, _autoArrange, _openOut;
+        private readonly ComboBox _openPdf;
         private readonly ComboBox _mergeMode, _sort;
-        private readonly NumericUpDown _textH;
         // ---- 增量需求2：自动编排 CAD 预览参数 ----
         private readonly NumericUpDown _pvLineW, _pvTextH, _pvOffset;
 
@@ -609,13 +609,19 @@ namespace MPlot
             _date = Ui.T(c.DateFormat, 120);
             _overwrite = Ui.C("同名文件直接覆盖", c.OverwriteExisting);
             _keep = Ui.C("合并后保留单页 PDF（推荐）", c.KeepSinglePdfsAfterMerge);
+            _openOut = Ui.C("导出完成后自动打开输出文件夹", c.OpenOutputFolder);
+            // ★ v4.0.15：按用户要求撤掉「逐张打开 PDF」入口，只留不打开 / 整批结束打开一次；默认不打开。
+            _openPdf = Ui.D(new[]
+            {
+                "不自动打开 PDF（默认，最快）",
+                "整批完成后打开一次（可选）"
+            }, 380, c.OpenPdfMode == OpenPdfMode.AfterBatch ? 1 : 0);
             _bg = Ui.C("关闭后台打印（推荐，保证合并前文件已落盘）", c.DisableBackgroundPlot);
             _csvOn = Ui.C("生成图纸目录 CSV（Excel 直接打开）", c.CatalogCsv);
-            _table = Ui.C("在当前 DWG 内生成 CAD 原生 TABLE 目录", c.CatalogTable);
-            _askPt = Ui.C("生成 TABLE 时询问插入点", c.TableAskForInsertPoint);
+            _table = Ui.C("批打后在图面生成目录（普通直线 + 文字，非 Table）", c.CatalogTable);
+            _askPt = Ui.C("生成图面目录时询问左上角插入点", c.TableAskForInsertPoint);
             _desc = Ui.C("目录降序", c.SortDescending);
             _autoArrange = Ui.C("启用自动编排模块（仅控制菜单入口；命令 KB_AutoArrange 仍可用）", c.EnableAutoArrange);
-            _textH = Ui.N(c.TableTextHeightMm, 1, 50, 1);
             // 自动编排预览参数（0 = 按图框短边比例自动）
             FramePreviewRenderer.Options pv = FramePreviewRenderer.CurrentOptions;
             _pvLineW = Ui.N(pv.LineWidth, 0, 10000, 2);
@@ -666,11 +672,19 @@ namespace MPlot
                                   Ui.B("自动探测", delegate { DetectGs(); }, 0)));
             af.Controls.Add(Ui.Row(Ui.L("合并通道", lw), _mergeMode));
             af.Controls.Add(Ui.Row(_keep));
+            af.Controls.Add(Ui.Row(_openOut));
+            af.Controls.Add(Ui.Row(Ui.L("自动打开 PDF"), _openPdf));
             af.Controls.Add(Ui.L("没有 GS 也能合并（内置零依赖合并器）；所有通道都失败时单页 PDF 全部保留。", 0, 560));
             af.Controls.Add(Ui.L("── 图纸目录 ──"));
             af.Controls.Add(Ui.Row(Ui.L("排序方式", lw), _sort, _desc));
             af.Controls.Add(Ui.Row(_csvOn, Ui.L("CSV 文件名"), _csv));
-            af.Controls.Add(Ui.Row(_table, _askPt, Ui.L("字高mm"), _textH));
+            af.Controls.Add(Ui.Row(_table, _askPt));
+            af.Controls.Add(Ui.Row(
+                Ui.B("目录设置（拾取式：字体/列宽/行高/边框）…", delegate
+                {
+                    using (CatalogForm cf = new CatalogForm(null, GlobalConfig.Current)) cf.ShowDialog(this);
+                }, 0),
+                Ui.L("目录推荐用拾取式配置：点图上文字取字型/字高/图层/颜色，增加列时点取列宽行高；在清单里点「生成目录」即按此配置画线+文字并导出同列 CSV。", 0, 600)));
             af.Controls.Add(Ui.L("── 新增模块 ──"));
             af.Controls.Add(Ui.Row(_autoArrange));
             af.Controls.Add(Ui.L("自动编排使用独立窗口和日志；关闭此项会隐藏菜单入口，不改动批量打印功能。", 0, 600));
@@ -780,10 +794,13 @@ namespace MPlot
             c.GhostscriptPath = _gs.Text.Trim();
             c.MergeMode = (MergeMode)mergeIdx;
             c.OverwriteExisting = _overwrite.Checked; c.KeepSinglePdfsAfterMerge = _keep.Checked;
+            c.OpenOutputFolder = _openOut.Checked;
+            int openPdfIdx = Math.Max(0, Math.Min(1, _openPdf.SelectedIndex));
+            c.OpenPdfMode = openPdfIdx == 1 ? OpenPdfMode.AfterBatch : OpenPdfMode.None;
+            c.OpenPdfAfterEach = false; // v4.0.15：旧字段恒 false，彻底取消每张打开
             c.DisableBackgroundPlot = _bg.Checked;
             c.CatalogCsv = _csvOn.Checked; c.CatalogCsvName = _csv.Text.Trim();
             c.CatalogTable = _table.Checked; c.TableAskForInsertPoint = _askPt.Checked;
-            c.TableTextHeightMm = (double)_textH.Value;
             c.SortMode = (SortMode)sortIdx; c.SortDescending = _desc.Checked;
             c.ProjectPrefix = _prefix.Text; c.DateFormat = _date.Text.Trim();
 
@@ -1057,7 +1074,7 @@ namespace MPlot
             p.Controls.Add(Ui.Row(Ui.L("规格", 70), _preset));
             p.Controls.Add(Ui.Row(Ui.L("宽 mm", 70), _w, Ui.L("高 mm"), _h));
             p.Controls.Add(Ui.L("加长规格按 GB/T 14689：沿长边按短边 1/4 递增。", 0, 380));
-            p.Controls.Add(Ui.L("自定义尺寸若在 PC3 里不存在，会选最接近的大一号纸，比例仍按标称尺寸反算。", 0, 380));
+            p.Controls.Add(Ui.L("自定义/加长幅面若 PC3 里没有对应纸：用更大的介质打印，落盘后把 PDF 页面框居中裁到目标尺寸（±2mm 校验），留白靠比例缩小实现。", 0, 380));
             FlowLayoutPanel b = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6) };
             b.Controls.Add(Ui.B("确定", delegate { Accept(); }));
             b.Controls.Add(Ui.B("取消", delegate { Close(); }));

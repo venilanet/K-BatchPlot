@@ -19,3 +19,11 @@ __pycache__/
 Thumbs.db
 .DS_Store
 *.swp
+
+# ---- 本地临时/测试产物（不入库）----
+_sc.txt
+_spec_v4*.md
+本地已装DLL备份*.dll
+tools/realtest/
+tools/_backup*.py
+tools/_pack*.py

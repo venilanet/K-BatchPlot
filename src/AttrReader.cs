@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -273,6 +273,76 @@ namespace MPlot
             s = s.Replace('\n', ' ').Replace('\r', ' ').Replace('\t', ' ');
             while (s.Contains("  ")) s = s.Replace("  ", " ");
             return s.Trim().Trim('_', '-', ' ');
+        }
+
+        // ---------------------------------------------------------------- 写入用 TAG 解析
+        /// <summary>
+        /// ★ v4.0.21：写入图号/图名时，为增强属性块解析真正可写的属性 TAG。
+        /// 旧实现直接拿图框库配置的 TAG（可能为空或写成了示例值），找不到就退化成单行文字，
+        /// 于是图上本来有属性可写的图框被叠写一行单行文字（与属性文字重叠）。
+        /// 顺序：配置 TAG（支持 | , ; 多候选，必须真实存在）→ 图上已有值=扫描旧值 → GuessTags 启发式 → 常见通用 TAG。
+        /// 没有任何属性或一个都对不上时返回 ""（调用方据此走单行文字兜底）。
+        /// </summary>
+        public static string ResolveWriteTag(BlockReference br, Transaction tr, string configured,
+                                             bool drawNo, string oldValue, Extents2d? frameWcs)
+        {
+            string cfg = (configured ?? "").Trim();
+            if (br == null || tr == null) return cfg;
+            List<AttrInfo> attrs;
+            List<string> actualTags = new List<string>();
+            try
+            {
+                attrs = ListAttributes(br, tr, frameWcs);
+                AttributeCollection col = br.AttributeCollection;
+                if (col != null)
+                {
+                    foreach (ObjectId id in col)
+                    {
+                        AttributeReference ar = tr.GetObject(id, OpenMode.ForRead) as AttributeReference;
+                        if (ar != null && !ar.IsErased) actualTags.Add(ar.Tag ?? "");
+                    }
+                }
+            }
+            catch { return cfg; }
+            if (actualTags.Count == 0) return cfg;   // 纯文字图框：没有属性，保持原配置走单行文字
+
+            // ① 配置的 TAG（多候选，按真实属性名匹配）
+            if (cfg.Length > 0)
+            {
+                string[] keys = cfg.Split(new[] { '|', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string k0 in keys)
+                {
+                    string k = k0.Trim();
+                    if (k.Length == 0) continue;
+                    foreach (string tag in actualTags)
+                        if (string.Equals(tag, k, StringComparison.OrdinalIgnoreCase)) return tag;
+                }
+            }
+
+            // ② 图上已有值 == 扫描旧值：那个属性就是当初读值来源（空格旧值不走这条）
+            string oldv = (oldValue ?? "").Trim();
+            if (oldv.Length > 0)
+            {
+                foreach (AttrInfo a in attrs)
+                    if (string.Equals((a.Value ?? "").Trim(), oldv, StringComparison.Ordinal))
+                        return a.Tag ?? "";
+            }
+
+            // ③ 常见通用 TAG（大小写不敏感，必须真实存在；精确命中优先于启发式打分，避免 SU_NO 抢 DR_NO）
+            string[] common = drawNo
+                ? new[] { "图号", "图纸编号", "DRAWNO", "DRAW_NO", "DR_NO", "DRNO", "SHEET_NO", "SHEETNO", "DWG_NO", "DRAWING_NO", "PRJ_NO", "NO" }
+                : new[] { "图名", "图纸名称", "TITLE", "SHEET_TITLE", "SHEETNAME", "DRAWING_TITLE", "DWG_NAME", "SUB_TITLE", "NAME" };
+            foreach (string c in common)
+            {
+                foreach (string tag in actualTags)
+                    if (string.Equals(tag, c, StringComparison.OrdinalIgnoreCase)) return tag;
+            }
+
+            // ④ 属性名/值启发式（与框选录入同一套 GuessTags）
+            TagGuess g = GuessTags(attrs, frameWcs);
+            string pick = drawNo ? g.TagDrawNo : g.TagTitle;
+            if (!string.IsNullOrEmpty(pick)) return pick;
+            return "";
         }
 
         // ---------------------------------------------------------------- 自动识别 Tag
@@ -597,6 +667,17 @@ namespace MPlot
         /// </summary>
         public static string ReadRegionValue(Extents2d region, string prefer)
         {
+            Point3d center;
+            return ReadRegionValueDetailed(region, prefer, out center);
+        }
+
+        /// <summary>★ v4.0.22：区域读值同时返回「被选中那段文字的中心点」。
+        /// 校准图号/图名时用文字中心当锚点，而不是框选范围中心——范围画得松一点，
+        /// 范围中心就会偏出标题格，锚点复核会被判失效，导致图号图名读错。</summary>
+        public static string ReadRegionValueDetailed(Extents2d region, string prefer, out Point3d center)
+        {
+            center = new Point3d((region.MinPoint.X + region.MaxPoint.X) / 2,
+                                 (region.MinPoint.Y + region.MaxPoint.Y) / 2, 0);
             List<Tuple<string, Point3d>> texts = ScanTextsInRect(
                 region.MinPoint.X, region.MinPoint.Y, region.MaxPoint.X, region.MaxPoint.Y);
             if (texts.Count == 0) return "";
@@ -625,6 +706,7 @@ namespace MPlot
                     if (dNew < dOld) { best = s; bestTuple = t; }
                 }
             }
+            if (bestTuple != null) center = new Point3d(bestTuple.Item2.X, bestTuple.Item2.Y, 0);
             if (bestScore < 3) return "";
             // 图号：最高分的一段再把同行相邻碎片拼上（"J" + "01" → "J-01"），拼完重打分，
             // 拼出来的更好就用拼出来的；拼坏了（分数更低）仍用原来那段。

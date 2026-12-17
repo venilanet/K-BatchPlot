@@ -184,8 +184,13 @@ namespace MPlot
                     }
                     catch (Exception ex)
                     {
+                        // ★ 第二轮审核 P1-4：备份必须成功且非空，才允许删旧文件。
                         Logger.Verbose("File.Replace 失败，改用备份 + Move：" + ex.Message);
-                        try { File.Copy(final, final + ".bak", true); } catch { }
+                        string bak = final + ".bak";
+                        File.Copy(final, bak, true);                 // 失败直接抛 → 外层 catch 保住旧合集
+                        FileInfo bfi = new FileInfo(bak);
+                        if (!bfi.Exists || bfi.Length <= 0)
+                            throw new IOException("备份文件为空，放弃替换以保护旧合集");
                         File.Delete(final);
                         File.Move(tmp, final);
                         return true;

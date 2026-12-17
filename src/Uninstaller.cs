@@ -142,6 +142,17 @@ namespace MPlot
             if (cleaned > 0) sb.AppendLine("· 已从 " + cleaned + " 个 CAD 配置的受信任位置里移除安装目录。");
             if (RemoveDemandLoadKey(dllPath)) sb.AppendLine("· 已清理注册表按需加载项。");
 
+            // 2b) 清理本程序部署的 PDF 介质表（K_PDF.pc3 / K_PDF.pmp，卸载后 KB_ 介质一并清掉）
+            try
+            {
+                int kbRemoved = AcadUtil.RemoveKbPdfDevice();
+                if (kbRemoved > 0)
+                    sb.AppendLine("· 已清理本程序部署的 PDF 介质表（K_PDF.pc3 / K_PDF.pmp，共 " + kbRemoved + " 个文件）。");
+                else
+                    sb.AppendLine("· 未发现本程序部署的 PDF 介质表（K_PDF.pc3 / K_PDF.pmp）。");
+            }
+            catch { }
+
             sb.AppendLine("· 图框库、设置与日志（%APPDATA%\\MPlot）已保留，重装后可继续用。");
             sb.AppendLine("· 本次 CAD 会话里命令仍可用，关闭 CAD 后彻底生效。");
 

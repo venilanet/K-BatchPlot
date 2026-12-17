@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
@@ -37,7 +37,9 @@ namespace MPlot
         private readonly TextBox _den = Ui.T("0", 70); // 0 = 用自动/已配置比例
         private readonly Label _stat = Ui.L("", 780);
         private readonly GlobalConfig _cfg = GlobalConfig.Current;
-        private readonly FrameLibrary _lib;
+        private FrameLibrary _lib;
+        // ★ v4.0.13：采集时的活动图纸（写入图框属性前校验它仍是活动图，绝不写到别的图）
+        private readonly Autodesk.AutoCAD.ApplicationServices.Document _doc;
         private readonly ComboBox _filter;
         private readonly ComboBox _sort;
         private readonly EventHandler _sortHandler;
@@ -49,6 +51,14 @@ namespace MPlot
         // ★ 第二轮：预览生成期间拒绝重入（生成时禁用按钮 + 标志位，绝不 DoEvents 重入）。
         private bool _previewing;
         private readonly List<string> _previewTemp = new List<string>();
+        // ★ v4.0.9：选中行按住上下拖动调整顺序（松手后重排 _items 并重编序号）
+        private bool _dragPending, _dragging;
+        /// <summary>v4.0.10：刚拖完行松手时吞掉随之而来的纸张格 Click，避免拖完弹选纸面板。</summary>
+        private bool _suppressPaperClick;
+        private int _dragRow = -1;
+        private Point _dragStart;
+        private List<SheetItem> _dragItems = new List<SheetItem>();
+        private int _dropPos = -1;
 
         public bool Confirmed { get; private set;}
         /// <summary>★ 第二轮：用户在清单里点了「重新框选」——外层要关掉本轮、回图上重框再扫，不用取消重来。</summary>
@@ -117,6 +127,8 @@ namespace MPlot
         {
             _items = items?? new List<SheetItem>();
             _lib = lib ?? new FrameLibrary();
+            _doc = AcCore.DocumentManager.MdiActiveDocument;
+            SnapshotOriginals(_items);
             Text = "批打 PDF —— 确认图纸清单";
             Font = Ui.Font9;
             StartPosition = FormStartPosition.CenterScreen;
@@ -186,20 +198,83 @@ namespace MPlot
             //   （双击可编辑列仍然是进编辑态，不能抢走；双击行内按钮列由 CellMouseDown 处理。）
             _grid.KeyDown += delegate(object s, KeyEventArgs e)
             {
+                if (e.KeyCode == Keys.Escape && _dragging)
+                {
+                    EndRowDrag(false);
+                    e.Handled = true;
+                    return;
+                }
                 if (e.KeyCode != Keys.Delete) return;
                 if (_grid.IsCurrentCellInEditMode) return;   // 正在改字，Delete 归编辑器
                 if (SelectedIndices().Count == 0) return;
                 DeleteSelected();
                 e.Handled = true;
             };
+            // ★ v4.0.10：纸张列点一下 = 弹出两列「选择纸张」面板（标准 / 或加长 / 自定义），
+            //   应用到选中行（未选中则先选中本行；多选则整组应用）。
+            _grid.CellMouseClick += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
+                if (e.ColumnIndex != C_PAPER) return;
+                if (_suppressPaperClick) { _suppressPaperClick = false; return; }
+                if (_busy || _dragging) return;
+                // 延后到点击事件结束再弹面板，避免在网格事件里嵌套模态窗引发重入
+                int rr = e.RowIndex;
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    if (rr >= 0 && rr < _items.Count) OpenPaperPanelForCell(rr);
+                }));
+            };
             _grid.CellDoubleClick += delegate(object s, DataGridViewCellEventArgs e)
             {
                 if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
-                if (e.ColumnIndex != C_NO && e.ColumnIndex != C_FILE
+                // 序号列可手填改序（v4.0.10），双击不再当预览；文件名/状态/方向仍双击预览
+                if (e.ColumnIndex != C_FILE
                     && e.ColumnIndex != C_STATUS && e.ColumnIndex != C_ORIENT) return;
                 PreviewRow(e.RowIndex);
             };
             _grid.RowPostPaint += delegate(object s, DataGridViewRowPostPaintEventArgs e) { PaintRowNo(e);};
+
+            // ★ v4.0.9：选中行可按住拖动排顺序 —— 拖到目标位置（行上半=插到该行前，下半=插到该行后），
+            //   松手后重排 _items、重编序号；Esc 取消拖动。编辑单元格/行内按钮不触发拖动。
+            _grid.MouseDown += delegate(object s, MouseEventArgs e)
+            {
+                _dragPending = false; _dragging = false; _dragRow = -1; _dropPos = -1;
+                _suppressPaperClick = false;
+                if (e.Button != MouseButtons.Left || _busy) return;
+                if (_grid.IsCurrentCellInEditMode) return;
+                DataGridView.HitTestInfo hit = _grid.HitTest(e.X, e.Y);
+                if (hit.RowIndex < 0 || hit.RowIndex >= _items.Count) return;
+                if (hit.ColumnIndex == C_PREVIEW || hit.ColumnIndex == C_DEL) return;
+                _dragPending = true;
+                _dragRow = hit.RowIndex;
+                _dragStart = e.Location;
+            };
+            _grid.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left)
+                {
+                    if (!_dragging) _dragPending = false;
+                    return;
+                }
+                if (!_dragPending && !_dragging) return;
+                if (_grid.IsCurrentCellInEditMode) { _dragPending = false; return; }   // 正在编辑序号/图号等，不当拖动
+                if (_dragPending && !_dragging)
+                {
+                    // 只认上下方向的拖动意图，避免左右滑动误触发重排
+                    if (Math.Abs(e.Y - _dragStart.Y) < 6) return;
+                    BeginRowDrag();
+                }
+                if (_dragging) UpdateRowDrag(e.Y);
+            };
+            _grid.MouseUp += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (_dragging) EndRowDrag(true);
+                else { _dragPending = false; _dragRow = -1; }
+            };
 
             // ================================================================
             // 界面布局（第三轮，按 MSteel 原版比例重做）
@@ -229,7 +304,9 @@ namespace MPlot
             btnLeft.Controls.Add(Ui.B("预览全部", delegate { PreviewAll();}, 0));
             btnLeft.Controls.Add(Ui.B("定位图名/图号", delegate { LocateFieldsWithMinimize();}, 0));
             btnLeft.Controls.Add(Ui.B("回图上看编号", delegate { ShowOrderMarks();}, 0));
-            btnLeft.Controls.Add(Ui.B("生成目录", delegate { ExportCsv();}, 0));
+            btnLeft.Controls.Add(Ui.B("生成目录", delegate { GenerateCatalog();}, 0));
+            // ★ v4.0.13：清单改过的图号/图名攒批确认后写回图上对应图框属性（不编辑一格就自动写图）
+            btnLeft.Controls.Add(Ui.B("写入图框", delegate { WriteEditsToFrames();}, 0));
             FlowLayoutPanel btnRight = new FlowLayoutPanel
             {
                 Dock = DockStyle.Right, Width = 300, FlowDirection = FlowDirection.RightToLeft,
@@ -263,6 +340,8 @@ namespace MPlot
             setRow.Controls.Add(Ui.L("比例"));
             setRow.Controls.Add(_den);
             setRow.Controls.Add(Ui.B("应用", delegate { ApplyDenToSelected();}, 54));
+            // ★ v4.0.2：手动锁定的比例一键恢复自动识别（0=清回自动不再要求切模式）
+            setRow.Controls.Add(Ui.B("恢复自动比例", delegate { RestoreAutoScale();}, 104));
             setRow.Controls.Add(_mergePdf);
             setRow.Controls.Add(_mergedName);
             bottom.Controls.Add(setRow);
@@ -291,6 +370,9 @@ namespace MPlot
             menu.Items.Add("清空清单", null, delegate { ClearList();});
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("纸张统计", null, delegate { ShowStat();});
+            menu.Items.Add("选纸张…（弹出面板，选中行）", null, delegate { OpenPaperPanel(); });
+            menu.Items.Add("自定义纸张尺寸…（选中行）", null, delegate { EditPaperDialog(); });
+            menu.Items.Add("把选中行纸张存为图框库默认（同块名）", null, delegate { SavePaperAsLibraryDefault(); });
             menu.Items.Add("导出目录 CSV", null, delegate { ExportCsv();});
             menu.Items.Add("管理图框库", null, delegate { ManageLibrary();});
             menu.Items.Add(new ToolStripSeparator());
@@ -398,7 +480,10 @@ namespace MPlot
         {
             _grid.Columns.Add("cNo", "序号");
             _grid.Columns["cNo"].Width = 46;
-            _grid.Columns["cNo"].ReadOnly = true;
+            // ★ v4.0.10：序号可直接手填改顺序（输入 1~N 回车，整行移到该位置并重编序号）；
+            //   也可选中行后按住上下拖动排序（蓝色插入线）。
+            _grid.Columns["cNo"].ReadOnly = false;
+            _grid.Columns["cNo"].ToolTipText = "两种排序：① 直接输入序号回车，整行移到该位置；② 选中行后按住上下拖动（蓝线=插入位置）";
             // 行内预览按钮：每行一个「预览」，点一下按当前这行的纸张/比例渲染打印效果看
             // （备注列已删：来源信息用不上，纸张/比例/预览才是核对要用的）
             DataGridViewButtonColumn prev = new DataGridViewButtonColumn
@@ -413,14 +498,13 @@ namespace MPlot
             _grid.Columns["cTitle"].Width = 220;
             _grid.Columns.Add("cRev", "版次 (B)");
             _grid.Columns["cRev"].Width = 70;
-            // 纸张列改下拉框：每行点一下就能改纸张（A0/A1/A2/A3/A4/加长/自定义），不用再双击打字
-            DataGridViewComboBoxColumn paperCol = new DataGridViewComboBoxColumn
+            // ★ v4.0.10：纸张列改为只读文本列，显示「幅面标签 (实际尺寸mm)」；单击格子弹两列面板选纸
+            //   （标准幅面 / 或加长 / 自定义纸张…），详见 PaperSelectForm。原下拉框保留在底部设行。
+            DataGridViewTextBoxColumn paperCol = new DataGridViewTextBoxColumn
             {
-                Name = "cPaper", HeaderText = "纸张 ▲", Width = 110,
-                FlatStyle = FlatStyle.Flat, DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
-                ToolTipText = "点此列头可统一修改全部图纸的纸张"
+                Name = "cPaper", HeaderText = "纸张 ▲", Width = 165, ReadOnly = true,
+                ToolTipText = "点单元格弹出选纸张面板：左列标准幅面，右列「或加长」，底部自定义纸张（宽×高可编辑）"
             };
-            foreach (string n in PaperPresets.Names) paperCol.Items.Add(n);
             _grid.Columns.Add(paperCol);
             _grid.Columns.Add("cDen", "比例 ▲");
             _grid.Columns["cDen"].Width = 84;
@@ -475,15 +559,69 @@ namespace MPlot
             return "";
         }
 
-        /// <summary>纸张列显示实际尺寸：预设只显示名称，自定义显示「自定义 宽×高mm」。</summary>
+        /// <summary>纸张列显示：标签 + 实际出纸尺寸（实测基准，v4.0.8）。自定义显示「自定义 宽×高mm」。</summary>
         private static string PaperDisplay(SheetItem s)
         {
             if (s.Config == null || s.Config.Paper == null) return "";
             PaperSpec p = s.Config.Paper;
+            SheetPrintSize sz = null;
+            try { sz = PrintSizing.Resolve(s, GlobalConfig.Current); } catch { }
+            double w = (sz != null && sz.Valid) ? sz.PaperWMm : p.WidthMm;
+            double h = (sz != null && sz.Valid) ? sz.PaperHMm : p.HeightMm;
+            string dim = w.ToString("0.#", CultureInfo.InvariantCulture)
+                       + "×" + h.ToString("0.#", CultureInfo.InvariantCulture);
             if (p.IsCustom)
-                return "自定义 " + p.WidthMm.ToString("0.#", CultureInfo.InvariantCulture)
-            + "×" + p.HeightMm.ToString("0.#", CultureInfo.InvariantCulture) + "mm";
-            return p.Preset?? "";
+            {
+                // v4.0.10：任意加长档显示「A2加长 925×420」；纯自定义显示「自定义 700×420mm」
+                string nm = (p.Preset ?? "").Trim();
+                if (nm.Length > 0 && nm != "自定义" && nm.EndsWith("加长", StringComparison.Ordinal))
+                    return nm + " " + dim;
+                return "自定义 " + dim + "mm";
+            }
+            string label = p.Preset ?? "";
+            if (PrintSizing.LabelMismatch(s, GlobalConfig.Current))
+                return label + " (实测" + dim + ")";
+            return label + " (" + dim + ")";
+        }
+
+        /// <summary>纸张格悬停：实测还原尺寸 / 识别幅面标签 / 将出纸张尺寸 三组数值一起给出（v4.0.8）。</summary>
+        private static string PaperTip(SheetItem s)
+        {
+            if (s.Config == null || s.Config.Paper == null) return "";
+            PaperSpec p = s.Config.Paper;
+            string pLabel = p.IsCustom
+                ? (((p.Preset ?? "").Trim().EndsWith("加长", StringComparison.Ordinal)) ? p.Preset : "自定义")
+                : (p.Preset ?? "");
+            string tip = "识别幅面标签：" + pLabel;
+            double mw = s.ModelWMm > 0 ? s.ModelWMm : s.WidthMm;
+            double mh = s.ModelHMm > 0 ? s.ModelHMm : s.HeightMm;
+            double sx = s.InsertScaleX > 0 ? s.InsertScaleX : 1;
+            double sy = s.InsertScaleY > 0 ? s.InsertScaleY : 1;
+            if (mw > 0 && mh > 0)
+            {
+                double bw = s.BlockWMm > 0 ? s.BlockWMm : mw / sx;
+                double bh = s.BlockHMm > 0 ? s.BlockHMm : mh / sy;
+                tip += "；实测还原：" + bw.ToString("0.#", CultureInfo.InvariantCulture)
+                    + "×" + bh.ToString("0.#", CultureInfo.InvariantCulture) + "mm";
+                if (Math.Abs(sx - 1) > 1e-6 || Math.Abs(sy - 1) > 1e-6)
+                    tip += "（插入比例 " + sx.ToString("0.##", CultureInfo.InvariantCulture)
+                        + (Math.Abs(sx - sy) > 1e-6 ? "×" + sy.ToString("0.##", CultureInfo.InvariantCulture) : "") + "）";
+            }
+            try
+            {
+                SheetPrintSize sz = PrintSizing.Resolve(s, GlobalConfig.Current);
+                if (sz.Valid)
+                {
+                    tip += "；将出纸张：" + sz.PaperWMm.ToString("0.##", CultureInfo.InvariantCulture)
+                        + "×" + sz.PaperHMm.ToString("0.##", CultureInfo.InvariantCulture) + "mm"
+                        + "；比例 1:" + sz.BaseDen.ToString("0.####", CultureInfo.InvariantCulture);
+                    if (sz.FromMeasured) tip += "（实测基准）";
+                }
+            }
+            catch { }
+            if (PrintSizing.LabelMismatch(s, GlobalConfig.Current))
+                tip += "\r\n⚠ 幅面标签与实际尺寸不一致；幅面名只作显示，实际出纸以「将出纸张」为准";
+            return tip;
         }
 
         /// <summary>图纸方向：图框实测宽 ≥ 高为横向，否则纵向；通用布局图无实测尺寸时按纸张（已旋转则换向）。</summary>
@@ -507,13 +645,17 @@ namespace MPlot
             return s.Config.Paper.Preset;
         }
 
-        /// <summary>行级手动分母是否生效：只有「自定义比例」模式下才生效；
-        /// 自动模式下行级手动分母一律不生效（第十一轮），显示与导出都按自动比例，
-        /// 否则格子里写 1:100*、实际打出的是自动比例，会误导人。</summary>
+        /// <summary>行级手动分母是否生效。
+        /// ★ v4.0.2 起：自动识别模式下也允许「显式手填锁定」——自动识别的 1:30.0715
+        /// 这类非标比例用户可以改成 1:20，改完 ManualScale=true，显示与导出都按锁定值，
+        /// 刷新/重扫不覆盖。没有锁定时才走自动反算（与第十一轮一致，避免打开格子看一眼
+        /// 就锁死）。手动比例模式保持原行为：Config.ScaleDenominator>0 即生效。</summary>
         private bool HasManualDen(SheetItem s)
         {
             if (s.Config == null || s.Config.ScaleDenominator <= 0) return false;
-            return _cfg == null || _cfg.ScaleMode != ScaleMode.AutoFromFrame;
+            if (_cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)
+                return s.ManualScale;   // 自动模式：只认用户显式锁定的行
+            return true;                // 其它模式（自定义等）：沿用原有配置行为
         }
 
         /// <summary>标称有效比例分母（不含留白）：手动分母优先（仅自定义比例模式），
@@ -535,6 +677,12 @@ namespace MPlot
             if (_cfg.ScaleMode == ScaleMode.AutoFromFrame)
             {
                 if (s.Config == null || s.Config.Paper == null) return 0;
+                try
+                {
+                    double ad = PrintSizing.AutoDen(s, _cfg);
+                    if (ad > 0) return ad;
+                }
+                catch { }
                 try { return PaperMatcher.ComputeScaleDenominator(s.WidthMm, s.HeightMm, s.Config, s.Rotated); }
                 catch { return 0; }
             }
@@ -549,6 +697,16 @@ namespace MPlot
         {
             if (HasManualDen(s))
                 return "1:" + s.Config.ScaleDenominator.ToString("0.####", CultureInfo.InvariantCulture) + "*";
+            try
+            {
+                // ★ v4.0.11：默认 1:100 兜底但短边校验未通过 → 比例列显示「待校准」（标橙）。
+                if (_cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)
+                {
+                    SheetPrintSize psz = PrintSizing.Resolve(s, _cfg);
+                    if (psz.Valid && psz.ScaleNeedsCheck) return "待校准";
+                }
+            }
+            catch { }
             double den = EffectiveDen(s);
             if (den <= 0)
             {
@@ -567,7 +725,33 @@ namespace MPlot
                 return "手动比例 1:" + s.Config.ScaleDenominator.ToString("0.####", CultureInfo.InvariantCulture) + "，不随纸张变化（双击清空=自动）";
             double den = EffectiveDen(s);
             if (den <= 0) return "";
-            string tip = "自动比例 1:" + den.ToString("0.####", CultureInfo.InvariantCulture) + "（实测÷纸张，改纸张即变）";
+            SheetPrintSize sz = null;
+            try { sz = PrintSizing.Resolve(s, _cfg); } catch { }
+            string tip;
+            if (sz != null && sz.Valid && sz.ScaleNeedsCheck)
+            {
+                tip = "⚠ 比例待校准：没读到块参照真实插入比例，按默认 1:100 换算出的幅面短边对不上标准幅面（可能不是 1:100 画的）。\r\n"
+                    + "请核对：在此格直接填正确比例（如 1:50 / 1:100）回车即锁定，或点纸张格选尺寸/自定义；\r\n"
+                    + "改好后右键「把选中行纸张存为图框库默认（同块名）」，同块名图框下次直接认。";
+            }
+            else if (sz != null && sz.Valid && sz.ScaleFromLibrary)
+            {
+                tip = "比例 1:" + den.ToString("0.####", CultureInfo.InvariantCulture)
+                    + "（按图框库默认纸张反推；改纸张即变）";
+            }
+            else if (sz != null && sz.Valid && sz.ScaleDefaulted)
+            {
+                tip = "默认比例 1:" + den.ToString("0.####", CultureInfo.InvariantCulture)
+                    + "（未读到块参照真实插入比例，按默认 1:100 计算并已通过短边校验；请核对，可在此格填正确比例回车锁定）";
+            }
+            else
+            {
+                tip = "自动比例 1:" + den.ToString("0.####", CultureInfo.InvariantCulture)
+                    + "（实测外框÷有效比例；改纸张即变）";
+            }
+            if (sz != null && sz.Valid)
+                tip += "；将出纸张 " + sz.PaperWMm.ToString("0.##", CultureInfo.InvariantCulture)
+                    + "×" + sz.PaperHMm.ToString("0.##", CultureInfo.InvariantCulture) + "mm";
             if (den >= 200) tip += "；超过 1:200，打印后文字可能偏小，请核对";
             return tip;
         }
@@ -606,7 +790,7 @@ namespace MPlot
                 s.DrawNo?? "",
                 s.Title?? "",
                 s.Rev?? "",
-                PaperPresetName(s),
+                PaperDisplay(s),
                 ScaleText(s),
                 string.IsNullOrEmpty(s.FileStem)? "": Naming.FullFileName(s),
                 // ★ 第二轮：未导出时状态列显示「图号图名是从哪来的」（属性/标题栏/区域校准…），
@@ -616,11 +800,21 @@ namespace MPlot
                 OrientText(s),
                 "删");
                 DataGridViewRow row = _grid.Rows[ri];
-                // 纸张格悬停显示完整尺寸（下拉只显示预设名，自定义的尺寸放提示里）
-                row.Cells[C_PAPER].ToolTipText = PaperDisplay(s);
+                // 纸张格悬停显示三组数值（实测/标签/将出纸张）；识别标签与实际出纸不一致时标橙提醒
+                row.Cells[C_PAPER].ToolTipText = PaperTip(s);
+                if (PrintSizing.LabelMismatch(s, _cfg))
+                    row.Cells[C_PAPER].Style.ForeColor = Color.DarkOrange;
                 // 比例格悬停说明自动/手动；1:200 以上标橙色，提醒打印后文字可能偏小
                 row.Cells[C_DEN].ToolTipText = ScaleTip(s);
-                if (EffectiveDen(s) >= 200) row.Cells[C_DEN].Style.ForeColor = Color.DarkOrange;
+                bool denNeedsCheck = false;
+                try
+                {
+                    SheetPrintSize pszDen = PrintSizing.Resolve(s, _cfg);
+                    denNeedsCheck = pszDen.Valid && pszDen.ScaleNeedsCheck;
+                }
+                catch { }
+                if (denNeedsCheck) row.Cells[C_DEN].Style.ForeColor = Color.DarkOrange;
+                else if (EffectiveDen(s) >= 200) row.Cells[C_DEN].Style.ForeColor = Color.DarkOrange;
                 DataGridViewCell sc = row.Cells[C_STATUS];
                 if (s.Status == SheetStatus.Success) sc.Style.ForeColor = Color.Green;
                 else if (s.Status == SheetStatus.Failed) sc.Style.ForeColor = Color.Red;
@@ -751,6 +945,13 @@ namespace MPlot
             // 纸张列是下拉框，只给预设名；同一预设不动（自定义的实测尺寸得以保留），
             // 下拉选「自定义」（不带尺寸）时用本行实测尺寸，不重置成 841×594
             string pn = Cell(gr, C_PAPER);
+            // ★ v4.0.5：纸张是否真的从旧值改了。必须在改 Config.Paper 之前按「旧配置」
+            //   算出用于判定手改的基准名：当前 FileStem 若本来就是按旧纸张算出来的规则名，
+            //   说明用户没手改过文件名，纸张变了就应当让文件名里的幅面标识跟着变。
+            string oldStemByRule = Naming.BuildFileName(s, _cfg, row + 1);
+            bool handEditedFile = !string.Equals((s.FileStem ?? "").Trim(),
+                                                 (oldStemByRule ?? "").Trim(), StringComparison.Ordinal);
+            bool paperChanged = false;
             if (!string.IsNullOrEmpty(pn))
             {
                 string name = pn.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0];
@@ -764,11 +965,13 @@ namespace MPlot
                 {
                     if (s.Config == null) s.Config = new FrameEntry();
                     s.Config.Paper = MakeCustomPaper(s);
+                    s.PaperManualOverride = true;   // ★ v4.0.8：用户显式改纸张，以用户指定尺寸为目标
                     // 改纸张，比例就跟回自动（与 ApplyPaperToSelected 同款规则）：
                     // 手动分母清掉，否则 A0 改 A3 后比例还锁在 1:100，整张图打不下、
                     // 只出局部（2026-11-19 真机反馈）。要锁定比例，改完纸张后再填分母。
                     s.Config.ScaleNumerator = 0;
                     s.Config.ScaleDenominator = 0;
+                    paperChanged = true;
                 }
                 else
                 {
@@ -777,11 +980,28 @@ namespace MPlot
                     {
                         if (s.Config == null) s.Config = new FrameEntry();
                         s.Config.Paper = ps;
+                        s.PaperManualOverride = true;   // ★ v4.0.8：用户显式改纸张，以用户指定尺寸为目标
                         // 改纸张，比例就跟回自动（同上）。
                         s.Config.ScaleNumerator = 0;
                         s.Config.ScaleDenominator = 0;
+                        paperChanged = true;
                     }
                 }
+            }
+            // ★ v4.0.5 根因修复：纸张变了，文件名里的「图框大小」必须同步变。
+            //   旧实现在 OnCellValueChanged 里重算一次 FileStem，但紧接着失焦触发的
+            //   CellEndEdit→SyncRow 又把文件名格里的旧显示值（还是旧幅面）写回，覆盖新名，
+            //   结果「打印纸张=A2+1/4、文件名却=…A1+1_4.pdf」。这里在 SyncRow 内直接按
+            //   新配置重算并同步写回格子，保证两个事件顺序下结果一致。手改过的名字保留。
+            if (paperChanged)
+            {
+                s.ManualScale = false;
+                if (!handEditedFile)
+                {
+                    s.FileStem = Naming.BuildFileName(s, _cfg, row + 1);
+                    gr.Cells[C_FILE].Value = Naming.FullFileName(s);
+                }
+                InvalidateDecisionIfTargetChanged(s);
             }
             // 注意：这里不读比例格。比例格显示的是自动算出来的“1:100”，
             // 若 SyncRow 把它当成手填分母锁死，之后改纸张比例再也不跟——
@@ -808,26 +1028,29 @@ namespace MPlot
                 double autoDen = EffectiveDenAuto(s);
                 if (autoDen > 0 && Math.Abs(den - autoDen) < 0.001)
                 {
-                    // 填的值就是自动值，恢复自动，不锁死
+                    // 填的值就是自动值，恢复自动，不锁死（含清掉 v4.0.2 的锁定标记）
                     if (s.Config != null) { s.Config.ScaleNumerator = 0; s.Config.ScaleDenominator = 0; }
-                }
-                else if (_cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)
-                {
-                    // 第十一轮：自动模式下手动分母不生效，填了也不存，避免又锁死。
-                    // 要锁定比例，先在打印设置里把出图比例改成「自定义比例」。
-                    Ui.Warn("当前是「自动按图框反算比例」模式，手动分母不会生效；要锁定比例，请先在打印设置里把出图比例改成「自定义比例」。");
+                    s.ManualScale = false;
                 }
                 else
                 {
+                    // ★ v4.0.2：自动识别模式下也接受手填锁定（如 1:30.0715 → 1:20）。
+                    // 只有用户真正改了比例格才走到这里（SyncRow 不读比例格），故可放心锁定。
                     if (s.Config == null) s.Config = new FrameEntry();
                     s.Config.ScaleNumerator = 1;
                     s.Config.ScaleDenominator = den;
+                    s.ManualScale = true;
                 }
             }
-            else if (s.Config != null)
+            else
             {
-                s.Config.ScaleNumerator = 0;
-                s.Config.ScaleDenominator = 0;
+                // 清空比例格 = 恢复自动识别
+                if (s.Config != null)
+                {
+                    s.Config.ScaleNumerator = 0;
+                    s.Config.ScaleDenominator = 0;
+                }
+                s.ManualScale = false;
             }
             RefreshGrid();
             if (row >= 0 && row < _grid.Rows.Count) _grid.Rows[row].Selected = true;
@@ -838,6 +1061,33 @@ namespace MPlot
         private void OnCellEndEdit(DataGridViewCellEventArgs e)
         {
             if (e.RowIndex < 0 || e.RowIndex >= _items.Count) return;
+            // ★ v4.0.10：序号列手填改顺序——不在 CellEndEdit 里同步重建网格（会触发
+            //   SetCurrentCellAddressCore 可重入异常），延后到本次编辑事件结束后再移动。
+            if (e.ColumnIndex == C_NO)
+            {
+                int row = e.RowIndex;
+                string raw = Cell(_grid.Rows[row], C_NO);
+                int target;
+                bool ok = int.TryParse((raw ?? "").Trim(), out target);
+                if (!ok || target < 1 || target > _items.Count)
+                {
+                    AcadUtil.Say("序号需为 1~" + _items.Count + " 的整数，已还原原序号");
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        RefreshGrid();
+                        if (row >= 0 && row < _grid.Rows.Count) _grid.Rows[row].Selected = true;
+                    }));
+                    return;
+                }
+                if (target - 1 == row) return;
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    MoveRowToPosition(row, target - 1);
+                }));
+                return;
+            }
             // ★ 第二轮：记住「这一行的图号/图名是人工改的」，供「定位图名/图号」批量重读时跳过。
             //   必须在 SyncRow（把格子值写回对象）之前比较，否则永远相等、记不下来。
             if (e.ColumnIndex == C_DN || e.ColumnIndex == C_TITLE)
@@ -854,7 +1104,46 @@ namespace MPlot
                 }
             }
             SyncRow(e.RowIndex);
-            if (e.ColumnIndex == C_DEN) SyncScaleCell(e.RowIndex);
+            if (e.ColumnIndex == C_DEN)
+            {
+                int rr = e.RowIndex;
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    SyncScaleCell(rr);
+                }));
+            }
+        }
+
+        /// <summary>★ v4.0.10：把 from 行整行移到 to 下标（0 基），重编序号并刷新（图面编号/导出/目录顺序同步）。</summary>
+        private void MoveRowToPosition(int from, int to)
+        {
+            if (from < 0 || from >= _items.Count) return;
+            if (to < 0) to = 0;
+            if (to >= _items.Count) to = _items.Count - 1;
+            if (to == from)
+            {
+                RefreshGrid();
+                if (from < _grid.Rows.Count) _grid.Rows[from].Selected = true;
+                return;
+            }
+            SheetItem s = _items[from];
+            _items.RemoveAt(from);
+            _items.Insert(to, s);
+            RenumberIndex();
+            RefreshGrid();
+            try
+            {
+                _grid.ClearSelection();
+                if (to < _grid.Rows.Count)
+                {
+                    _grid.Rows[to].Selected = true;
+                    _grid.CurrentCell = _grid.Rows[to].Cells[C_NO];
+                }
+            }
+            catch { }
+            try { SheetOrderOverlay.RefreshIfVisible(_items); } catch { }
+            Logger.Info("手填序号排序：第 " + (from + 1) + " 行移到第 " + (to + 1) + " 行，序号已重编");
         }
 
         private static string Cell(DataGridViewRow r, int c)
@@ -907,7 +1196,26 @@ namespace MPlot
 
         private void PaintRowNo(DataGridViewRowPostPaintEventArgs e)
         {
-            // 序号列已显示，这里不重复绘制；保留钩子以便将来加行号图标
+            // 序号列已显示，这里只负责拖动排序时的插入位置指示线（行顶/行底 3px 蓝线）
+            if (!_dragging || _dropPos < 0) return;
+            List<int> vis = VisibleIndices();
+            if (vis.Count == 0) return;
+            int drawRow;
+            bool bottom = false;
+            if (_dropPos <= 0) drawRow = vis[0];
+            else if (_dropPos >= vis.Count) { drawRow = vis[vis.Count - 1]; bottom = true; }
+            else drawRow = vis[_dropPos];
+            if (e.RowIndex != drawRow) return;
+            try
+            {
+                Rectangle r = e.RowBounds;
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(0, 120, 215)))
+                {
+                    int y = bottom ? r.Bottom - 3 : r.Top;
+                    e.Graphics.FillRectangle(b, r.Left, y, r.Width, 3);
+                }
+            }
+            catch { }
         }
 
         private List<int> SelectedIndices()
@@ -958,10 +1266,20 @@ namespace MPlot
                 && cur.WidthMm <= 10000 && cur.HeightMm <= 10000)
                 return cur.Clone();
 
-            double den = EffectiveDen(s);
-            if (den > 0 && s.WidthMm > 0 && s.HeightMm > 0)
+            // ★ v4.0.8：自动模式直接用实测基准解析出的目标纸张尺寸（含旋转归一）
+            try
             {
-                double w = s.WidthMm / den, h = s.HeightMm / den;
+                SheetPrintSize sz = PrintSizing.Resolve(s, _cfg);
+                if (sz.Valid && sz.FromMeasured)
+                    return new PaperSpec { Preset = "自定义", WidthMm = sz.PaperWMm, HeightMm = sz.PaperHMm, IsCustom = true };
+            }
+            catch { }
+            double den = EffectiveDen(s);
+            double mw = s.ModelWMm > 0 ? s.ModelWMm : s.WidthMm;
+            double mh = s.ModelHMm > 0 ? s.ModelHMm : s.HeightMm;
+            if (den > 0 && mw > 0 && mh > 0)
+            {
+                double w = Math.Max(mw, mh) / den, h = Math.Min(mw, mh) / den;
                 if (w > 0 && h > 0 && w <= 10000 && h <= 10000)
                     return new PaperSpec { Preset = "自定义", WidthMm = w, HeightMm = h, IsCustom = true };
             }
@@ -983,45 +1301,313 @@ namespace MPlot
         private void ApplyPaperToSelected()
         {
             List<int> idx = TargetIndices();
-            if (!ConfirmBatch("把纸张改成「" + (_paper.Text ?? "").Trim() + "」", idx.Count)) return;
+            if (idx.Count == 0) { Ui.Warn("清单为空"); return; }
             string pt = (_paper.Text ?? "").Trim();
             PaperSpec ps = PaperPresets.Get(pt);
             if (ps == null) return;
+            // ★ P0-8：选「自定义」时用还原后的真实纸张尺寸，绝不能用模型实测尺寸
+            if (pt == "自定义")
+                ApplyPaperSpecs(idx, delegate(SheetItem s) { return MakeCustomPaper(s); }, "把纸张改成「自定义」");
+            else
+            {
+                PaperSpec template = ps.Clone();
+                ApplyPaperSpecs(idx, delegate(SheetItem s) { return template.Clone(); }, "把纸张改成「" + pt + "」");
+            }
+        }
+
+        /// <summary>
+        /// v4.0.10：统一的「按选中行套用纸张」实现（顶部「应用」、纸张列面板、自定义尺寸、图框库都用它）：
+        ///   · 每行独立一份 PaperSpec（旧实现多行共享同一对象，改一张串改全部）；
+        ///   · 手改过的文件名保留不动、只计数告知；其余按新纸张重算文件名中的图幅；
+        ///   · 改纸张即清掉手动锁定的比例、标记 PaperManualOverride（之后重扫/校准不覆盖）。
+        /// </summary>
+        private void ApplyPaperSpecs(List<int> idx, Func<SheetItem, PaperSpec> build, string actionLabel)
+        {
+            if (idx == null || idx.Count == 0) { Ui.Warn("清单为空"); return; }
+            if (!ConfirmBatch(actionLabel, idx.Count)) return;
             int keptManual = 0;
             foreach (int i in idx)
             {
-                // ★ 2026-12-12 第三轮：改纸张只重算「按命名规则算出来的」文件名，
-                //   用户手改过的文件名绝不覆盖（审计 P1：旧实现无条件 BuildFileName，
-                //   用户改了 12 张的文件名，批量把 A0 改成 A3 之后全部被打回默认名）。
-                //   判定方法：现名 ≠ 用改之前的配置按规则算出的名字 = 手改过。
-                string oldStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
-                bool handEdited = !string.Equals((_items[i].FileStem ?? "").Trim(),
+                if (i < 0 || i >= _items.Count) continue;
+                SheetItem s = _items[i];
+                // 判定方法：现名 ≠ 用改之前的配置按规则算出的名字 = 手改过。
+                string oldStem = Naming.BuildFileName(s, _cfg, i + 1);
+                bool handEdited = !string.Equals((s.FileStem ?? "").Trim(),
                                                  (oldStem ?? "").Trim(), StringComparison.Ordinal);
-
-                if (_items[i].Config == null) _items[i].Config = new FrameEntry();
-                // ★ P0-8：选「自定义」时用还原后的真实纸张尺寸，绝不能用模型实测尺寸
-                if (pt == "自定义")
-                    _items[i].Config.Paper = MakeCustomPaper(_items[i]);
-                else
-                    // ★ 每行独立一份 PaperSpec：旧实现多行共享同一个对象，改一张串改全部（审计 P2）
-                    _items[i].Config.Paper = ps.Clone();
-                // 改纸张，比例就跟回自动：手动分母清掉，否则 A0 改 A3 后比例还锁在
-                // 1:100，整张图打不下、只出局部（2026-11-19 真机反馈：A0→A3 只打了局部）。
-                // 要锁定比例，改完纸张后再在比例格里填分母（或顶部「应用比例」）。
-                _items[i].Config.ScaleNumerator = 0;
-                _items[i].Config.ScaleDenominator = 0;
-                // 文件名里的「图框大小」取自纸张：改纸张必须同步重算文件名，
-                // 否则纸张列变了、文件名还留着旧的 _自定义（2026-11-19 真机反馈）。
-                // 手改过的名字跳过重算，只计数，事后明确告知。
+                PaperSpec ps = null;
+                try { ps = build(s); } catch (Exception ex) { Logger.Verbose("生成纸张规格失败：" + ex.Message); }
+                if (ps == null) continue;
+                if (s.Config == null) s.Config = new FrameEntry();
+                s.Config.Paper = ps;
+                s.PaperManualOverride = true;   // ★ v4.0.8：用户显式指定纸张/尺寸
+                // 改纸张，比例就跟回自动：手动分母清掉，否则 A0 改 A3 后比例还锁在 1:100，
+                // 整张图打不下、只出局部（2026-11-19 真机反馈）。要锁定比例，改完纸张后再填分母。
+                s.Config.ScaleNumerator = 0;
+                s.Config.ScaleDenominator = 0;
+                s.ManualScale = false;
                 if (handEdited) keptManual++;
-                else _items[i].FileStem = Naming.BuildFileName(_items[i], _cfg, i + 1);
-                InvalidateDecisionIfTargetChanged(_items[i]);   // ★ P0-13
+                else s.FileStem = Naming.BuildFileName(s, _cfg, i + 1);
+                InvalidateDecisionIfTargetChanged(s);   // ★ P0-13
             }
             RenumberIndex();
             RefreshGrid();
+            try
+            {
+                _grid.ClearSelection();
+                foreach (int i in idx)
+                    if (i >= 0 && i < _grid.Rows.Count && _grid.Rows[i].Visible) _grid.Rows[i].Selected = true;
+            }
+            catch { }
             if (keptManual > 0)
                 Ui.Info("已改纸张。其中 " + keptManual + " 行的文件名是你手动改过的，已保留不动；"
                     + "要按新纸张重新生成文件名，选中这些行点右键「应用命名规则」。");
+        }
+
+        /// <summary>v4.0.12：加长档：档位锁定到基档，短边=基档短边，长边=图框实际长边（不小于基档），
+        /// 先按 MSteel 长边分数档位表自动匹配（A1+1/4 1051×594 等），匹配不到才落「A1加长 实测长×短」；
+        /// 比例仍按实测反算（1:100 的图选完加长仍是 1:100，不再被库里的标准档带成 1:125/1:150）。</summary>
+        private PaperSpec BuildExtendedPaper(SheetItem s, string baseName)
+        {
+            PaperSpec bs = PaperPresets.Get(baseName);
+            double baseLong = Math.Max(bs.WidthMm, bs.HeightMm);
+            double baseShort = Math.Min(bs.WidthMm, bs.HeightMm);
+            double w = 0, h = 0;
+            // 取「实测还原」尺寸：必须同时清掉手动覆盖和「库纸张优先」两个标记，
+            // 否则库里的 A1 会盖过图框实际尺寸，选加长反而按 A1 算出 1:125。
+            bool oldOv = s.PaperManualOverride;
+            bool oldLib = s.PaperFromLibrary;
+            try
+            {
+                s.PaperManualOverride = false;
+                s.PaperFromLibrary = false;
+                SheetPrintSize sz = PrintSizing.Resolve(s, _cfg);
+                if (sz.Valid && sz.FromMeasured) { w = sz.PaperWMm; h = sz.PaperHMm; }
+            }
+            catch { }
+            finally { s.PaperManualOverride = oldOv; s.PaperFromLibrary = oldLib; }
+            // 兜底：块定义本身就是纸面尺寸时（块局部宽高 10~5000mm）直接用它，
+            // 不依赖 PrintSizing 的猜测结果（例如块里画了比例、y 方向又被拉伸的图框）。
+            if (w <= 0 || h <= 0)
+            {
+                double bw = s.BlockWMm, bh = s.BlockHMm;
+                if (bw >= 10 && bw <= 5000 && bh >= 10 && bh <= 5000)
+                { w = Math.Max(bw, bh); h = Math.Min(bw, bh); }
+            }
+            if (w <= 0 || h <= 0)
+            {
+                PaperSpec cur = s.Config == null ? null : s.Config.Paper;
+                if (cur != null && cur.WidthMm > 0 && cur.HeightMm > 0)
+                {
+                    w = Math.Max(cur.WidthMm, cur.HeightMm);
+                    h = Math.Min(cur.WidthMm, cur.HeightMm);
+                }
+            }
+            if (w <= 0 || h <= 0) { w = baseLong; h = baseShort; }
+            double longSide = Math.Max(w, h);
+            // 图框长边小于基档标准长边（说明它本来就是标准档而不是加长）→ 按基档标准给，不硬造加长
+            double useLong = longSide > baseLong * 1.005 ? longSide : baseLong;
+            double useShort = baseShort;
+            if (useLong <= baseLong + 0.5) return bs.Clone();
+            PaperSpec g = PaperPresets.Guess(useLong, useShort);
+            if (g != null && !g.IsCustom && g.Preset != null
+                && g.Preset.StartsWith(baseName + "+", StringComparison.OrdinalIgnoreCase))
+                return g;
+            return new PaperSpec { Preset = baseName + "加长", WidthMm = useLong, HeightMm = useShort, IsCustom = true };
+        }
+
+        /// <summary>v4.0.10：点纸张格 → 两列选纸张面板（左标准幅面 / 右「或加长」/ 底自定义纸张）。</summary>
+        private void OpenPaperPanelForCell(int row)
+        {
+            if (row < 0 || row >= _items.Count) return;
+            try { if (_grid.IsCurrentCellInEditMode) _grid.EndEdit(); } catch { }
+            if (!_grid.Rows[row].Selected)
+            {
+                _grid.ClearSelection();
+                _grid.Rows[row].Selected = true;
+            }
+            OpenPaperPanel();
+        }
+
+        /// <summary>打开选纸张面板并应用结果到选中行（点外/Esc/取消 = 不改）。</summary>
+        private void OpenPaperPanel()
+        {
+            List<int> idx = SelectedIndices();
+            if (idx.Count == 0)
+            {
+                int r = _grid.CurrentCell != null ? _grid.CurrentCell.RowIndex : -1;
+                if (r >= 0 && r < _items.Count) idx.Add(r);
+            }
+            if (idx.Count == 0) { Ui.Warn("请先选中要改纸张的行"); return; }
+            SheetItem first = _items[idx[0]];
+            double pw = 0, ph = 0;
+            try
+            {
+                SheetPrintSize sz = PrintSizing.Resolve(first, _cfg);
+                if (sz.Valid && sz.FromMeasured) { pw = sz.PaperWMm; ph = sz.PaperHMm; }
+            }
+            catch { }
+            if (pw <= 0 || ph <= 0)
+            {
+                PaperSpec cp = first.Config == null ? null : first.Config.Paper;
+                if (cp != null) { pw = cp.WidthMm; ph = cp.HeightMm; }
+            }
+            if (pw <= 0 || ph <= 0) { pw = 841; ph = 594; }
+            PaperPick pick = null;
+            using (PaperSelectForm pf = new PaperSelectForm(idx.Count, pw, ph))
+            {
+                if (pf.ShowDialog(this) != DialogResult.OK) return;
+                pick = pf.Pick;
+            }
+            if (pick == null || pick.Kind == PaperPickKind.None) return;
+            if (pick.Kind == PaperPickKind.Standard)
+            {
+                string bn = pick.BaseName;
+                ApplyPaperSpecs(idx, delegate(SheetItem s) { return PaperPresets.Get(bn); },
+                    "把纸张改成「" + bn + "」");
+            }
+            else if (pick.Kind == PaperPickKind.Extended)
+            {
+                string bn = pick.BaseName;
+                ApplyPaperSpecs(idx, delegate(SheetItem s) { return BuildExtendedPaper(s, bn); },
+                    "把纸张改成「" + bn + "加长（按实测自动匹配档位）」");
+            }
+            else if (pick.Kind == PaperPickKind.Custom)
+            {
+                double cw = pick.WidthMm, ch = pick.HeightMm;
+                ApplyPaperSpecs(idx, delegate(SheetItem s)
+                {
+                    return new PaperSpec { Preset = "自定义", WidthMm = cw, HeightMm = ch, IsCustom = true };
+                }, "把纸张改成自定义 " + cw.ToString("0.##", CultureInfo.InvariantCulture)
+                    + "×" + ch.ToString("0.##", CultureInfo.InvariantCulture) + "mm");
+            }
+        }
+
+        /// <summary>v4.0.10：对选中行打开「自定义纸张」小对话框（宽×高 mm，10~5000 可带小数），
+        /// 预填本行当前纸张尺寸；确定后应用到选中行并以用户值为准（PaperManualOverride=true）。</summary>
+        private void EditPaperDialog()
+        {
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            List<int> idx = SelectedIndices();
+            if (idx.Count == 0 && _grid.CurrentCell != null
+                && _grid.CurrentCell.RowIndex >= 0 && _grid.CurrentCell.RowIndex < _items.Count)
+                idx.Add(_grid.CurrentCell.RowIndex);
+            if (idx.Count == 0) { Ui.Warn("请先选中要改纸张尺寸的行"); return; }
+            SheetItem first = _items[idx[0]];
+            double pw = 0, ph = 0;
+            try
+            {
+                SheetPrintSize sz = PrintSizing.Resolve(first, _cfg);
+                if (sz.Valid && sz.FromMeasured) { pw = sz.PaperWMm; ph = sz.PaperHMm; }
+            }
+            catch { }
+            if (pw <= 0 || ph <= 0)
+            {
+                PaperSpec cp = first.Config == null ? null : first.Config.Paper;
+                if (cp != null) { pw = cp.WidthMm; ph = cp.HeightMm; }
+            }
+            if (pw <= 0 || ph <= 0) { pw = 841; ph = 594; }
+            using (PaperSizeForm sf = new PaperSizeForm(pw, ph))
+            {
+                if (sf.ShowDialog(this) != DialogResult.OK) return;
+                double cw = sf.WidthMm, ch = sf.HeightMm;
+                ApplyPaperSpecs(idx, delegate(SheetItem s)
+                {
+                    return new PaperSpec { Preset = "自定义", WidthMm = cw, HeightMm = ch, IsCustom = true };
+                }, "把纸张改成自定义 " + cw.ToString("0.##", CultureInfo.InvariantCulture)
+                    + "×" + ch.ToString("0.##", CultureInfo.InvariantCulture) + "mm");
+            }
+        }
+
+        /// <summary>v4.0.10：把本行纸张存为图框库同块名的默认纸张（存后下次框选/扫描同块名图框直接用）。
+        /// 块名未在库里则新增一条（不再靠识别猜）。</summary>
+        private void SavePaperAsLibraryDefault()
+        {
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            List<int> idx = SelectedIndices();
+            if (idx.Count == 0 && _grid.CurrentCell != null
+                && _grid.CurrentCell.RowIndex >= 0 && _grid.CurrentCell.RowIndex < _items.Count)
+                idx.Add(_grid.CurrentCell.RowIndex);
+            if (idx.Count == 0) { Ui.Warn("请先选中要保存纸张的行"); return; }
+            try
+            {
+                FrameLibrary lib = FrameLibrary.Load();
+                if (lib.Frames == null) lib.Frames = new List<FrameEntry>();
+                int updated = 0, added = 0, skipped = 0;
+                foreach (int i in idx)
+                {
+                    if (i < 0 || i >= _items.Count) continue;
+                    SheetItem s = _items[i];
+                    string bn = (s.BlockName ?? "").Trim();
+                    PaperSpec pp = LibraryPaperFor(s);
+                    if (bn.Length == 0 || pp == null) { skipped++; continue; }
+                    FrameEntry hit = null;
+                    foreach (FrameEntry f in lib.Frames)
+                        if (!f.Deleted && string.Equals((f.BlockName ?? "").Trim(), bn, StringComparison.OrdinalIgnoreCase))
+                        { hit = f; break; }
+                    if (hit != null)
+                    {
+                        hit.Paper = pp.Clone();
+                        updated++;
+                    }
+                    else
+                    {
+                        FrameEntry nf = new FrameEntry
+                        {
+                            BlockName = bn, Paper = pp.Clone(), Priority = 10,
+                            NameTemplate = Naming.DefaultTemplate
+                        };
+                        lib.Frames.Add(nf);
+                        added++;
+                    }
+                }
+                if (updated + added > 0)
+                {
+                    lib.Save();
+                    Logger.Info("纸张存为图框库默认：更新 " + updated + " 条，新增 " + added + " 条");
+                    Ui.Info("已存为图框库默认纸张：更新 " + updated + " 条、新增 " + added + " 条"
+                        + (skipped > 0 ? "（跳过 " + skipped + " 行：无块名或无纸张）" : "")
+                        + "。\r\n下次扫描/框选同块名图框时直接使用该纸张。");
+                }
+                else Ui.Warn("没有可保存的纸张（选中行没有块名或没有纸张规格）。");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("存为图框库默认纸张失败：" + ex.Message);
+                Ui.Warn("保存到图框库失败：" + ex.Message);
+            }
+        }
+
+        /// <summary>★ v4.0.11：存图框库默认时，若当前纸张是「比例画进块里」留下的巨大自定义
+        /// （如 92500×42000），按实际将出纸张（实测÷比例，如 925×420）存，下次同块名按它反推直接认。</summary>
+        private PaperSpec LibraryPaperFor(SheetItem s)
+        {
+            if (s == null || s.Config == null || s.Config.Paper == null) return null;
+            PaperSpec pp = s.Config.Paper;
+            bool huge = pp.WidthMm < 10 || pp.HeightMm < 10 || pp.WidthMm > 5000 || pp.HeightMm > 5000;
+            try
+            {
+                SheetPrintSize sz = PrintSizing.Resolve(s, _cfg);
+                if (sz.Valid)
+                {
+                    bool targetSane = sz.PaperWMm >= 10 && sz.PaperWMm <= 5000
+                                   && sz.PaperHMm >= 10 && sz.PaperHMm <= 5000;
+                    bool differs = Math.Abs(sz.PaperWMm - pp.WidthMm) > 0.05
+                                || Math.Abs(sz.PaperHMm - pp.HeightMm) > 0.05;
+                    if (targetSane && (huge || (pp.IsCustom && differs)))
+                    {
+                        string nm = (pp.Preset ?? "").Trim();
+                        if (nm.Length == 0) nm = "自定义";
+                        return new PaperSpec
+                        {
+                            Preset = nm, WidthMm = sz.PaperWMm, HeightMm = sz.PaperHMm, IsCustom = true
+                        };
+                    }
+                }
+            }
+            catch { }
+            return pp.Clone();
         }
 
         private void ApplyDenToSelected()
@@ -1032,21 +1618,16 @@ namespace MPlot
             if (!double.TryParse(_den.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out den) || den < 0)
             { Ui.Warn("比例分母请填大于等于 0 的数字，例如 100；填 0 = 清回自动"); return;}
             if (!ConfirmBatch(den == 0 ? "把比例清回自动" : ("把比例锁定为 1:" + den.ToString("0.####", CultureInfo.InvariantCulture)), idx.Count)) return;
-            // 第十一轮：自动模式下填正数分母不生效（行级手动分母不存），提示改模式；
-            // 填 0 本来就是清回自动，照常执行（正好清掉旧清单里被锁死的行）。
-            if (den > 0 && _cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)
-            {
-                Ui.Warn("当前是「自动按图框反算比例」模式，手动分母不会生效；要锁定比例，请先在打印设置里把出图比例改成「自定义比例」。");
-                return;
-            }
+            // ★ v4.0.2：填 0 = 清回自动识别（解锁）；填正数 = 锁定手动比例，
+            // 自动识别模式下同样生效（不再要求先切「自定义比例」模式）。
             foreach (int i in idx)
             {
                 if (_items[i].Config == null) _items[i].Config = new FrameEntry();
-                // 填 0 = 清回自动（解锁被锁死的行）；填正数 = 锁定手动比例
                 if (den == 0)
                 {
                     _items[i].Config.ScaleNumerator = 0;
                     _items[i].Config.ScaleDenominator = 0;
+                    _items[i].ManualScale = false;
                 }
                 else
                 {
@@ -1056,15 +1637,85 @@ namespace MPlot
                     {
                         _items[i].Config.ScaleNumerator = 0;
                         _items[i].Config.ScaleDenominator = 0;
+                        _items[i].ManualScale = false;
                     }
                     else
                     {
                         _items[i].Config.ScaleNumerator = 1;
                         _items[i].Config.ScaleDenominator = den;
+                        _items[i].ManualScale = true;
                     }
                 }
             }
             RefreshGrid();
+        }
+
+        /// <summary>v4.0.2：行 identity = 块名 + 窗口中心（整表重扫后据此找回同一张图的手动比例）。</summary>
+        private static string SheetKey(SheetItem s)
+        {
+            if (s == null) return "";
+            double cx = (s.WindowWcs.MinPoint.X + s.WindowWcs.MaxPoint.X) * 0.5;
+            double cy = (s.WindowWcs.MinPoint.Y + s.WindowWcs.MaxPoint.Y) * 0.5;
+            return (s.BlockName ?? "") + "|"
+                 + cx.ToString("F1", CultureInfo.InvariantCulture) + ","
+                 + cy.ToString("F1", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>v4.0.2：整表重扫前快照所有手动锁定比例，重扫后按块名+窗口写回。</summary>
+        private Dictionary<string, KeyValuePair<double, double>> CaptureManualScales()
+        {
+            Dictionary<string, KeyValuePair<double, double>> snap =
+                new Dictionary<string, KeyValuePair<double, double>>();
+            for (int i = 0; i < _items.Count; i++)
+            {
+                SheetItem s = _items[i];
+                if (s.ManualScale && s.Config != null && s.Config.ScaleDenominator > 0)
+                    snap[SheetKey(s)] = new KeyValuePair<double, double>(
+                        s.Config.ScaleNumerator, s.Config.ScaleDenominator);
+            }
+            return snap;
+        }
+
+        private void RestoreManualScales(Dictionary<string, KeyValuePair<double, double>> snap)
+        {
+            if (snap == null || snap.Count == 0) return;
+            int n = 0;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                SheetItem s = _items[i];
+                KeyValuePair<double, double> v;
+                if (!snap.TryGetValue(SheetKey(s), out v)) continue;
+                if (s.Config == null) s.Config = new FrameEntry();
+                s.Config.ScaleNumerator = v.Key;
+                s.Config.ScaleDenominator = v.Value;
+                s.ManualScale = true;
+                n++;
+            }
+            if (n > 0) Logger.Info("重新识别后恢复 " + n + " 行手动锁定比例（纸张幅面按新识别结果）");
+        }
+
+        /// <summary>★ v4.0.2：把选中行的比例恢复成自动识别（清手动锁定），不改纸张幅面。</summary>
+        private void RestoreAutoScale()
+        {
+            List<int> idx = TargetIndices();
+            if (idx.Count == 0) { Ui.Warn("清单为空"); return; }
+            int n = 0;
+            foreach (int i in idx)
+            {
+                SheetItem s = _items[i];
+                if (!s.ManualScale) continue;
+                if (s.Config != null)
+                {
+                    s.Config.ScaleNumerator = 0;
+                    s.Config.ScaleDenominator = 0;
+                }
+                s.ManualScale = false;
+                n++;
+            }
+            RefreshGrid();
+            Ui.Info(n > 0
+                ? "已把 " + n + " 行的比例恢复为自动识别（纸张幅面不变）。"
+                : "所选行没有手动锁定的比例，无需恢复。");
         }
 
         /// <summary>应用命名规则：按当前命名模板重新生成选中行（没选中则全部可见行）的文件名。</summary>
@@ -1134,6 +1785,100 @@ namespace MPlot
                 int i = _items.IndexOf(s);
                 if (i >= 0 && i < _grid.Rows.Count) _grid.Rows[i].Selected = true;
             }
+        }
+
+        // ================================================================ 选中行拖动排序（v4.0.9）
+        /// <summary>按住选中的行上下拖动：开始拖动时选中集已确定（多选则整块移动，保持相对顺序）。</summary>
+        private void BeginRowDrag()
+        {
+            _dragPending = false;
+            if (_items.Count == 0) return;
+            if (_dragRow < 0 || _dragRow >= _items.Count) _dragRow = 0;
+            if (!_grid.Rows[_dragRow].Selected)
+            {
+                _grid.ClearSelection();
+                _grid.Rows[_dragRow].Selected = true;
+            }
+            List<SheetItem> items = new List<SheetItem>();
+            foreach (int i in SelectedIndices()) items.Add(_items[i]);
+            if (items.Count == 0) return;
+            _dragItems = items;
+            _dragging = true;
+            _dropPos = -1;
+            try { _grid.Cursor = Cursors.SizeNS; } catch { }
+        }
+
+        /// <summary>按鼠标 Y 计算插入边界（0..可见行数）：落在行上半 → 该行前，下半 → 下一行前。</summary>
+        private void UpdateRowDrag(int y)
+        {
+            if (!_dragging) return;
+            List<int> vis = VisibleIndices();
+            if (vis.Count == 0) { _dropPos = 0; return; }
+            int pos = vis.Count;
+            for (int k = 0; k < vis.Count; k++)
+            {
+                Rectangle rr = _grid.GetRowDisplayRectangle(vis[k], false);
+                if (rr.Height <= 0) continue;
+                int mid = rr.Top + rr.Height / 2;
+                if (y < mid) { pos = k; break; }
+            }
+            if (pos != _dropPos)
+            {
+                _dropPos = pos;
+                _grid.Invalidate();
+            }
+            try { _grid.Cursor = Cursors.SizeNS; } catch { }
+        }
+
+        private void EndRowDrag(bool apply)
+        {
+            List<SheetItem> moved = _dragItems;
+            int pos = _dropPos;
+            bool doApply = apply && _dragging && moved != null && moved.Count > 0 && pos >= 0;
+            _dragPending = false; _dragging = false; _dragRow = -1; _dropPos = -1;
+            _dragItems = new List<SheetItem>();
+            try { _grid.Cursor = Cursors.Default; } catch { }
+            try { _grid.Invalidate(); } catch { }
+            if (!doApply) return;
+            _suppressPaperClick = true;
+            MoveItemsToBoundary(moved, pos);
+        }
+
+        /// <summary>
+        /// 把选中的一组图纸移到当前可见顺序的 boundary 位置（0=第一行前，可见行数=最后一行后），
+        /// 其余行相对顺序不变；随后重编序号并刷新（图面编号/导出顺序/目录顺序同步）。
+        /// </summary>
+        private void MoveItemsToBoundary(List<SheetItem> moved, int boundary)
+        {
+            if (moved == null || moved.Count == 0) return;
+            List<int> vis = VisibleIndices();
+            HashSet<SheetItem> moveSet = new HashSet<SheetItem>(moved);
+            SheetItem anchor = null;
+            for (int k = Math.Max(0, boundary); k < vis.Count; k++)
+            {
+                SheetItem cand = _items[vis[k]];
+                if (!moveSet.Contains(cand)) { anchor = cand; break; }
+            }
+            List<SheetItem> ordered = new List<SheetItem>();
+            for (int i = 0; i < _items.Count; i++)
+                if (moveSet.Contains(_items[i])) ordered.Add(_items[i]);
+            foreach (SheetItem s in ordered) _items.Remove(s);
+            int insertAt = anchor != null ? _items.IndexOf(anchor) : _items.Count;
+            if (insertAt < 0) insertAt = _items.Count;
+            _items.InsertRange(insertAt, ordered);
+            RenumberIndex();
+            RefreshGrid();
+            try
+            {
+                _grid.ClearSelection();
+                foreach (SheetItem s in ordered)
+                {
+                    int i = _items.IndexOf(s);
+                    if (i >= 0 && i < _grid.Rows.Count && _grid.Rows[i].Visible) _grid.Rows[i].Selected = true;
+                }
+            }
+            catch { }
+            Logger.Info("清单拖动排序：移动 " + ordered.Count + " 行插入到第 " + (insertAt + 1) + " 行前，序号已重编");
         }
 
         /// <summary>排序：默认顺序 = 扫描顺序（Seq）；图号/图名用自然排序；纸张按面积再按名称。排序后恢复选中。</summary>
@@ -1566,6 +2311,7 @@ namespace MPlot
             double ttx0 = 0, tty0 = 0, ttx1 = 0, tty1 = 0;
             bool hasDn = false, hasTt = false;
             string dnText = "", ttText = "";
+            Point3d dnCenter = Point3d.Origin, ttCenter = Point3d.Origin;
 
             using (Ui.StartInteraction(this))
             {
@@ -1584,9 +2330,10 @@ namespace MPlot
                     if (!TryToLocalNorm(geom, rect, out dnx0, out dny0, out dnx1, out dny1))
                     { Ui.Warn("这个范围换算不到图框内（可能框到图框外面了），请重框"); continue; }
                     AttrReader.SetScanSpace(ownerBtr);
-                    string v = AttrReader.ReadRegionValue(rect, "drawno");
+                    Point3d vc;
+                    string v = AttrReader.ReadRegionValueDetailed(rect, "drawno", out vc);
                     AttrReader.SetScanSpace(ObjectId.Null);
-                    if (ConfirmRead("图号", v)) { hasDn = true; dnText = v; }
+                    if (ConfirmRead("图号", v)) { hasDn = true; dnText = v; dnCenter = vc; }
                 }
 
                 // ② 图名
@@ -1599,9 +2346,10 @@ namespace MPlot
                     if (!TryToLocalNorm(geom, rect, out ttx0, out tty0, out ttx1, out tty1))
                     { Ui.Warn("这个范围换算不到图框内（可能框到图框外面了），请重框"); continue; }
                     AttrReader.SetScanSpace(ownerBtr);
-                    string v = AttrReader.ReadRegionValue(rect, "title");
+                    Point3d vc;
+                    string v = AttrReader.ReadRegionValueDetailed(rect, "title", out vc);
                     AttrReader.SetScanSpace(ObjectId.Null);
-                    if (ConfirmRead("图名", v)) { hasTt = true; ttText = v; }
+                    if (ConfirmRead("图名", v)) { hasTt = true; ttText = v; ttCenter = vc; }
                 }
             }
             AttrReader.SetScanSpace(ObjectId.Null);
@@ -1632,13 +2380,21 @@ namespace MPlot
             if (hasDn)
             {
                 entry.DnX0 = dnx0; entry.DnY0 = dny0; entry.DnX1 = dnx1; entry.DnY1 = dny1;
-                entry.DnAnchorX = (dnx0 + dnx1) / 2; entry.DnAnchorY = (dny0 + dny1) / 2;
+                double ax, ay;
+                if (!TryLocalNormPoint(geom, dnCenter, out ax, out ay))
+                { ax = (dnx0 + dnx1) / 2; ay = (dny0 + dny1) / 2; }
+                entry.DnAnchorX = Math.Max(0, Math.Min(1, ax));
+                entry.DnAnchorY = Math.Max(0, Math.Min(1, ay));
                 entry.DnSample = dnText; entry.ReadDrawNo = true;
             }
             if (hasTt)
             {
                 entry.TtX0 = ttx0; entry.TtY0 = tty0; entry.TtX1 = ttx1; entry.TtY1 = tty1;
-                entry.TtAnchorX = (ttx0 + ttx1) / 2; entry.TtAnchorY = (tty0 + tty1) / 2;
+                double ax, ay;
+                if (!TryLocalNormPoint(geom, ttCenter, out ax, out ay))
+                { ax = (ttx0 + ttx1) / 2; ay = (tty0 + tty1) / 2; }
+                entry.TtAnchorX = Math.Max(0, Math.Min(1, ax));
+                entry.TtAnchorY = Math.Max(0, Math.Min(1, ay));
                 entry.TtSample = ttText; entry.ReadTitle = true;
             }
             try { _lib.Save(); }
@@ -1662,11 +2418,26 @@ namespace MPlot
                             if (br == null) { skippedOther++; continue; }
                             AttrReader.SetScanSpace(br.OwnerId);
                             SheetMeta meta = AttrReader.Read(br, tr, entry, it.WindowWcs, true);
+                            // ★ v4.0.22：校准后必须按刚保存的锚点/区域再细化一次；旧实现只读属性，
+                            //   图上属性为空或与标题栏文字不一致时，校准完清单仍显示错值。
+                            try
+                            {
+                                FrameScanner.FrameGeom gCal = FrameScanner.BuildGeom(br, tr, it.WindowWcs);
+                                FrameScanner.ApplyRegionAnchor(entry, gCal, meta, entry.HasDnAnchor, entry.HasTtAnchor);
+                            }
+                            catch (Exception exCal) { Logger.Verbose("校准重读锚点细化失败：" + exCal.Message); }
                             it.DrawNo = meta.DrawNo ?? "";
                             it.Title = meta.Title ?? "";
                             it.Rev = meta.Rev ?? "";
-                            it.Config = entry.Clone();
+                            // ★ 第二轮审核（第三方报告 P0-4）：定位校准只更新图号/图名/版次，
+                            //   不再整份 Clone 覆盖本行 Config。旧代码把本行配置整份替换成库默认，会把
+                            //   用户在清单里逐行改过的纸张/比例/模板悄悄改回图框库的默认值——
+                            //   同块名两张图设了不同纸张时，校准任意一张的图号，另一张纸张一并被改。
+                            //   校准的是图号图名锚点，与纸张比例无关，故这里保留本行 Config 原样。
                             it.MetaSource = "区域校准";
+                            // ★ v4.0.13：重新从图上读到的值就是新的「原始值」基准
+                            it.OriginalDrawNo = it.DrawNo ?? "";
+                            it.OriginalTitle = it.Title ?? "";
                             it.PosAutoDetected = false;
                             it.FileStem = Naming.BuildFileName(it, _cfg, i + 1);
                             updated++;
@@ -1689,6 +2460,21 @@ namespace MPlot
                        + (skippedOther > 0 ? "，跳过 " + skippedOther + " 行（非图框块/读取失败）" : "")
                        + (created ? "\r\n这个块名原来不在图框库，已新建条目保存。" : "\r\n图框库条目已更新。");
             Ui.Info(msg);
+        }
+
+        /// <summary>★ v4.0.22：WCS 点 → 块局部归一化坐标（校准锚点用文字中心时换算）。</summary>
+        private static bool TryLocalNormPoint(FrameScanner.FrameGeom geom, Point3d p,
+                                              out double nx, out double ny)
+        {
+            nx = ny = 0;
+            if (geom == null) return false;
+            if (geom.WcsToLocalNorm(new Point3d(p.X, p.Y, 0), out nx, out ny))
+            {
+                nx = Math.Max(0, Math.Min(1, nx));
+                ny = Math.Max(0, Math.Min(1, ny));
+                return true;
+            }
+            return false;
         }
 
         /// <summary>把 WCS 矩形换算成块局部归一化矩形；任一角点换算失败返回 false。</summary>
@@ -1844,6 +2630,7 @@ namespace MPlot
             if (pr == null) { Ui.Warn("没有打开的图纸"); return;}
             if (pr.Canceled) return;   // Esc：清单原样不动
             foreach (SheetItem s in pr.Added) _items.Add(s);
+            SnapshotOriginals(pr.Added);
             RefreshGrid();
             if (pr.Notes.Count > 0)
                 MessageBox.Show(string.Join("\r\n", pr.Notes.ToArray()), "点选图框", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1878,10 +2665,341 @@ namespace MPlot
             MessageBox.Show(sb.ToString(), "纸张统计", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        /// <summary>导出图纸目录 CSV（UTF-8 BOM，Excel 可直接双击打开）。</summary>
+        /// <summary>v4.0.13：为清单行补记扫描原始图号/图名（只补 null，不覆盖已有基准）。</summary>
+        private static void SnapshotOriginals(IEnumerable<SheetItem> items)
+        {
+            if (items == null) return;
+            foreach (SheetItem s in items)
+            {
+                if (s == null) continue;
+                if (s.OriginalDrawNo == null) s.OriginalDrawNo = s.DrawNo ?? "";
+                if (s.OriginalTitle == null) s.OriginalTitle = s.Title ?? "";
+            }
+        }
+
+        /// <summary>
+        /// v4.0.13：把清单里改过的图号/图名批量写回图上对应图框属性（与自动编排共用 FrameAttrWriter）。
+        ///   · 只写与扫描原始值不同的字段；图号/图名分别判断；
+        ///   · 空值、TAG 缺失跳过并列明；重复图号提示（清单内 + 模型空间同块名未列入清单的图框）；
+        ///   · 回读图上当前值防覆盖（图上手工改过则阻断该行），整批单事务可一次 UNDO；
+        ///   · 写成功后同步原始值、文件名按新图号图名重算，红框序号不变。
+        /// </summary>
+        private void WriteEditsToFrames()
+        {
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            if (_items.Count == 0) { Ui.Warn("清单为空，没有可写入的图框。"); return; }
+            if (!DocOk()) return;
+            Autodesk.AutoCAD.ApplicationServices.Document doc = _doc ?? AcCore.DocumentManager.MdiActiveDocument;
+            // 统一 DocOk：采集图还开着、且是当前活动图
+            string docErr = FrameAttrWriter.CheckDocument(doc);
+            if (docErr.Length > 0) { Ui.Warn(docErr); return; }
+            // ★ v4.0.15：这里绝不能再补 SnapshotOriginals —— 原始值必须在扫描进清单时就定下来。
+            //   若拖到这里才补，用户第一次填的图名会被当成「原始值」，于是判定为没改、一个字也写不进图上。
+
+            List<FrameAttrEdit> edits = new List<FrameAttrEdit>();
+            for (int i = 0; i < _items.Count; i++)
+            {
+                SheetItem s = _items[i];
+                FrameAttrEdit e = new FrameAttrEdit();
+                e.Key = i.ToString(CultureInfo.InvariantCulture);
+                string noNow = (s.DrawNo ?? "").Trim();
+                e.Label = "第 " + (i + 1) + " 行" + (noNow.Length > 0 ? " · " + noNow : "");
+                e.BlockId = s.BlockId;
+                e.NumberTag = s.Config == null ? "" : (s.Config.TagDrawNo ?? "").Trim();
+                e.TitleTag = s.Config == null ? "" : (s.Config.TagTitle ?? "").Trim();
+                e.OldDrawNo = s.OriginalDrawNo ?? "";
+                e.OldTitle = s.OriginalTitle ?? "";
+                e.NewDrawNo = s.DrawNo ?? "";
+                e.NewTitle = s.Title ?? "";
+                // ★ v4.0.15：把扫描定位位置带给兜底写入，缺 TAG 时单行文字落回原标题栏位置。
+                e.DrawNoPos = s.DrawNoPos;
+                e.TitlePos = s.TitlePos;
+                // ★ v4.0.19：字高基准——纸面短边(mm，取图框库纸张 A2=420) + 图纸单位短边（取打印窗口 WindowWcs）。
+                //   注意 s.WidthMm 是「图纸单位」不是纸面 mm（1:100 A2 图框它是 42000），纸面尺寸必须取 Config.Paper。
+                //   两者比值=出图比例：1:100 → 42000/420=100 → 字高 4mm×100=400 图纸单位；其它纸张/比例等比。
+                double paperShort = 420.0;
+                if (s.Config != null && s.Config.Paper != null
+                    && s.Config.Paper.WidthMm > 1 && s.Config.Paper.HeightMm > 1)
+                    paperShort = Math.Min(s.Config.Paper.WidthMm, s.Config.Paper.HeightMm);
+                e.FrameShortSideMm = paperShort;
+                double wcsW = Math.Abs(s.WindowWcs.MaxPoint.X - s.WindowWcs.MinPoint.X);
+                double wcsH = Math.Abs(s.WindowWcs.MaxPoint.Y - s.WindowWcs.MinPoint.Y);
+                e.FrameShortSideUnits = (wcsW > 1 && wcsH > 1) ? Math.Min(wcsW, wcsH) : 0;
+                // ★ v4.0.20：每张图按自己的出图比例自动反推字高（与比例列/打印同一套分母：自动=实测÷纸张，手动锁定=锁定值）。
+                //   不同比例各自换算：1:50→200、1:100→400、1:200→800，不再只对单一比例写死。
+                double scaleDen = 0;
+                try { scaleDen = EffectiveDen(s); } catch { scaleDen = 0; }
+                e.FrameScaleDen = (scaleDen > 0 && !double.IsNaN(scaleDen) && !double.IsInfinity(scaleDen)) ? scaleDen : 0;
+                // ★ v4.0.17：非块图框（没有 BlockReference）——图名/图号是散落文字或还没有。
+                //   这类图框不能按属性写，只能写单行文字；给出落点、空间、字高基准，绝不再整行跳过。
+                if (s.BlockId.IsNull)
+                {
+                    e.NoBlock = true;
+                    e.SpaceId = FrameAttrWriter.ResolveSpaceId(doc.Database, s.LayoutId);
+                    // 非块图框没有属性位置可回读；用扫描定位点，没有就用图框中心，保证文字有落点。
+                    if (!e.DrawNoPos.HasValue) e.DrawNoPos = s.Center;
+                    if (!e.TitlePos.HasValue)
+                    {
+                        Point3d c = s.Center;
+                        double dy = Math.Max(0, e.FrameShortSideUnits * 0.02);
+                        e.TitlePos = new Point3d(c.X, c.Y + dy, c.Z);
+                    }
+                }
+                // ★ v4.0.14：清单写入允许缺 TAG 时退化为单行文字；自动编排仍保持整批阻断。
+                e.AllowTextFallback = true;
+                edits.Add(e);
+            }
+            FrameAttrPlan plan = FrameAttrWriter.BuildPlan(doc.Database, edits, false);
+
+            // 跨图框查重：模型空间里同块名、未列入清单的图框也查一遍（能查多少查多少，明示范围）
+            int otherCount = 0;
+            Dictionary<string, string> others = FrameAttrWriter.ScanOtherFrameNumbers(doc.Database, _items, out otherCount);
+            List<string> otherDup = new List<string>();
+            if (others.Count > 0)
+            {
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    string dn = (_items[i].DrawNo ?? "").Trim();
+                    if (dn.Length == 0) continue;
+                    string desc;
+                    if (seen.Add(dn) && others.TryGetValue(dn, out desc))
+                        otherDup.Add("图号「" + dn + "」与图中未列入清单的同类图框重复：" + desc);
+                }
+            }
+            bool anyDup = plan.HasDuplicate || otherDup.Count > 0;
+            string scopeNote = "查重范围：清单内 " + _items.Count + " 张 + 模型空间同块名其他图框 " + otherCount + " 个。";
+
+            if (plan.Writes.Count == 0)
+            {
+                StringBuilder nb = new StringBuilder();
+                nb.AppendLine("没有需要写入图框的修改（图号/图名与扫描时相同，或修改行被跳过）。");
+                if (plan.Skipped.Count > 0)
+                {
+                    nb.AppendLine();
+                    nb.AppendLine("以下行跳过不写：");
+                    for (int k = 0; k < plan.Skipped.Count && k < 12; k++) nb.AppendLine("  · " + plan.Skipped[k].ToString());
+                    if (plan.Skipped.Count > 12) nb.AppendLine("  … 还有 " + (plan.Skipped.Count - 12) + " 行");
+                }
+                // ★ v4.0.15：把「清单单元格本身是空的」单独说清楚，避免用户以为点了写入图框却没反应。
+                List<string> emptyTargets = new List<string>();
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    SheetItem s = _items[i];
+                    if (s == null) continue;
+                    if (string.IsNullOrWhiteSpace(s.DrawNo)) emptyTargets.Add("第 " + (i + 1) + " 行：清单「图号」为空，无法写入");
+                    if (string.IsNullOrWhiteSpace(s.Title)) emptyTargets.Add("第 " + (i + 1) + " 行：清单「图名」为空，无法写入");
+                }
+                if (emptyTargets.Count > 0)
+                {
+                    nb.AppendLine();
+                    nb.AppendLine("清单里这些字段是空的（要先在表格里填上值，再点写入图框）：");
+                    for (int k = 0; k < emptyTargets.Count && k < 12; k++) nb.AppendLine("  · " + emptyTargets[k]);
+                    if (emptyTargets.Count > 12) nb.AppendLine("  … 还有 " + (emptyTargets.Count - 12) + " 条");
+                }
+                MessageBox.Show(this, nb.ToString(), "写入图框", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            // 二次确认：逐张列明旧值 → 新值
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("将把清单里改过的图号/图名写入图上对应图框属性（共 " + plan.Writes.Count + " 张）：");
+            int shown = 0;
+            foreach (FrameAttrEdit r in plan.Writes)
+            {
+                shown++;
+                if (shown > 15) continue;
+                List<string> parts = new List<string>();
+                if (r.NumberChanged)
+                    parts.Add("图号 " + ((r.OldDrawNo ?? "").Trim().Length == 0 ? "（空）" : r.OldDrawNo.Trim()) + " → " + r.NewDrawNo);
+                if (r.TitleChanged)
+                    parts.Add("图名 " + ((r.OldTitle ?? "").Trim().Length == 0 ? "（空）" : r.OldTitle.Trim()) + " → " + r.NewTitle);
+                sb.AppendLine("  · " + r.Label + "：" + string.Join("；", parts.ToArray()));
+            }
+            if (plan.Writes.Count > 15) sb.AppendLine("  … 还有 " + (plan.Writes.Count - 15) + " 张");
+            if (plan.Skipped.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("以下行跳过不写（" + plan.Skipped.Count + " 张）：");
+                for (int k = 0; k < plan.Skipped.Count && k < 10; k++) sb.AppendLine("  · " + plan.Skipped[k].ToString());
+                if (plan.Skipped.Count > 10) sb.AppendLine("  … 还有 " + (plan.Skipped.Count - 10) + " 条");
+            }
+            if (anyDup)
+            {
+                sb.AppendLine();
+                sb.AppendLine("⚠ 重复图号提示：");
+                if (plan.HasDuplicate && !string.IsNullOrEmpty(plan.DuplicateMessage)) sb.AppendLine(plan.DuplicateMessage);
+                for (int k = 0; k < otherDup.Count && k < 8; k++) sb.AppendLine(otherDup[k]);
+                if (otherDup.Count > 8) sb.AppendLine("  … 还有 " + (otherDup.Count - 8) + " 条");
+                sb.AppendLine(scopeNote);
+            }
+            sb.AppendLine();
+            sb.AppendLine("整批在一个事务里写入（可一次 UNDO 撤销）；写入后清单原始值同步更新、文件名按新图号图名重算，红框序号不变。");
+            sb.AppendLine("图框缺少图号/图名属性 TAG 的行，不再直接跳过：会用单行文字补写（优先落回扫描定位到的标题栏位置，定位不到则落图框右下角）。");
+            sb.Append(anyDup ? "图号有重复，仍要写入吗？" : "确认写入吗？");
+            DialogResult dr = MessageBox.Show(this, sb.ToString(), "写入图框 · 二次确认",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (dr != DialogResult.Yes) return;
+
+            FrameAttrWriteResult res = FrameAttrWriter.Commit(doc, plan);
+            if (res.Committed)
+            {
+                // 写后同步：原始值更新为新值，文件名按新图号/图名重算（修文件名不跟随图号的旧问题）
+                int synced = 0;
+                foreach (FrameAttrEdit r in res.WrittenRows)
+                {
+                    int idx;
+                    if (!int.TryParse(r.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx)) continue;
+                    if (idx < 0 || idx >= _items.Count) continue;
+                    SheetItem s = _items[idx];
+                    if (r.NumberChanged) s.DrawNo = r.NewDrawNo;
+                    if (r.TitleChanged) s.Title = r.NewTitle;
+                    s.OriginalDrawNo = r.NewDrawNo;
+                    s.OriginalTitle = r.NewTitle;
+                    s.FileStem = Naming.BuildFileName(s, _cfg, idx + 1);
+                    InvalidateDecisionIfTargetChanged(s);
+                    synced++;
+                }
+                RefreshGrid();
+                StringBuilder rb = new StringBuilder();
+                rb.AppendLine("已写入图框：" + res.Written + " 张，图上图号/图名已更新；清单原始值已同步"
+                    + (synced > 0 ? "，文件名已按新图号图名重算。" : "。"));
+                if (!string.IsNullOrEmpty(res.Message)) rb.AppendLine(res.Message);
+                if (res.Skipped.Count > 0)
+                {
+                    rb.AppendLine();
+                    rb.AppendLine("跳过 " + res.Skipped.Count + " 行：");
+                    for (int k = 0; k < res.Skipped.Count && k < 10; k++) rb.AppendLine("  · " + res.Skipped[k].ToString());
+                    if (res.Skipped.Count > 10) rb.AppendLine("  … 还有 " + (res.Skipped.Count - 10) + " 条");
+                }
+                rb.AppendLine();
+                rb.AppendLine("如需撤销这次写入：在 CAD 命令行执行一次 U（UNDO）。");
+                MessageBox.Show(this, rb.ToString(), "写入图框", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Logger.Info("清单写入图框：" + res.Written + " 张；跳过 " + res.Skipped.Count + " 行；本次查重同类其他图框 " + otherCount + " 个");
+            }
+            else
+            {
+                StringBuilder eb = new StringBuilder();
+                eb.AppendLine(res.Message);
+                if (res.Skipped.Count > 0)
+                {
+                    eb.AppendLine("跳过 " + res.Skipped.Count + " 行：");
+                    for (int k = 0; k < res.Skipped.Count && k < 10; k++) eb.AppendLine("  · " + res.Skipped[k].ToString());
+                    if (res.Skipped.Count > 10) eb.AppendLine("  … 还有 " + (res.Skipped.Count - 10) + " 条");
+                }
+                MessageBox.Show(this, eb.ToString(), "写入图框", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Logger.Warn("清单写入图框未完成：" + res.Message);
+            }
+        }
+
+        /// <summary>自动编排写入图框后提示：当前清单数据可能过期（图号/图名已被别处改动）。</summary>
+        public void NotifyExternalFrameWrite()
+        {
+            try
+            {
+                if (IsDisposed) return;
+                _stat.ForeColor = Color.DarkOrange;
+                _stat.Text = "提示：自动编排刚修改了图框属性，本清单的图号/图名可能已过期，请重新扫描后再写入/导出。";
+                string msg = "自动编排刚修改了图上图框属性，当前清单里的图号/图名可能已过期。\r\n"
+                    + "建议关掉本清单重新点「批打 PDF」扫描（或点「重新框选」），再写入 / 导出，避免用旧数据覆盖刚写入的值。";
+                if (Visible) MessageBox.Show(this, msg, "批打 PDF · 清单可能过期", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                else Ui.Warn(msg, "批打 PDF · 清单可能过期");
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// ★ v4.0.9 生成目录（拾取式）：
+        ///   打开目录设置（字体/列/边框，配置存 config.json）→ 重复/空图号提示（可继续）→
+        ///   图上点取目录左上角 → 用普通直线 + 普通文字逐格绘制（非 Table）→ 按同一份列配置导出 CSV。
+        /// Esc 取消插入点：不绘制、不写 CSV、清单保留（不关清单）。
+        /// </summary>
+        private void GenerateCatalog()
+        {
+            if (_items.Count == 0) { Ui.Warn("列表为空，没有可生成的目录"); return; }
+            if (!DocOk()) return;
+            // 先把正在编辑的格子提交回 _items，并按当前顺序重编序号（目录内容取生成那一刻的清单）
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
+            RenumberIndex();
+
+            using (CatalogForm f = new CatalogForm(_items, _cfg))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+            }
+
+            int dupGroups, emptyCount;
+            string issues = CatalogLayout.PrecheckIssues(_items, out dupGroups, out emptyCount);
+            if (issues.Length > 0)
+            {
+                string warn = "生成目录前检查到：\r\n\r\n" + issues
+                    + "\r\n仍要继续生成目录吗？\r\n（选「是」继续；选「否」返回清单修改后重新点「生成目录」）";
+                if (MessageBox.Show(warn, "生成图纸目录", MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                {
+                    AcadUtil.Say("已取消生成目录（清单保留）。");
+                    return;
+                }
+            }
+
+            bool cancelled = false;
+            Point3d? pt = null;
+            using (Ui.StartInteraction(this))
+            {
+                AcadUtil.Say("请在图上点取「图纸目录」左上角插入点（回车 = 原点 0,0；Esc = 取消生成，不留残留）");
+                pt = AcadUtil.PickPointEx("指定图纸目录左上角插入点（回车用原点，Esc 取消生成）: ", out cancelled);
+            }
+            if (cancelled)
+            {
+                AcadUtil.Say("已按 Esc 取消生成目录：未绘制、未写 CSV，清单保留。");
+                return;
+            }
+
+            Point3d topLeft = pt ?? Point3d.Origin;
+            string err;
+            if (!Catalog.DrawCatalog(_items, topLeft, _cfg, out err))
+            {
+                MessageBox.Show("生成目录失败（事务已回滚，图面无残留）：\r\n" + err,
+                    "生成图纸目录", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            string csvPath = "";
+            bool csvFailed = false;
+            if (_cfg.CatalogCsv)
+            {
+                try
+                {
+                    Autodesk.AutoCAD.ApplicationServices.Document doc = AcCore.DocumentManager.MdiActiveDocument;
+                    string dir = _cfg.EffectiveOutputDir(doc == null ? "" : doc.Name);
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    string name = string.IsNullOrWhiteSpace(_cfg.CatalogCsvName) ? "图纸目录.csv" : _cfg.CatalogCsvName.Trim();
+                    csvPath = Path.Combine(dir, name);
+                    if (Catalog.WriteCsv(_items, csvPath, _cfg)) csvFailed = false;
+                    else { csvPath = ""; csvFailed = true; }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("目录 CSV 写出失败：" + ex.Message);
+                    csvPath = "";
+                    csvFailed = true;
+                }
+            }
+
+            string msg = "目录已生成：" + _items.Count + " 张图纸（直线 + 文字，非 Table）。";
+            if (csvPath.Length > 0) msg += "\r\nCSV 已导出（列与图面目录一致）：" + csvPath;
+            else if (csvFailed) msg += "\r\nCSV 导出失败，详见日志。";
+            AcadUtil.Say(msg.Replace("\r\n", " "));
+            MessageBox.Show(msg, "生成图纸目录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        /// <summary>导出图纸目录 CSV（UTF-8 BOM，Excel 可直接双击打开；列/内容跟随当前目录配置）。</summary>
         private void ExportCsv()
         {
             if (_items.Count == 0) { Ui.Warn("列表为空，没有可导出的目录"); return;}
+            try { _grid.EndEdit(); } catch { }
+            for (int i = 0; i < _items.Count; i++) SyncRow(i);
             SaveFileDialog sfd = new SaveFileDialog
             {
                 Filter = "CSV 文件 (*.csv)|*.csv",
@@ -1890,31 +3008,14 @@ namespace MPlot
             if (DialogResult.OK!= sfd.ShowDialog(this)) return;
             try
             {
-                StringBuilder sb = new StringBuilder();
-                sb.Append("\uFEFF"); // UTF-8 BOM，Excel 中文不乱码
-                sb.Append("序号,图号,图名,版次,图框大小,比例,文件名,来源\r\n");
-                for (int i = 0; i < _items.Count; i++)
+                if (!Catalog.WriteCsv(_items, sfd.FileName, _cfg))
                 {
-                    SheetItem s = _items[i];
-                    sb.Append(Csv((i + 1).ToString(CultureInfo.InvariantCulture))).Append(',').Append(Csv(s.DrawNo)).Append(',')
-                    .Append(Csv(s.Title)).Append(',').Append(Csv(s.Rev)).Append(',')
-                    .Append(Csv(PaperDisplay(s))).Append(',')
-                    .Append(Csv(ScaleText(s)))
-                    .Append(',').Append(Csv(string.IsNullOrEmpty(s.FileStem)? "": Naming.FullFileName(s))).Append(',')
-                    .Append(Csv(s.MetaSource)).Append("\r\n");
+                    Ui.Warn("导出失败，详见日志。");
+                    return;
                 }
-                File.WriteAllText(sfd.FileName, sb.ToString(), new UTF8Encoding(true));
-                MessageBox.Show("目录已导出：" + sfd.FileName, "导出目录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("目录已导出（列与目录设置一致）：\r\n" + sfd.FileName, "导出目录", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex) { Ui.Warn("导出失败：" + ex.Message);}
-        }
-
-        private static string Csv(string s)
-        {
-            string v = (s?? "").Replace("\"", "\"\"");
-            if (v.IndexOf(',') >= 0 || v.IndexOf('"') >= 0 || v.IndexOf('\n') >= 0)
-                v = "\"" + v + "\"";
-            return v;
         }
 
         /// <summary>从清单直接打开图框库管理窗口（库已配置时 MP_FRAME 会跳过它，需要时在这里回去）。
@@ -1930,9 +3031,15 @@ namespace MPlot
                 f.ShowDialog(this);
                 lib = f.Library;
             }
-            // 用户改了图框库后，重新扫描替换清单；已做的行级修改不保留（先提醒）
+            // ★ v4.0.22：窗口里若导入/重置过图框库，_lib 指向的是旧实例；不更新的话后续校准、
+            //   再次打开图框库、另存都会用旧库，甚至把新库覆盖回旧内容。
+            _lib = lib;
+            // 用户改了图框库后，重新扫描替换清单。
+            // ★ v4.0.2：手动锁定的比例不再被覆盖——重扫前快照，重扫后按块名+窗口写回；
+            //   图号/纸张仍按新库重识别（弹窗文案同步更新，不再谎称比例会丢）。
+            Dictionary<string, KeyValuePair<double, double>> scaleSnap = CaptureManualScales();
             if (_items.Count > 0 && MessageBox.Show(
-                "图框库已更新。是否立即按新库重新扫描？\r\n（当前清单里手工改过的图号/纸张/比例会被覆盖）",
+                "图框库已更新。是否立即按新库重新扫描？\r\n（图号/纸张按新库重识别；手工锁定的比例会保留）",
                 "重新扫描", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
             {
                 var doc = AcCore.DocumentManager.MdiActiveDocument;
@@ -1941,6 +3048,8 @@ namespace MPlot
                     ScanResult scan = FrameScanner.Scan(doc.Database, lib, _cfg);
                     _items.Clear();
                     _items.AddRange(scan.Sheets);
+                    SnapshotOriginals(_items);
+                    RestoreManualScales(scaleSnap);
                     RefreshGrid();
                 }
             }
@@ -2059,6 +3168,44 @@ namespace MPlot
                     "重复图号提醒", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                     if (r!= DialogResult.Yes) return false;
                 }
+                // ★ v4.0.11：有「默认 1:100 但短边校验未过」的待校准行 → 导出前汇总确认，可取消回清单。
+                List<PreflightIssue> unverified = new List<PreflightIssue>();
+                foreach (PreflightIssue iss in chk.Issues)
+                    if (iss.Kind == PreflightIssueKind.ScaleUnverified) unverified.Add(iss);
+                if (unverified.Count > 0)
+                {
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("有 " + unverified.Count + " 张图框的比例是默认 1:100，但换算后短边对不上标准幅面（可能不是 1:100 画的）：");
+                    for (int k = 0; k < unverified.Count && k < 5; k++) sb.AppendLine("  " + unverified[k].ToString());
+                    if (unverified.Count > 5) sb.AppendLine("  … 还有 " + (unverified.Count - 5) + " 张");
+                    sb.AppendLine("清单里这些行的比例格已标橙「待校准」。");
+                    sb.AppendLine("建议先取消：在「比例」格填正确比例回车锁定（或点纸张格选尺寸），右键「把选中行纸张存为图框库默认（同块名）」，下次同块名直接认。");
+                    sb.AppendLine("仍要按默认 1:100 导出吗？");
+                    DialogResult ru = MessageBox.Show(sb.ToString(), "比例待校准",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (ru != DialogResult.Yes) return false;
+                }
+                // ★ v4.0.13：导出前轻量字体检查——有缺失先汇总提示，用户选继续才出图，
+                //   不许静默出图后才发现文字空白/乱码。
+                try
+                {
+                    Autodesk.AutoCAD.ApplicationServices.Document fdoc = AcCore.DocumentManager.MdiActiveDocument;
+                    if (fdoc != null)
+                    {
+                        List<FontStyleEntry> fm = FontAudit.CheckBeforeExport(fdoc.Database);
+                        if (fm.Count > 0)
+                        {
+                            string fw = FontAudit.MissingSummaryText(fm, 8);
+                            Logger.Warn("导出前字体检查：" + string.Join("；", FontAuditCore.MissingLines(fm).ToArray()));
+                            DialogResult rf = MessageBox.Show(this,
+                                fw + "\r\n可先点菜单「字体检查」查看 / 替换 / 导出字体。\r\n仍要按现在这样继续导出吗？",
+                                "K-批量打印 · 字体缺失提醒", MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                            if (rf != DialogResult.Yes) return false;
+                        }
+                    }
+                }
+                catch (Exception exFont) { Logger.Verbose("导出前字体检查失败（不影响导出）：" + exFont.Message); }
                 return true;
             }
         }

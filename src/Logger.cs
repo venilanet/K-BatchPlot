@@ -12,6 +12,10 @@ namespace MPlot
         private static readonly object _lock = new object();
         private static string _sessionFile;
         private static bool _disabled;
+        // ★ v4.0.17：批打提速。Info/Verbose 日志先进内存缓冲，结束或 Warn/Error 时一次性落盘，
+        //   避免每张打印写多条日志、每条都 File.AppendAllText（开→写→关）造成的同步磁盘 IO 卡顿。
+        private static readonly StringBuilder _buffer = new StringBuilder();
+        private static bool _buffered;
         // 新模块可在同步调用范围内临时重定向既有扫描器的诊断输出；默认 null，原打印日志行为不变。
         [System.ThreadStatic]
         private static Action<string, string, bool> _scopedSink;
@@ -53,6 +57,21 @@ namespace MPlot
 
         public static void ResetSession() { _sessionFile = null; }
 
+        /// <summary>★ v4.0.17：开启日志缓冲（批打开始时调用）；Info/Verbose 进内存，Warn/Error 仍即时落盘。</summary>
+        public static void BeginBuffered() { lock (_lock) { _buffered = true; } }
+        /// <summary>★ v4.0.17：刷出缓冲日志并关闭缓冲（批打结束/异常时调用）。</summary>
+        public static void Flush()
+        {
+            lock (_lock)
+            {
+                _buffered = false;
+                if (_buffer.Length == 0) return;
+                try { File.AppendAllText(SessionFile, _buffer.ToString(), new UTF8Encoding(false)); }
+                catch { _disabled = true; }
+                _buffer.Length = 0;
+            }
+        }
+
         public static void Info(string msg) { Write("INFO ", msg, true); }
         public static void Warn(string msg) { Write("WARN ", msg, true); }
         public static void Error(string msg) { Write("ERROR", msg, true); }
@@ -72,15 +91,30 @@ namespace MPlot
                 return;
             }
             if (_disabled) return;
-            try
+            string line = DateTime.Now.ToString("HH:mm:ss.fff") + " [" + level + "] " + msg + Environment.NewLine;
+            lock (_lock)
             {
-                lock (_lock)
+                bool urgent = (level == "WARN " || level == "ERROR");
+                if (_buffered && !urgent)
                 {
-                    string line = DateTime.Now.ToString("HH:mm:ss.fff") + " [" + level + "] " + msg;
-                    File.AppendAllText(SessionFile, line + Environment.NewLine, new UTF8Encoding(false));
+                    _buffer.Append(line);
+                    if (_buffer.Length > 128 * 1024)   // 缓冲过大先落盘一批，防内存无限增长
+                    {
+                        try { File.AppendAllText(SessionFile, _buffer.ToString(), new UTF8Encoding(false)); _buffer.Length = 0; }
+                        catch { _disabled = true; }
+                    }
+                }
+                else
+                {
+                    if (_buffered && urgent && _buffer.Length > 0)
+                    {
+                        try { File.AppendAllText(SessionFile, _buffer.ToString(), new UTF8Encoding(false)); _buffer.Length = 0; }
+                        catch { _disabled = true; }
+                    }
+                    try { File.AppendAllText(SessionFile, line, new UTF8Encoding(false)); }
+                    catch { _disabled = true; }   // 日志盘不可写时绝不拖垮批打
                 }
             }
-            catch { _disabled = true; }   // 日志盘不可写时绝不拖垮批打
 
             if (!toConsole) return;
             try

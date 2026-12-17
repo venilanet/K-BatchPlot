@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -330,6 +330,22 @@ namespace MPlot
                             RowIndex = i, DrawNo = dn, Kind = PreflightIssueKind.InvalidScale,
                             Severity = PreflightSeverity.Error, Message = "比例参数不合理（分母必须为大于 0 的有限数）"
                         });
+                    // ★ v4.0.11：默认 1:100 兜底但短边校验没通过 → Warning，由 UI 汇总确认/回清单校准。
+                    try
+                    {
+                        if (cfg.ScaleMode == ScaleMode.AutoFromFrame)
+                        {
+                            SheetPrintSize pszChk = PrintSizing.Resolve(s, cfg);
+                            if (pszChk.Valid && pszChk.ScaleNeedsCheck)
+                                r.Issues.Add(new PreflightIssue
+                                {
+                                    RowIndex = i, DrawNo = dn, Kind = PreflightIssueKind.ScaleUnverified,
+                                    Severity = PreflightSeverity.Warning,
+                                    Message = "默认比例 1:100 校验未通过（换算短边对不上标准幅面），比例待校准"
+                                });
+                        }
+                    }
+                    catch { }
                 }
             }
 
@@ -351,6 +367,31 @@ namespace MPlot
                         Severity = PreflightSeverity.Error, Message = "输出目录不可创建或不可写：" + ex.Message
                     });
                 }
+                // ★ 第二轮审核 P1-5：磁盘空间预判。按每张 20MB 保守估算（A0 矢量 PDF 也很难超），
+                //   剩余不足就 Warning 提示。判 Error 拦住会误伤小图，故只告警；真写满时
+                //   Plotter 的异常捕获仍会把该张判失败，不会静默成功。
+                try
+                {
+                    DirectoryInfo di = new DirectoryInfo(outDir);
+                    DriveInfo drive = new DriveInfo(di.Root.FullName);
+                    if (drive.IsReady)
+                    {
+                        long need = (long)sheets.Count * 20L * 1024L * 1024L;
+                        if (drive.AvailableFreeSpace < need)
+                        {
+                            r.Issues.Add(new PreflightIssue
+                            {
+                                RowIndex = -1, DrawNo = "", Kind = PreflightIssueKind.DiskSpaceLow,
+                                Severity = PreflightSeverity.Warning,
+                                Message = "输出盘 " + drive.Name + " 剩余 "
+                                          + (drive.AvailableFreeSpace / 1024 / 1024) + "MB，"
+                                          + "本批 " + sheets.Count + " 张保守需 " + (need / 1024 / 1024)
+                                          + "MB，可能写入中途磁盘不足"
+                            });
+                        }
+                    }
+                }
+                catch { /* 取不到磁盘信息不影响批打 */ }
             }
 
             // 目标 PDF 已存在：必须明确提示（UI 层请用户选覆盖/跳过/另存为），默认不覆盖
@@ -384,17 +425,31 @@ namespace MPlot
             try
             {
                 ScaleMode mode = cfg.ScaleMode;
-                if (mode == ScaleMode.AutoFromFrame)
+                // ★ 第二轮 R2-P1-1：与 BuildRequest(513-522) 完全同款的行级手动锁定。
+                //   旧版预检在自动模式下无视 ManualScale，永远按自动值算；导出却按手填比例打，
+                //   于是「预检放行 1:30、实际打 1:20 放大裁边」预检拦不住。这里对齐同一口径。
+                bool manualLocked = s.Config != null && s.Config.ScaleDenominator > 0
+                    && (mode != ScaleMode.AutoFromFrame || s.ManualScale);
+                if (manualLocked)
                 {
-                    // 第十一轮：自动模式下行级手动分母不生效（见 BuildRequest 同款注释），
-                    // 永远按当前纸张+图框重算，保证图框布满纸张。
-                    // ★ P0-10：旋转标志与 BuildRequest 同款现算（不吃扫描时的旧值），
-                    //   否则预检通过的比例与实际导出的不是同一个。
-                    bool rotated = (s.Config != null && s.Config.Paper != null)
-                        ? FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, s.Config.Paper, cfg.RotateToBestFit)
-                        : false;
-                    den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
-                              s.Config, rotated, cfg.WindowMarginMm);
+                    num = s.Config.ScaleNumerator > 0 ? s.Config.ScaleNumerator : 1;
+                    den = s.Config.ScaleDenominator;
+                    mode = ScaleMode.Custom;
+                }
+                else if (mode == ScaleMode.AutoFromFrame)
+                {
+                    // ★ v4.0.8：与 BuildRequest 共用 PrintSizing（实测外框 ÷ 有效比例）。
+                    SheetPrintSize psz = PrintSizing.Resolve(s, cfg);
+                    if (psz.Valid) den = psz.PrintDen;
+                    else
+                    {
+                        // 老数据/布局兜底：仍按预设标称纸算
+                        bool rotated = (s.Config != null && s.Config.Paper != null)
+                            ? FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, s.Config.Paper, cfg.RotateToBestFit)
+                            : false;
+                        den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
+                                  s.Config, rotated, cfg.WindowMarginMm);
+                    }
                 }
                 else if (s.Config != null && s.Config.ScaleDenominator > 0)
                 {
@@ -442,49 +497,56 @@ namespace MPlot
             string stem = toFile ? UniqueStem(Path.Combine(outDir, s.FileStem ?? ("图纸_" + (index + 1).ToString("00"))),
                                                s.AllowOverwrite || cfg.OverwriteExisting) : "";
 
-            // ★ P0-10 纵向方向二选一写死：横向介质 + 旋转 90°。
-            //   旧实现 Rotated 时交换宽高去选纵向介质，:511 又设 Rotated90 —— 有纵向 A1 时转两次
-            //   （图转回正向、比例全错），PC3 只有横向 A1 时跳到 A0 半张白边。
-            //   现在选纸一律按标称宽高挑「横向介质」，纵向图框只靠 PlotRotation 旋转装进同一张纸，
-            //   两者永不同时发生。旋转标志按当前纸张/宽高比/开关现算，不吃扫描时存下的旧值。
+            // ★ v4.0.12 竖向图框输出方向修复（MSteel 口径：竖版图框选 T 纵向介质、不再旋转 90°）：
+            //   旧版竖框一律用「横向介质 + PlotRotation 90°」，出来的 PDF 是横向页面、内容横躺；
+            //   且 PrintSizing 曾按块局部宽高判方向，横向块旋转 90° 插入的竖框被当成横向，
+            //   只打出两条竖边（真机截图）。现在：视觉竖向的图框直接按「短边×长边」选纵向介质
+            //   （KB 介质表/系统 PC3 都有 A0~A4 竖版），不旋转内容，PDF 页面本身就是竖向。
             bool rotated = false;
             PaperSpec paper = (s.Config != null) ? s.Config.Paper : null;
+            SheetPrintSize psz = (paper != null) ? PrintSizing.Resolve(s, cfg) : null;
             if (paper != null)
-                rotated = FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, paper, cfg.RotateToBestFit);
+                rotated = (psz != null && psz.Valid)
+                    ? psz.Rotated
+                    : FrameScanner.NeedsRotation(s.WidthMm, s.HeightMm, paper, cfg.RotateToBestFit);
+            // ★ v4.0.8 实测基准：选纸/裁页面都用「实测外框 ÷ 有效比例」的目标尺寸，
+            //   不再用识别出的预设标称尺寸（识别错名最多显示不好看，不影响出纸尺寸）。
+            double needW = (psz != null && psz.Valid) ? psz.PaperWMm : (paper != null ? paper.WidthMm : 0);
+            double needH = (psz != null && psz.Valid) ? psz.PaperHMm : (paper != null ? paper.HeightMm : 0);
+            // 页面目标方向：竖框 → 短边为宽、长边为高（纵向页面）；横框 → 宽×高（横向页面）。
+            double targetW = rotated ? needH : needW;
+            double targetH = rotated ? needW : needH;
 
             MediaChoice choice = null;
             bool mediaRotated = false;
             if (paper != null && !preserveLayout)
             {
-                // 用标称尺寸选纸，且容差取负值：否则「841 + 1.5」装不下 A1 自己会跳到 A0，白边巨大。
-                // 留白由比例缩小实现（见下方 ComputeScaleDenominatorWithMargin），纸张始终不放大。
-                // ★ 不再随 rotated 交换宽高：介质方向固定横向，旋转交给 PlotRotation。
-                choice = PaperMatcher.MatchDetailed(device, paper.WidthMm, paper.HeightMm, false, -0.5);
+                // 用目标尺寸（含方向）选纸，容差取负值：否则「841 + 1.5」装不下 A1 自己会跳到 A0。
+                // 留白由比例缩小实现（见下方 PrintSizing / ComputeScaleDenominatorWithMargin），纸张不放大。
+                choice = PaperMatcher.MatchDetailed(device, targetW, targetH, false, -0.5);
 
-                // ★ v3.3.6 A0 跳级修复：2026-12-12 真机证据——三张 A0 全被打成 1414×1000mm（B0），
-                //   日志报偏差 225mm = 1414 − 1189。原因：本机驱动介质表里横向 A0 缺失
-                //   （只有纵向 ISO_A0_(841.00_x_1189.00_MM)），1189×841 的横向需求装不下，
-                //   MatchDetailed 只能跳级到最大的 B0，图框按 A0 尺寸画在 B0 纸上 → 白边巨大、看似缩小。
-                //   修法：首选取不到贴合介质（跳级/偏差>2mm）时，允许把纵向介质旋转 90° 使用，
-                //   旋转标志与图框旋转 XOR 合成 PlotRotation（见 PlotRequest.MediaRotated）。
-                if (choice == null || choice.Oversized || choice.DeviationMm > 2.0)
+                // ★ v3.3.6：横向图框首选无贴合介质时，允许把另一方向的介质旋转 90° 使用
+                //   （旋转标志与 MediaRotated 合成 PlotRotation）。竖框不走这条：
+                //   竖框要的是纵向页面，旋转介质反而又变成横向页面。
+                if (!rotated && (choice == null || choice.Oversized || choice.DeviationMm > 2.0))
                 {
-                    MediaChoice alt = PaperMatcher.MatchDetailed(device, paper.WidthMm, paper.HeightMm, true, -0.5);
+                    MediaChoice alt = PaperMatcher.MatchDetailed(device, targetW, targetH, true, -0.5);
                     if (alt != null && !alt.Oversized && alt.DeviationMm <= 2.0)
                     {
                         choice = alt;
                         mediaRotated = alt.Media.RotatedCandidate;
                         Logger.Info(string.Format(
                             "选纸回退：{0}×{1}mm 首选无贴合介质，改用 {2}（{3}）",
-                            paper.WidthMm, paper.HeightMm, choice.Media.CanonicalName,
+                            targetW, targetH, choice.Media.CanonicalName,
                             mediaRotated ? "纵向介质旋转90°" : "直接匹配"));
                     }
                 }
-                Logger.Info(string.Format("选纸：需求 {0:0.#}×{1:0.#}mm → {2}（偏差 {3:0.#}mm{4}）",
-                    paper.WidthMm, paper.HeightMm,
+                Logger.Info(string.Format("选纸：目标 {0:0.##}×{1:0.##}mm{2} → {3}（偏差 {4:0.#}mm{5}）{6}",
+                    targetW, targetH, rotated ? "（竖向页面）" : "",
                     choice == null ? "(无介质)" : choice.Media.CanonicalName,
                     choice == null ? -1 : choice.DeviationMm,
-                    choice != null && choice.Oversized ? "，跳级" : ""));
+                    choice != null && choice.Oversized ? "，跳级" : "",
+                    psz != null && psz.Valid && psz.FromMeasured ? "（实测基准）" : ""));
             }
             MediaInfo media = choice == null ? null : choice.Media;
 
@@ -498,20 +560,26 @@ namespace MPlot
             }
             else if (mode == ScaleMode.AutoFromFrame)
             {
-                // 四边留白：纸张不放大，改为按比例缩小内容留白（避免大一号纸的白边）
-                den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
+                // ★ v4.0.8：优先用实测基准解析出的最终比例（含 2mm 留白缩小因子）；
+                //   老数据/布局无法解析时退回原标称算法。
+                if (psz != null && psz.Valid) den = psz.PrintDen;
+                else den = PaperMatcher.ComputeScaleDenominatorWithMargin(s.WidthMm, s.HeightMm,
                           s.Config, rotated, cfg.WindowMarginMm);
                 if (forceDen > 0) den = forceDen;
             }
-            // 第十一轮（2026-11-19 真机反馈：图没布满、图框边线被裁）：
-            // 出图比例是「自动按图框反算」时，行级手动分母不再生效——自动就是真自动，
-            // 永远按当前纸张+图框重算。行级手动分母只在「自定义比例」模式下才有意义。
-            // 旧清单里被第九轮锁死功能锁住的分母（带 * 的行）是脏数据，改纸张也不会跟，
-            // 必须由自动比例覆盖，否则 A0 改 A3 仍按 1:100 打、图框打不满或只出局部。
-            // 图框外框本身绝不外扩（用户要求）：窗口就是图框标准外框（marginUnits=0），
-            // 2mm 留白只由比例缩小实现，不动窗口。
-            if (mode != ScaleMode.AutoFromFrame && s.Config != null && s.Config.ScaleDenominator > 0)
+            // ★ v4.0.2：行级手动锁定比例在自动识别模式下也生效。
+            // 用户在清单里把自动识别的 1:30.0715 手改成 1:20 后会置 s.ManualScale=true，
+            // 显示与导出都必须按 1:20，否则列表写 1:20* 实际却按自动比例打，就是误导。
+            // 判定用 s.ManualScale（只认用户显式锁定），不是 Config.ScaleDenominator>0——
+            // 后者在老清单里可能是第九轮遗留的脏数据；那种行没有 ManualScale 标记，
+            // 自动模式下仍按自动比例重算，A0 改 A3 打局部的旧坑不会复现。
+            // 其它模式（自定义等）沿用原行为：Config.ScaleDenominator>0 即生效。
+            bool manualLocked = s.Config != null && s.Config.ScaleDenominator > 0
+                && (mode != ScaleMode.AutoFromFrame || s.ManualScale);
+            if (manualLocked)
             {
+                // 手填的是标称比例，填 1:20 就按 1:20 打，与原有「自定义比例」模式口径
+                // 完全一致（不叠加留白因子），既不影响老行为，也做到所见即所得。
                 num = s.Config.ScaleNumerator > 0 ? s.Config.ScaleNumerator : 1;
                 den = s.Config.ScaleDenominator;
                 mode = ScaleMode.Custom;
@@ -545,6 +613,11 @@ namespace MPlot
                 MediaDeviationMm = choice == null ? 0 : choice.DeviationMm,
                 MediaOversized = choice != null && choice.Oversized,
                 MediaNote = choice == null ? "" : (choice.Note ?? ""),
+                // ★ v4.0.6 / v4.0.8：目标纸张尺寸交给 Plotter，PDF 落盘后把更大的介质页面框
+                //   居中裁到目标尺寸。v4.0.8 起目标是「实测外框 ÷ 有效比例」而非预设标称。
+                //   保留布局（通用型）时沿用布局自己的纸张，这里必须是 0，不能裁。
+                NominalPaperWMm = (paper == null || preserveLayout) ? 0 : targetW,
+                NominalPaperHMm = (paper == null || preserveLayout) ? 0 : targetH,
                 OutputStem = stem,
                 LayoutId = s.LayoutId,
                 WindowDcs = windowDcs,
@@ -555,9 +628,10 @@ namespace MPlot
                 StyleSheet = EffectiveStyleSheet(cfg),
                 PlotWithPlotStyles = cfg.PlotWithPlotStyles,
                 PlotWithLineweights = cfg.PlotWithLineweights,
-                // ★ v3.3.6：图框旋转（rotated）与介质旋转（mediaRotated）按 XOR 合成——
-                //   两者都发生 = 内容与介质方向一致，0°；只发生一个 = 90°。
-                Rotated90 = rotated ^ mediaRotated,
+                // ★ v4.0.12：竖框已直接选纵向介质（T 介质，页面本身纵向），内容不再旋转 90°；
+                //   只有「横框借纵向介质旋转 90° 使用」（mediaRotated）时才需要 PlotRotation=90°。
+                //   旧实现用 rotated ^ mediaRotated，竖框仍转 90°，把纵向页面又转成横向（真机反馈）。
+                Rotated90 = mediaRotated,
                 MediaRotated = mediaRotated,
                 OriginX = cfg.PlotOffsetX,
                 OriginY = cfg.PlotOffsetY,
@@ -608,6 +682,7 @@ namespace MPlot
                 // 系统变量恢复 + 临时目录清理：成功/失败/取消/异常都走这里
                 AcadUtil.RestoreBackgroundPlot(bgOld);
                 DeleteTaskTempDir(res.TempDir);
+                Logger.Flush();   // ★ v4.0.17：刷出批打期间缓冲的日志，异常路径也不丢
             }
         }
 
@@ -632,6 +707,7 @@ namespace MPlot
             if (doc == null) return res;
             GlobalConfig cfg = GlobalConfig.Current;
             res.Sheets = sheets ?? new List<SheetItem>();
+            Logger.BeginBuffered();   // ★ v4.0.17：批打期间日志进内存缓冲，减少同步磁盘 IO
 
             string outDir = cfg.EffectiveOutputDir(doc.Name);
             if (toFile)
@@ -670,6 +746,33 @@ namespace MPlot
             }
 
 
+            // ★ v4.0.12：导出前先把自带 PDF 介质表（K_PDF.pmp + K_PDF.pc3）部署好：
+            //   标准 A4~A0 横竖 + A2/A1/A3 加长四档 + A0 加长八档，外加本批需要的自定义尺寸
+            //   （自定义宽高按「宽+2、高+2」入表，同尺寸复用）。设备列表里有 K_PDF.pc3 时自动优先用它。
+            if (toFile)
+            {
+                string kbErr;
+                List<double> extraPairs = new List<double>();
+                if (!preserveLayout)
+                {
+                    foreach (SheetItem s0 in sheets)
+                    {
+                        if (s0 == null || s0.Config == null || s0.Config.Paper == null) continue;
+                        try
+                        {
+                            SheetPrintSize p0 = PrintSizing.Resolve(s0, cfg);
+                            if (p0 == null || !p0.Valid) continue;
+                            // 页面目标方向与 BuildRequest 一致：竖框→短边×长边（纵向），横框→长×短
+                            extraPairs.Add(p0.Rotated ? p0.PaperHMm : p0.PaperWMm);
+                            extraPairs.Add(p0.Rotated ? p0.PaperWMm : p0.PaperHMm);
+                        }
+                        catch { }
+                    }
+                }
+                if (!AcadUtil.EnsureKbPdfDevice(extraPairs, out kbErr))
+                    Logger.Warn("KB 介质表未部署（回退系统 PDF 设备）：" + kbErr);
+            }
+
             string device = string.IsNullOrWhiteSpace(deviceOverride)
                 ? (toFile ? AcadUtil.ResolvePdfDevice(cfg.PlotDevice) : cfg.DefaultPrinter)
                 : deviceOverride;
@@ -702,6 +805,7 @@ namespace MPlot
             Logger.Info("开始批打：共 " + sheets.Count + " 张 / 设备 " + device + " / 输出 " + outDir);
 
             int total = sheets.Count;
+            List<string> producedForOpen = new List<string>(); // v4.0.14：整批结束后才打开，避免逐张启动阅读器拖慢批打
             bool reportedMediaHint = false;   // 介质缺失的汇总提示只说一次
             bool reportedOversizeHint = false; // 介质跳级的汇总提示只说一次
 
@@ -730,6 +834,10 @@ namespace MPlot
                     PlotRequest req = BuildRequest(s, i, cfg, device, toFile, preserveLayout,
                                                    outDir, forceScale, forceDen);
                     req.ShowProgress = total == 1;
+                    // ★ v4.0.8：只要给了目标纸张尺寸且居中打印，PC3 缺加长介质（跳级到更大的纸）
+                    //   也能靠落盘后的 PDF 页面框裁剪得到精确目标幅面——从"缺纸就失败"改为"裁回目标"。
+                    bool willCrop = toFile && req.NominalPaperWMm > 0 && req.NominalPaperHMm > 0
+                                    && req.Centered && !req.PreserveLayoutSetup;
 
                     // ★ P0-10：介质缺失判该张失败——绝不让 Plotter 退回设备默认纸
                     //   （A4 打 A1 比例整图被裁还报成功）。
@@ -769,7 +877,7 @@ namespace MPlot
                     //   跳级 = 设备里根本没有能装下这张图的纸，Plotter 会拿更大的纸画一个更小的图框，
                     //   出来的 PDF 幅面是错的（真机：A0 打成 B0，白边 225mm）。这种错图不能算成功。
                     //   现在与「介质缺失」同等判该张失败，只发一条可执行的汇总提示，不再逐张弹。
-                    if (req.MediaOversized)
+                    if (req.MediaOversized && !willCrop)
                     {
                         s.Plotted = false;
                         s.PdfPath = "";
@@ -790,8 +898,14 @@ namespace MPlot
                             + req.MediaDeviationMm.ToString("0.#") + "mm），已拒绝输出错幅");
                         continue;
                     }
-                    // 偏差 >2mm 但不是跳级（PC3 里尺寸标注不精确 / 浮点误差）：仍然只警告
-                    if (req.MediaDeviationMm > 2.0)
+                    if (req.MediaOversized && willCrop)
+                    {
+                        // 跳级到更大介质：内容仍按目标比例居中，落盘后再把页面框裁到目标尺寸
+                        Logger.Info(label + "：PC3 缺少贴合介质，用更大介质打印后裁回 "
+                            + req.NominalPaperWMm.ToString("0.##") + "×" + req.NominalPaperHMm.ToString("0.##") + "mm");
+                    }
+                    // 偏差 >2mm 但不是跳级：有目标尺寸可裁时由裁剪 + 产后再校验兜底，不再误报
+                    if (req.MediaDeviationMm > 2.0 && !willCrop)
                     {
                         string msg = "第 " + (i + 1) + " 张 · " + label + "：实际纸张与标称偏差 "
                                    + req.MediaDeviationMm.ToString("0.#") + "mm，请核对 PDF 幅面与留白";
@@ -824,11 +938,20 @@ namespace MPlot
                     {
                         // PDF 尚未完全写入时不能提前判定成功：校验文件头/尾部/大小/独占打开
                         string verr;
+                        string sizerr = "";
                         if (!Plotter.ValidatePdf(produced, out verr))
                         {
                             ok = false;
                             err = verr;
                             Logger.Warn("PDF 校验失败 " + label + "：" + verr);
+                        }
+                        else if (willCrop && !Plotter.ValidatePdfSize(produced,
+                                     req.NominalPaperWMm, req.NominalPaperHMm, out sizerr))
+                        {
+                            // ★ v4.0.8：产物 MediaBox 必须与目标纸张一致（±2mm）；否则不能报成功
+                            ok = false;
+                            err = sizerr;
+                            Logger.Warn("PDF 幅面校验失败 " + label + "：" + sizerr);
                         }
                         else
                         {
@@ -849,8 +972,23 @@ namespace MPlot
                                         }
                                         catch (Exception rex)
                                         {
+                                            // ★ 第二轮审核 P1-4：fallback 也必须「备份成功才删旧」。
+                                            //   旧代码 try{Copy}.catch{} 吞掉备份失败，接着 Delete 旧文件——
+                                            //   备份没做成 + 旧文件被删 = 用户成果永久丢失。
                                             Logger.Verbose("File.Replace 失败，改用备份 + Move：" + rex.Message);
-                                            try { File.Copy(finalPdf, finalPdf + ".bak", true); } catch { }
+                                            string bakPath = finalPdf + ".bak";
+                                            try
+                                            {
+                                                File.Copy(finalPdf, bakPath, true);
+                                                // 备份落盘后确认非空，空备份等于没备份，绝不往下走。
+                                                FileInfo bfi = new FileInfo(bakPath);
+                                                if (!bfi.Exists || bfi.Length <= 0)
+                                                    throw new IOException("备份文件为空，放弃替换以保护旧文件");
+                                            }
+                                            catch (Exception bex)
+                                            {
+                                                throw new IOException("覆盖前备份失败，旧 PDF 保持原样：" + bex.Message);
+                                            }
                                             File.Delete(finalPdf);
                                             File.Move(produced, finalPdf);
                                         }
@@ -873,7 +1011,13 @@ namespace MPlot
                     s.Plotted = ok;
                     s.Error = ok ? "" : err;
                     s.Status = ok ? SheetStatus.Success : SheetStatus.Failed;
-                    if (ok) { res.Success++; Logger.Verbose("OK " + label + " → " + produced); }
+                    if (ok)
+                    {
+                        res.Success++;
+                        Logger.Verbose("OK " + label + " → " + produced);
+                        // ★ v4.0.15：「每张打开 PDF」入口已取消；这里只记录产物，供可选的「整批结束打开一次」使用。
+                        if (toFile) producedForOpen.Add(produced);
+                    }
                     else
                     {
                         res.Failed++;
@@ -907,26 +1051,40 @@ namespace MPlot
                 else TryMerge(res, fullScope ?? sheets, outDir, cfg, progress, confirmCleanup);
             }
 
-            // ---- 图纸目录（重试时用全量范围出目录，只是不再往 DWG 里插第二张表）----
+            // ---- 图纸目录（重试时用全量范围出目录，只是不再往 DWG 里插第二张目录）----
             List<SheetItem> scope = fullScope ?? sheets;
             if (res.Success > 0)
             {
+                bool doCsv = cfg.CatalogCsv;
+                bool doDraw = cfg.CatalogTable && !skipCatalogTable;
+                if (doCsv || doDraw)
+                {
+                    // 重复图号/空图号：批打结果不弹窗打断，但必须明示（结果窗/结果 txt 的提示里带出），仍照常生成
+                    int dupGroups, emptyCount;
+                    string issues = CatalogLayout.PrecheckIssues(scope.Where(s => s.Plotted).ToList(), out dupGroups, out emptyCount);
+                    if (issues.Length > 0)
+                        res.Warnings.Add("目录提示（仍已生成）：" + issues.Replace("\r\n", " "));
+                }
                 if (cfg.CatalogCsv)
                 {
                     string csv = Path.Combine(outDir, string.IsNullOrWhiteSpace(cfg.CatalogCsvName) ? "图纸目录.csv" : cfg.CatalogCsvName);
-                    if (Catalog.WriteCsv(scope.Where(s => s.Plotted).ToList(), csv)) res.CsvPath = csv;
+                    if (Catalog.WriteCsv(scope.Where(s => s.Plotted).ToList(), csv, cfg)) res.CsvPath = csv;
                     else res.Warnings.Add("图纸目录 CSV 写入失败，详见日志");
                 }
                 if (cfg.CatalogTable && !skipCatalogTable)
                 {
                     Point3d pt = tablePoint ?? Point3d.Origin;
                     string terr;
-                    if (Catalog.CreateTable(scope.Where(s => s.Plotted).ToList(), pt, cfg, out terr))
-                        res.TableNote = "已在 DWG 内生成 CAD 原生目录表格";
+                    if (Catalog.DrawCatalog(scope.Where(s => s.Plotted).ToList(), pt, cfg, out terr))
+                        res.TableNote = "已在 DWG 内生成图面目录（普通直线 + 文字，非 Table）";
                     else
-                        res.Warnings.Add("CAD 原生目录表格生成失败：" + terr);
+                        res.Warnings.Add("图面目录（直线+文字）生成失败：" + terr);
                 }
             }
+
+            // ★ v4.0.14：整批结束后只启动一次阅读器。优先打开合并 PDF；没合并成功时打开第一张成功的单页。
+            if (toFile && cfg.OpenPdfMode == OpenPdfMode.AfterBatch)
+                OpenPdfAfterBatchQuiet(res, producedForOpen);
 
             // ---- 结果汇总文件（便于交付/复核）----
             if (toFile)
@@ -961,6 +1119,32 @@ namespace MPlot
             Logger.Info(string.Format("批打结束：成功 {0} / 失败 {1} / 跳过 {2} / 取消 {3}",
                 res.Success, res.Failed, res.Skipped, res.Canceled));
             return res;
+        }
+
+        /// <summary>★ v4.0.15：整批完成后可选打开一次 PDF，优先打开合集；「每张打开」已取消。</summary>
+        private static void OpenPdfAfterBatchQuiet(BatchResult res, List<string> produced)
+        {
+            try
+            {
+                string target = "";
+                if (res != null && !string.IsNullOrEmpty(res.MergedPath) && File.Exists(res.MergedPath))
+                    target = res.MergedPath;
+                else if (produced != null)
+                {
+                    for (int i = 0; i < produced.Count; i++)
+                    {
+                        if (!string.IsNullOrEmpty(produced[i]) && File.Exists(produced[i]))
+                        { target = produced[i]; break; }
+                    }
+                }
+                if (target.Length == 0) return;
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = target;
+                psi.UseShellExecute = true;
+                System.Diagnostics.Process.Start(psi);
+                Logger.Info("批打完成后已打开 PDF：" + target);
+            }
+            catch (Exception ex) { Logger.Verbose("批打完成后打开 PDF 失败（忽略）：" + ex.Message); }
         }
 
         /// <summary>按图纸最终状态重算成功/失败/跳过计数（重试时全量范围也要对得上）。</summary>

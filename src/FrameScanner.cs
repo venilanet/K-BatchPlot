@@ -23,11 +23,30 @@ namespace MPlot
         public double WidthMm { get; set; }
         public double HeightMm { get; set; }
         public bool Rotated { get; set; }
+        /// <summary>★ v4.0.8 实测基准：模型空间里的图框外框宽高（块局部盒 × 插入比例，mm，不含旋转失真）。</summary>
+        public double ModelWMm { get; set; }
+        public double ModelHMm { get; set; }
+        /// <summary>块定义局部外框宽高（mm），即纸面原始尺寸（未乘插入比例）。</summary>
+        public double BlockWMm { get; set; }
+        public double BlockHMm { get; set; }
+        /// <summary>块参照插入比例（绝对值，X/Y）。</summary>
+        public double InsertScaleX { get; set; }
+        public double InsertScaleY { get; set; }
+        /// <summary>★ v4.0.8：用户在清单里手工指定过纸张（预设或自定义尺寸）。
+        /// 为 true 时以用户填的尺寸为目标，不再被实测自动基准覆盖；换行重扫时按新识别重建。</summary>
+        public bool PaperManualOverride { get; set; }
 
         public string DrawNo { get; set; }
         public string Title { get; set; }
         public string Rev { get; set; }
         public string MetaSource { get; set; }
+        /// <summary>★ v4.0.13：扫描时读到的原始图号/图名（清单「写入图框」只写与原始值不同的字段，
+        /// 回读图上当前值也拿它比对；写入成功后同步为新值）。</summary>
+        public string OriginalDrawNo { get; set; }
+        public string OriginalTitle { get; set; }
+        /// <summary>★ v4.0.15：扫描时定位到的图号/图名文字位置；缺 TAG 写单行文字兜底时优先落回这里。</summary>
+        public Point3d? DrawNoPos { get; set; }
+        public Point3d? TitlePos { get; set; }
 
         public string FileStem { get; set; }
         public string PdfPath { get; set; }
@@ -50,6 +69,9 @@ namespace MPlot
         public Point3d Center { get; set; }
         /// <summary>本张纸张是按实测尺寸自动识别的（库内纸张对不上时自动纠正），不是照抄库内配置。</summary>
         public bool PaperAutoDetected { get; set; }
+        /// <summary>★ v4.0.11：本张纸张仍沿用图框库里存过的条目（用户手动校准/存为默认后的纸张）。
+        /// 块定义已把比例画进去（尺寸 &gt;5000mm）时，库纸张优先于「默认 1:100」猜测。</summary>
+        public bool PaperFromLibrary { get; set; }
         /// <summary>本张图号/图名的位置是自动定位到的（属性位置或标题栏文字位置）。</summary>
         public bool PosAutoDetected { get; set; }
         /// <summary>
@@ -63,6 +85,14 @@ namespace MPlot
         /// </summary>
         public bool ManualDrawNo { get; set; }
         public bool ManualTitle { get; set; }
+        /// <summary>
+        /// ★ v4.0.2：这一行的打印比例是用户在清单里显式手填锁定的（如把自动识别的
+        /// 1:30.0715 改成 1:20）。与 ManualDrawNo/ManualTitle 同款语义：
+        /// 自动识别模式下 HasManualDen 只认这个标记，刷新/重读/重扫一律不清、不覆盖；
+        /// 只有用户点「恢复自动比例」才清掉并回到自动反算。手动比例模式下此标记不影响
+        /// 原有 Config.ScaleDenominator 行为（那条路径本来就以配置为准）。
+        /// </summary>
+        public bool ManualScale { get; set; }
         /// <summary>★ 第三批：通用型的布局标签顺序（Layout.TabOrder），出图顺序按它排而不是按名字。</summary>
         public int LayoutTabOrder { get; set; }
     }
@@ -389,6 +419,21 @@ namespace MPlot
                         meta.TitlePos = null;
                 }
             }
+            // ★ v4.0.18：缺 TAG / 非块图框写单行文字的落点兜底。
+            //   标题栏的图号/图名格常常本来就是空的（等着用户填）——空则锚点处读不到文字，
+            //   旧逻辑只在「读到值」时才记 DrawNoPos/TitlePos，于是空格的落点被丢掉，
+            //   写入时 AddFallbackText 拿不到 preferred，文字就掉到图框角落，视觉上「标题栏仍空」。
+            //   锚点（用户点选或从同批学到）本身就是标题栏格坐标，只要配置有效就应作为写入落点。
+            if (!meta.DrawNoPos.HasValue && fc.HasDnAnchor)
+            {
+                Point3d ap = AnchorPointWcs(fc, geom, true);
+                meta.DrawNoPos = new Point3d(ap.X, ap.Y, ap.Z);
+            }
+            if (!meta.TitlePos.HasValue && fc.HasTtAnchor)
+            {
+                Point3d ap = AnchorPointWcs(fc, geom, false);
+                meta.TitlePos = new Point3d(ap.X, ap.Y, ap.Z);
+            }
             Logger.Verbose("图号细化：属性图号=" + attrDn + " 最终图号=" + meta.DrawNo
                 + "；属性图名=" + attrTt + " 最终图名=" + meta.Title + "；来源=" + meta.Source);
         }
@@ -539,15 +584,24 @@ namespace MPlot
             double lhMm = (geom.LocalBox.MaxPoint.Y - geom.LocalBox.MinPoint.Y) * ctx.MmPerUnit;
             double cw = lwMm > 0 ? lwMm * sc.X : wMm / sc.X;
             double ch = lhMm > 0 ? lhMm * sc.Y : hMm / sc.Y;
-            if (fc.Paper == null || !PaperMatches(fc.Paper, cw, ch) || fc.Paper.IsCustom)
+            // ★ v4.0.8：库纸张与「还原后的块定义纸面尺寸」比（旧实现拿含插入缩放的 cw/ch 去比 841×594，
+            //   1:100 图框每次都被判不一致而重猜）。幅面名仅标签，容差 <2%（单边≤3mm）。
+            double baseW = sc.X > 0 ? cw / sc.X : cw;
+            double baseH = sc.Y > 0 ? ch / sc.Y : ch;
+            if (fc.Paper == null || !PaperMatches(fc.Paper, baseW, baseH) || fc.Paper.IsCustom)
             {
-                PaperSpec g = PaperPresets.GuessScaled(cw, ch, 1, 1,
+                PaperSpec g = PaperPresets.GuessScaled(cw, ch, sc.X, sc.Y,
                     fc.Paper == null ? "" : fc.Paper.Preset);
                 // ★ 第三批：库纸张为空（未录入 / 点选的未知块）时，自定义也必须接受——
                 //   否则纸张留空、比例算不出、预检直接报错，「没录入也能先用」就不成立（审计 P1-9）。
-                //   已录入条目仍然只认标准幅面，绝不拿「自定义 84100mm」覆盖库里的纸张。
-                if (g != null && (!g.IsCustom || fc.Paper == null)) { fc.Paper = g; paperAuto = true; }
-                // 猜不到标准幅面时保留库纸张，绝不拿「自定义 84100mm」覆盖它。
+                // ★ v4.0.12：已录入条目在「块定义纸面尺寸本身合理（10~5000mm）」时，任意加长/自定义
+                //   也要覆盖库里的旧标准档——旧实现只认非自定义，库写 A1 时 A1+1/4（1051×594）
+                //   对不上旧预设、GuessScaled 返回自定义，于是保留库 A1 → 后面按 A1 算成 1:125。
+                //   只有块定义已含比例（还原后 >5000mm 的巨大自定义）才不覆盖库纸张。
+                bool saneCustom = g != null && g.IsCustom
+                    && g.WidthMm >= 10 && g.WidthMm <= 5000 && g.HeightMm >= 10 && g.HeightMm <= 5000;
+                if (g != null && (!g.IsCustom || fc.Paper == null || saneCustom)) { fc.Paper = g; paperAuto = true; }
+                // 猜不到标准幅面时保留库纸张；真正出纸尺寸由 PrintSizing 按实测外框算，不受标签影响。
             }
             // ★ 第三批：未录入块必须「像图框」才收，否则图纸里的设备块 / 家具块会全涌进清单。
             if (unknownFrame && !LooksLikeFrame(name, cw, ch)) return;
@@ -607,9 +661,19 @@ namespace MPlot
                 WidthMm = wMm,
                 HeightMm = hMm,
                 Rotated = rotated,
+                ModelWMm = cw,
+                ModelHMm = ch,
+                BlockWMm = lwMm,
+                BlockHMm = lhMm,
+                InsertScaleX = sc.X,
+                InsertScaleY = sc.Y,
                 DrawNo = meta.DrawNo ?? "",
                 Title = meta.Title ?? "",
                 Rev = meta.Rev ?? "",
+                OriginalDrawNo = meta.DrawNo ?? "",
+                OriginalTitle = meta.Title ?? "",
+                DrawNoPos = meta.DrawNoPos,
+                TitlePos = meta.TitlePos,
                 MetaSource = (meta.Source ?? "")
                     + (!string.IsNullOrEmpty(meta.DrawNo) && !string.IsNullOrEmpty(meta.DrawNoFrom) ? "；图号←" + meta.DrawNoFrom : "")
                     + (paperAuto ? "；纸张自动；实测" + ((int)Math.Round(cw)).ToString() + "×" + ((int)Math.Round(ch)).ToString() + "mm" + ScaleNote(sc) : "")
@@ -617,10 +681,17 @@ namespace MPlot
                     + (boundaryAbnormal ? "；边界异常" : "")
                     + (unknownFrame ? "；未录入·自动识别（块名不在图框库，纸张按实测自动识别，请核对）" : ""),
                 PaperAutoDetected = paperAuto,
+                PaperFromLibrary = IsLibraryPaperKept(f, fc.Paper),
                 PosAutoDetected = meta.DrawNoPos.HasValue || meta.TitlePos.HasValue,
                 UnknownFrame = unknownFrame,
                 Center = new Point3d((x0 + x1) / 2, (y0 + y1) / 2, 0)
             };
+            try
+            {
+                SheetPrintSize psz = PrintSizing.Resolve(item, ctx.Cfg);
+                if (psz.Valid) item.Rotated = psz.Rotated;
+            }
+            catch { }
             ctx.Res.Sheets.Add(item);
             }
             catch (Exception exOne)
@@ -917,24 +988,65 @@ namespace MPlot
             // 实测尺寸可能是「纸张 × 插入比例」（A1 以 1:100 插入 = 84100×59400），
             // GuessScaled 内部会遍历常见比例反推标准幅面，所以这里能认出来。
             PaperSpec g = PaperPresets.GuessScaled(measuredW, measuredH, 1, 1, "");
-            return g != null && !g.IsCustom;
+            if (g != null && !g.IsCustom) return true;
+            // ★ v4.0.10：任意「加大/加长」图框（非 GB 1/4 整档，如 925×420、1261×594 等）：
+            //   旧判据要求命中标准预设，收紧容差后这类未录入块会被静默丢掉（真机反馈 4 个加长框只认 1 个）。
+            //   短边符合某个基档短边 + 长边在合理加长范围内即认（设备块不会恰好短边=210/297/420/594/841）。
+            double[] divs = { 1, 1.25, 2, 2.5, 4, 5, 10, 12.5, 20, 25, 30, 40, 50, 100, 125, 150, 200, 250, 300, 500, 1000 };
+            foreach (double d in divs)
+            {
+                string extBase;
+                if (PaperPresets.IsExtendedLike(measuredW / d, measuredH / d, out extBase)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>★ v4.0.11：扫描后仍保留的纸张是否就是图框库条目里存的纸张
+        /// （用户校准并存为默认后，下次扫描同块名直接认；需尺寸合法 ≤5000mm）。</summary>
+        internal static bool IsLibraryPaperKept(FrameEntry f, PaperSpec fcPaper)
+        {
+            if (f == null || f.Paper == null || fcPaper == null) return false;
+            PaperSpec p = f.Paper;
+            if (p.WidthMm < 10 || p.HeightMm < 10 || p.WidthMm > 5000 || p.HeightMm > 5000) return false;
+            return string.Equals(p.Preset ?? "", fcPaper.Preset ?? "", StringComparison.Ordinal)
+                && Math.Abs(p.WidthMm - fcPaper.WidthMm) < 0.05
+                && Math.Abs(p.HeightMm - fcPaper.HeightMm) < 0.05
+                && p.IsCustom == fcPaper.IsCustom;
         }
 
         public static FrameEntry FindConfig(FrameLibrary lib, string blockName)
         {
             if (lib == null || string.IsNullOrEmpty(blockName)) return null;
             string n = blockName.Trim();
+            FrameEntry best = null;
+            int bestScore = int.MinValue;
             foreach (FrameEntry f in lib.Active)
             {
                 string p = (f.BlockName ?? "").Trim();
-                if (string.Equals(p, n, StringComparison.OrdinalIgnoreCase)) return f;
-                if (p.IndexOf('*') >= 0 || p.IndexOf('?') >= 0)
+                bool exact = string.Equals(p, n, StringComparison.OrdinalIgnoreCase);
+                bool wild = false;
+                if (!exact && (p.IndexOf('*') >= 0 || p.IndexOf('?') >= 0))
                 {
                     string re = "^" + Regex.Escape(p).Replace("\\*", ".*").Replace("\\?", ".") + "$";
-                    if (Regex.IsMatch(n, re, RegexOptions.IgnoreCase)) return f;
+                    wild = Regex.IsMatch(n, re, RegexOptions.IgnoreCase);
                 }
+                if (!exact && !wild) continue;
+
+                // ★ v4.0.22：同名条目可能有多条（旧版录入新图框直接追加，重复时旧实现只认第一条，
+                //   新录入的图号/图名锚点被忽略，批打仍按旧配置读出错图号图名）。
+                //   精确块名永远优先于通配；同分时优先带人工锚点/区域的条目，再优先较新录入的（Seq 大）。
+                int score = exact ? 100000 : 0;
+                if (f.HasDnAnchor) score += 400;
+                if (f.HasTtAnchor) score += 400;
+                if (f.HasDrawNoRegion) score += 100;
+                if (f.HasTitleRegion) score += 100;
+                if (!string.IsNullOrEmpty(f.TagDrawNo)) score += 20;
+                if (!string.IsNullOrEmpty(f.TagTitle)) score += 20;
+                if (!string.IsNullOrEmpty(f.TagRev)) score += 10;
+                score += Math.Max(0, Math.Min(900, f.Seq));
+                if (score > bestScore) { bestScore = score; best = f; }
             }
-            return null;
+            return best;
         }
 
         private static bool IsFromXref(BlockReference br, Transaction tr)
@@ -960,13 +1072,11 @@ namespace MPlot
             catch { return ObjectId.Null; }
         }
 
-        /// <summary>库内纸张与实测尺寸是否一致（两边相对误差之和 &lt; 10% 算一致，含 90° 旋转；与 Guess 吸附同阈）。internal：BlockPicker 复用。</summary>
+        /// <summary>库内纸张与「还原后的块定义纸面尺寸」是否一致（v4.0.8：相对误差和&lt;2% 或单边≤3mm，含 90° 旋转）。
+        /// internal：BlockPicker 复用。</summary>
         internal static bool PaperMatches(PaperSpec p, double wMm, double hMm)
         {
-            if (p == null || p.WidthMm <= 0 || p.HeightMm <= 0 || wMm <= 0 || hMm <= 0) return false;
-            double e1 = Math.Abs(p.WidthMm - wMm) / p.WidthMm + Math.Abs(p.HeightMm - hMm) / p.HeightMm;
-            double e2 = Math.Abs(p.HeightMm - wMm) / p.HeightMm + Math.Abs(p.WidthMm - hMm) / p.WidthMm;
-            return Math.Min(e1, e2) < 0.10;
+            return PaperPresets.IsClose(p, wMm, hMm);
         }
 
         /// <summary>竖向图框配横向纸张时是否需要旋转 90°。internal：BlockPicker 复用。</summary>
@@ -1145,8 +1255,11 @@ namespace MPlot
                             WindowWcs = wcs,
                             WindowDcs = AcadUtil.WcsRectToDcs(wcs),
                             WidthMm = w, HeightMm = h,
+                            ModelWMm = w, ModelHMm = h,
                             Rotated = NeedsRotation(w, h, fc.Paper, cfg.RotateToBestFit),
                             DrawNo = meta.DrawNo ?? "", Title = meta.Title ?? "", Rev = meta.Rev ?? "",
+                            OriginalDrawNo = meta.DrawNo ?? "", OriginalTitle = meta.Title ?? "",
+                            DrawNoPos = meta.DrawNoPos, TitlePos = meta.TitlePos,
                             MetaSource = (string.IsNullOrEmpty(meta.DrawNo + meta.Title) ? "" : "标题栏文字")
                                 + (!string.IsNullOrEmpty(meta.DrawNo) && !string.IsNullOrEmpty(meta.DrawNoFrom) ? "；图号←" + meta.DrawNoFrom : "")
                                 + ((meta.DrawNoPos.HasValue || meta.TitlePos.HasValue) ? "；位置自动" : ""),

@@ -5,6 +5,7 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
@@ -965,64 +966,8 @@ namespace MPlot
                 return false;
             }
 
-            // 2) 目标目录：先读当前 AutoCAD 轮廓的 PrinterConfigDir（注册表里写着真正生效的目录），
-            //    ★ 2026-12-12 实测：本机这个目录根本不存在（从没手动加过打印机），
-            //    旧逻辑只枚举「已存在的 Plotters 目录」→ 一个都找不到 → 补装直接失败。
-            //    现在按注册表拿到目录并创建，实在读不到才用默认路径兜底。
-            List<string> targets = new List<string>();
-            try
-            {
-                using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.Registry.CurrentUser
-                    .OpenSubKey(@"Software\Autodesk\AutoCAD"))
-                {
-                    if (root != null)
-                        foreach (string ver in root.GetSubKeyNames())
-                        {
-                            using (Microsoft.Win32.RegistryKey vk = root.OpenSubKey(ver))
-                            {
-                                if (vk == null) continue;
-                                foreach (string prod in vk.GetSubKeyNames())
-                                {
-                                    if (!prod.StartsWith("ACAD-", StringComparison.OrdinalIgnoreCase)) continue;
-                                    using (Microsoft.Win32.RegistryKey pk = vk.OpenSubKey(prod + @"\Profiles"))
-                                    {
-                                        if (pk == null) continue;
-                                        foreach (string pn in pk.GetSubKeyNames())
-                                        {
-                                            using (Microsoft.Win32.RegistryKey g = pk.OpenSubKey(pn + @"\General"))
-                                            {
-                                                if (g == null) continue;
-                                                object v = g.GetValue("PrinterConfigDir");
-                                                if (v == null) continue;
-                                                string dir = v.ToString();
-                                                if (!string.IsNullOrEmpty(dir) && !targets.Contains(dir)) targets.Add(dir);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                }
-            }
-            catch (Exception ex) { Logger.Verbose("读注册表 PrinterConfigDir 失败：" + ex.Message); }
-
-            // 注册表读不到时兜底：按 AutoCAD 版本号拼默认 profile 目录
-            if (targets.Count == 0)
-            {
-                try
-                {
-                    string appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                    string acadRoot = Path.Combine(appdata, "Autodesk");
-                    if (Directory.Exists(acadRoot))
-                    {
-                        foreach (string prod in Directory.GetDirectories(acadRoot, "AutoCAD *"))
-                            foreach (string rel in Directory.GetDirectories(prod, "R*"))
-                                foreach (string loc in Directory.GetDirectories(rel))
-                                    targets.Add(Path.Combine(loc, "Plotters"));
-                    }
-                }
-                catch (Exception ex) { Logger.Verbose("枚举 plotter 目录失败：" + ex.Message); }
-            }
+            // 2) 目标目录：按注册表 PrinterConfigDir 取当前轮廓的 Plotters 目录（见 GetPlotterDirs）
+            List<string> targets = GetPlotterDirs();
 
             bool copied = false;
             string tplStyles = Path.Combine(Path.GetDirectoryName(template), "Plot Styles");
@@ -1036,10 +981,22 @@ namespace MPlot
                     if (!File.Exists(dst)) File.Copy(template, dst, false);
                     else if (forceReplace)
                     {
-                        // ★ 第十三轮：残缺存根才覆盖，且先留一份带时间戳的备份，用户随时能还原
+                        // ★ 第十三轮：残缺存根才覆盖，且先留一份带时间戳的备份，用户随时能还原。
+                        // ★ 第二轮审核 P1-4：备份失败就不再覆盖——备份没做成还覆盖，用户原有
+                        //   （可能是自定义的）PC3 就永久丢了。此处宁可本次不自愈，也不冒不可逆风险。
                         string bak = dst + ".bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
-                        try { File.Copy(dst, bak, true); Logger.Info("已备份残缺 PC3 → " + bak); }
-                        catch (Exception exBak) { Logger.Warn("备份残缺 PC3 失败（继续覆盖）：" + exBak.Message); }
+                        try
+                        {
+                            File.Copy(dst, bak, true);
+                            FileInfo bfi = new FileInfo(bak);
+                            if (!bfi.Exists || bfi.Length <= 0) throw new IOException("备份为空");
+                            Logger.Info("已备份残缺 PC3 → " + bak);
+                        }
+                        catch (Exception exBak)
+                        {
+                            Logger.Warn("备份残缺 PC3 失败，本目标跳过覆盖以保护原文件：" + exBak.Message);
+                            continue;
+                        }
                         File.Copy(template, dst, true);
                         Logger.Info("已用官方模板覆盖残缺 PC3 → " + dst);
                     }
@@ -1085,6 +1042,173 @@ namespace MPlot
         /// 返回 1=完整，0=确定残缺，-1=读不出来（无文档上下文 / 设备名不对）—— -1 时调用方不得覆盖文件。
         /// ★ 第十三轮（检查报告 P1-3）：只按设备名判断可用性的做法，会让坏存根永远留在机器上。
         /// </summary>
+        /// <summary>
+        /// 本机所有 AutoCAD 轮廓的 Plotters 目录：优先读注册表 PrinterConfigDir（真正生效的目录），
+        /// 读不到才按 %APPDATA%\Autodesk\AutoCAD *\R*\*\Plotters 兜底。
+        /// v4.0.12：从 EnsureDwgToPdfDevice 抽出来，KB 介质表部署与卸载清理共用同一份。
+        /// </summary>
+        public static List<string> GetPlotterDirs()
+        {
+            List<string> targets = new List<string>();
+            try
+            {
+                using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.Registry.CurrentUser
+                    .OpenSubKey(@"Software\Autodesk\AutoCAD"))
+                {
+                    if (root != null)
+                        foreach (string ver in root.GetSubKeyNames())
+                        {
+                            using (Microsoft.Win32.RegistryKey vk = root.OpenSubKey(ver))
+                            {
+                                if (vk == null) continue;
+                                foreach (string prod in vk.GetSubKeyNames())
+                                {
+                                    if (!prod.StartsWith("ACAD-", StringComparison.OrdinalIgnoreCase)) continue;
+                                    using (Microsoft.Win32.RegistryKey pk = vk.OpenSubKey(prod + @"\Profiles"))
+                                    {
+                                        if (pk == null) continue;
+                                        foreach (string pn in pk.GetSubKeyNames())
+                                        {
+                                            using (Microsoft.Win32.RegistryKey g = pk.OpenSubKey(pn + @"\General"))
+                                            {
+                                                if (g == null) continue;
+                                                object v = g.GetValue("PrinterConfigDir");
+                                                if (v == null) continue;
+                                                string dir = v.ToString();
+                                                if (!string.IsNullOrEmpty(dir) && !targets.Contains(dir)) targets.Add(dir);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("读注册表 PrinterConfigDir 失败：" + ex.Message); }
+
+            if (targets.Count == 0)
+            {
+                try
+                {
+                    string appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    string acadRoot = Path.Combine(appdata, "Autodesk");
+                    if (Directory.Exists(acadRoot))
+                    {
+                        foreach (string prod in Directory.GetDirectories(acadRoot, "AutoCAD *"))
+                            foreach (string rel in Directory.GetDirectories(prod, "R*"))
+                                foreach (string loc in Directory.GetDirectories(rel))
+                                    targets.Add(Path.Combine(loc, "Plotters"));
+                    }
+                }
+                catch (Exception ex) { Logger.Verbose("枚举 plotter 目录失败：" + ex.Message); }
+            }
+            return targets;
+        }
+
+        /// <summary>找本机 AutoCAD 的 PDF 驱动 pdfplot*.hdi（优先 pdfplot11.hdi=AutoCAD 2014）。</summary>
+        public static string FindPdfPlotDriver()
+        {
+            List<string> roots = new List<string>();
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine
+                    .OpenSubKey(@"SOFTWARE\Autodesk\AutoCAD\R19.1"))
+                {
+                    if (k != null)
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            using (Microsoft.Win32.RegistryKey sk = k.OpenSubKey(sub))
+                            {
+                                if (sk == null) continue;
+                                object loc = sk.GetValue("AcadLocation");
+                                if (loc != null && loc.ToString().Length > 0) roots.Add(loc.ToString());
+                            }
+                        }
+                }
+            }
+            catch { }
+            try
+            {
+                string exe = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                if (!string.IsNullOrEmpty(exe)) roots.Add(Path.GetDirectoryName(exe));
+            }
+            catch { }
+            foreach (string r in roots)
+            {
+                if (string.IsNullOrEmpty(r)) continue;
+                string drv = Path.Combine(r, "drv");
+                if (!Directory.Exists(drv)) continue;
+                string cand = Path.Combine(drv, "pdfplot11.hdi");
+                if (File.Exists(cand)) return cand;
+                try
+                {
+                    string[] any = Directory.GetFiles(drv, "pdfplot*.hdi");
+                    if (any.Length > 0) return any[0];
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        /// <summary>
+        /// v4.0.12：部署自带的 PDF 介质表（K_PDF.pmp + K_PDF.pc3，KB_ 前缀介质）。
+        ///   · 驱动锁 DWG To PDF（pdfplot*.hdi），PC3 指向同目录 K_PDF.pmp；
+        ///   · 标准 A4~A0 横竖 + A2/A1/A3 加长四档 + A0 加长 1/8 步进八档，介质=标称+2mm、内缩 1mm；
+        ///   · extraNominalPairs（标称宽,高 成对）：本次需要的自定义尺寸，新尺寸追加一条，同尺寸复用；
+        ///   · 不覆盖别的文件；自己的文件有变化才备份后重写；设备要等 AutoCAD 重启后才会出现在设备列表里。
+        /// </summary>
+        public static bool EnsureKbPdfDevice(IList<double> extraNominalPairs, out string err)
+        {
+            err = "";
+            string driver = FindPdfPlotDriver();
+            if (string.IsNullOrEmpty(driver))
+            {
+                err = "找不到 AutoCAD 的 PDF 驱动（pdfplot*.hdi），无法生成 PDF 介质表";
+                return false;
+            }
+            List<string> dirs = GetPlotterDirs();
+            if (dirs.Count == 0)
+            {
+                err = "找不到 AutoCAD 的 Plotters 目录";
+                return false;
+            }
+            bool any = false;
+            foreach (string d in dirs)
+            {
+                string e;
+                if (PdfMediaTable.Deploy(d, driver, extraNominalPairs, out e))
+                {
+                    any = true;
+                    Logger.Info("PDF 介质表已部署：" + Path.Combine(d, PdfMediaTable.Pc3FileName)
+                              + "（KB_ 介质 " + PdfMediaTable.LoadEntries(Path.Combine(d, PdfMediaTable.PmpFileName)).Count + " 条）");
+                }
+                else Logger.Warn("PDF 介质表部署失败：" + d + "：" + e);
+            }
+            if (any) PaperMatcher.InvalidateCache();
+            else err = "Plotters 目录不可写";
+            return any;
+        }
+
+        /// <summary>v4.0.12：卸载时清掉我们部署的 K_PDF.pc3 / K_PDF.pmp（别家的同名文件不动）。</summary>
+        public static int RemoveKbPdfDevice()
+        {
+            int n = 0;
+            foreach (string d in GetPlotterDirs())
+            {
+                try
+                {
+                    string pc3 = Path.Combine(d, PdfMediaTable.Pc3FileName);
+                    string pmp = Path.Combine(d, PdfMediaTable.PmpFileName);
+                    bool ours = (File.Exists(pmp) && PdfMediaTable.IsOurPmp(File.ReadAllText(pmp, Encoding.GetEncoding(28591))))
+                             || (File.Exists(pc3) && PdfMediaTable.IsOurPc3(File.ReadAllText(pc3, Encoding.GetEncoding(28591))));
+                    if (!ours) continue;
+                    n += PdfMediaTable.RemoveDeployed(d);
+                }
+                catch { }
+            }
+            return n;
+        }
+
         public static int CheckCoreMedia(string device)
         {
             if (string.IsNullOrEmpty(device)) return -1;
@@ -1132,6 +1256,18 @@ namespace MPlot
         public static string ResolvePdfDevice(string preferred)
         {
             List<string> devices = GetPlotDevices();
+            // ★ v4.0.12：默认优先用自带介质表的 K_PDF.pc3（KB_ 预置标准+加长介质，按档直配不跳级）。
+            //   只有用户明确指定了别的设备（且不是默认的 DWG To PDF.pc3）才尊重用户选择。
+            bool userPickedOther = !string.IsNullOrWhiteSpace(preferred)
+                && preferred.IndexOf("DWG To PDF", StringComparison.OrdinalIgnoreCase) < 0
+                && preferred.IndexOf("K_PDF", StringComparison.OrdinalIgnoreCase) < 0
+                && !IsSystemPrinterDevice(preferred);
+            if (!userPickedOther)
+            {
+                foreach (string d in devices)
+                    if (string.Equals(d, PdfMediaTable.Pc3FileName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(d, "K_PDF", StringComparison.OrdinalIgnoreCase)) return d;
+            }
             bool preferredUsable = !string.IsNullOrWhiteSpace(preferred) && !IsSystemPrinterDevice(preferred);
             if (preferredUsable)
                 foreach (string d in devices)

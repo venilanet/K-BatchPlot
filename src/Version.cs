@@ -10,10 +10,10 @@
     public static class AppVersion
     {
         /// <summary>语义化版本号：3.0.0 = 三批审计改造；3.1.0 = 第二轮真机反馈（先框选 / 即时红框 / 预览入口 / 定位校准）。</summary>
-        public const string Version = "4.0.1";
+        public const string Version = "4.0.22";
 
         /// <summary>发布日期（发布前手动更新）。</summary>
-        public const string BuildDate = "2026-12-13";
+        public const string BuildDate = "2026-12-17";
 
         /// <summary>短版本，如 v3.0.0。</summary>
         public static string Text { get { return "v" + Version; } }

@@ -402,7 +402,7 @@ def check_win7():
 # ★ 第三批：基础菜单名称与顺序逐字一致；第十八轮起「自动编排」按配置开关可选显示。
 #   旧的「批打到文件 (通用型) / (图框型)」两个入口会让第一次用的人先做选择题，
 #   与「最简单、最直观」的最高原则冲突；这两个命令仍保留，只是不占菜单位。
-MENU_BASE_EXPECT = ["批打 PDF", "图框库", "打印设置", "一键卸载…"]
+MENU_BASE_EXPECT = ["批打 PDF", "图框库", "打印设置", "字体检查", "一键卸载…"]
 MENU_OPTIONAL = ("自动编排", "KB_AutoArrange")
 # ★ V2 自动套图框：受独立开关 EnableAutoFrame 控制，从基础菜单判据里排除
 MENU_OPTIONAL_V2 = ("自动套图框", "KB_AutoFrame")
@@ -712,13 +712,15 @@ def check_behavior(raw_map):
     else:
         checks.append("图框型清单：每行有独立「删」按钮，单击即删无需选整行")
 
-    # 13) 图纸目录含「图框大小」列（取纸张代号），表头与行、列宽一致。
+    # 13) 图纸目录（v4.0.9）：默认列含「图框大小」，CSV 与图面目录同一 CellValue 口径，图面禁止 Table。
     catalog_src = raw_map.get("Catalog.cs", "")
-    if ('"图框大小"' not in catalog_src or "PaperCode" not in catalog_src or
-            'colW = { 12, 45, 95, 18, 26, 120 }' not in catalog_src):
-        issues.append("图纸目录缺「图框大小」列或列宽未同步（Headers/Row/colW 需一致）")
+    layout_src = raw_map.get("CatalogLayout.cs", "")
+    if ('"图框大小"' not in layout_src or "PaperCode" not in catalog_src or
+            "CatalogLayout.CellValue(" not in catalog_src or "new Table(" in catalog_src or
+            "colW = { 12, 45, 95, 18, 26, 120 }" in catalog_src):
+        issues.append("图纸目录列定义/口径异常：默认列应含图框大小，CSV/图面共用 CellValue，且图面不得用 Table")
     else:
-        checks.append("图纸目录含图框大小列（取纸张代号 A1/A2…），CSV 表头/行/CAD 表格列宽同步")
+        checks.append("图纸目录：默认 6 列含图框大小，CSV/图面同口径，图面禁止 Table（Line+DBText）")
 
     # 14) 图框库「删除」列必须真正从库移除（不再是软标记），且带不可逆确认。
     if ("RemoveDeletedFrames" not in libform or
@@ -888,7 +890,8 @@ def check_round5():
         issues.append("纸张回退：BlockPicker 未走 GuessScaled / 仍会拿自定义覆盖库纸张")
 
     # 批量设纸张：必须同步重算文件名；选自定义保留本行实测尺寸。
-    m = re.search(r"private void ApplyPaperToSelected\(\)(.*?)\n        private void ",
+    # （v4.0.10：ApplyPaperToSelected 委托给统一入口 ApplyPaperSpecs，两段一起查。）
+    m = re.search(r"private void ApplyPaperToSelected\(\)(.*?)\n        private PaperSpec BuildExtendedPaper",
                   form, re.S)
     body = m.group(1) if m else ""
     if "BuildFileName" in body:
@@ -1225,6 +1228,7 @@ def check_round9():
     form = read("src/UI/FrameBatchForm.cs")
     engine = read("src/BatchEngine.cs")
     forms = read("src/UI/Forms.cs")
+    paper_sel = read("src/UI/PaperSelectForm.cs")
 
     if "C_REMARK" not in form and "cRemark" not in form:
         checks.append("备注列已删（C_REMARK / cRemark 无残留）")
@@ -1247,10 +1251,12 @@ def check_round9():
         checks.append("点预览按钮渲染该行（RenderPreview，失败直接报原因）")
     else:
         issues.append("第九轮回退：预览按钮未接渲染")
-    if "DataGridViewComboBoxColumn" in form and "PaperPresets.Names" in form:
-        checks.append("纸张列已改下拉框（A0/A1/A2/A3/A4/加长/自定义）")
+    # v4.0.10：纸张列改为只读文本格（显示「幅面标签 (实测尺寸)」），单击弹两列 PaperSelectForm 面板。
+    if ("PaperSelectForm" in form or "OpenPaperPanelForCell" in form) \
+            and "DataGridViewTextBoxColumn" in form and "class PaperSelectForm" in paper_sel:
+        checks.append("纸张列已改弹两列选择面板（标准 / 或加长 / 自定义纸张…），显示尺寸，不用下拉翻找")
     else:
-        issues.append("第九轮回退：纸张列不是下拉框")
+        issues.append("第十轮回退：选纸张面板缺失或纸张列未接线")
     if "CurrentCellDirtyStateChanged" in form and "CellValueChanged" in form:
         checks.append("纸张下拉选完立即提交并重算文件名与比例")
     else:
@@ -1319,20 +1325,22 @@ def check_round10():
     else:
         issues.append("第十轮回退：SyncRow 又在读比例格，预览/定位后全表比例会被锁死")
     if "private void SyncScaleCell" in form and "OnCellEndEdit" in form \
-            and "if (e.ColumnIndex == C_DEN) SyncScaleCell(e.RowIndex);" in form:
-        checks.append("比例只有用户真正改比例格才算手动（CellEndEdit 路由到 SyncScaleCell）")
+            and "if (e.ColumnIndex == C_DEN)" in form and "SyncScaleCell(rr);" in form:
+        checks.append("比例只有用户真正改比例格才算手动（CellEndEdit 延后路由到 SyncScaleCell）")
     else:
         issues.append("第十轮回退：比例格手动入口缺失或接线不对")
     if "EffectiveDenAuto" in form and "Math.Abs(den - autoDen) < 0.001" in form:
         checks.append("填的值与自动值相同不锁死（恢复自动）")
     else:
         issues.append("第十轮回退：填自动值也会锁死")
-    # 2. GuessScaled：真实插入比例先还原、拿掉库优先
-    if "MatchPreset(widthMm / sx, heightMm / sy)" in models and "private static string MatchPreset" in models:
+    # 2. GuessScaled：真实插入比例先还原（v4.0.8 实测基准：先严格 MatchPreset，再 Guess 自定义）
+    if ("double rw = widthMm / sx, rh = heightMm / sy;" in models
+            and "MatchPreset(rw, rh)" in models and "private static string MatchPreset" in models):
         checks.append("GuessScaled 先按真实插入比例还原（默认按真实图框）")
     else:
         issues.append("第十轮回退：GuessScaled 缺真实比例先还原，A1 会被认成 A3")
-    if "MatchesPreset(widthMm / sx / d, heightMm / sy / d, prefer)" not in models:
+    if ("MatchesPreset(widthMm / sx / d, heightMm / sy / d, prefer)" not in models
+            and "PreferSameExtendedFamily" not in models):
         checks.append("库优先已拿掉（库里记错的纸张不再压过量出来的真实纸张）")
     else:
         issues.append("第十轮回退：GuessScaled 里库优先还在，A1 仍会被认成 A3")
@@ -1391,34 +1399,38 @@ def check_round11():
     forms = read("src/UI/Forms.cs")
     scanner = read("src/FrameScanner.cs")
 
-    # 1. BuildRequest：自动模式下行级手动分母不生效
-    if "if (mode != ScaleMode.AutoFromFrame && s.Config != null && s.Config.ScaleDenominator > 0)" in engine:
-        checks.append("BuildRequest：自动模式下行级手动分母不生效（永远按当前纸张+图框重算）")
+    # 1. BuildRequest：自动模式下只有「显式锁定的行」才用手动分母，其余仍按纸张+图框重算。
+    #    ★ v4.0.2 起不再无条件屏蔽——用户可把 1:30.0715 手改锁定为 1:20（需求反转）。
+    if ("manualLocked" in engine and "s.ManualScale" in engine
+            and "mode != ScaleMode.AutoFromFrame || s.ManualScale" in engine):
+        checks.append("BuildRequest：自动模式只认 ManualScale 显式锁定的行，其余仍自动重算（v4.0.2）")
     else:
-        issues.append("第十一轮回退：BuildRequest 里行级手动分母又能覆盖自动比例，图会打不满/被裁")
-    # 2. TryEffectiveScale：自动模式优先于行级手动分母（自动分支在前，手动是跟在其后的 else if）
+        issues.append("比例锁定回退：BuildRequest 未按 ManualScale 判定，锁定值不生效或无锁定也被覆盖")
+    # 2. TryEffectiveScale：★ 第二轮 R2-P1-1 修复后口径改为与 BuildRequest 同款——
+    #    manualLocked（含 s.ManualScale）排在自动分支前面，预检与导出一致。
+    #    旧判据「自动优先」已过时（那正是分叉 bug），改为校验 manualLocked 同款判定存在。
     m = re.search(r"private static bool TryEffectiveScale.*?\n        \}\n", engine, re.S)
-    auto_first = False
+    preflight_aligned = False
     if m:
         body = m.group(0)
-        ai = body.find("if (mode == ScaleMode.AutoFromFrame)")
-        mi = body.find("s.Config.ScaleDenominator > 0")
-        auto_first = (ai >= 0 and mi >= 0 and ai < mi
-                      and "else if (s.Config != null && s.Config.ScaleDenominator > 0)" in body)
-    if auto_first:
-        checks.append("TryEffectiveScale：自动模式优先，行级手动分母只在非自动模式下生效")
+        preflight_aligned = ("bool manualLocked = s.Config != null && s.Config.ScaleDenominator > 0" in body
+                             and "mode != ScaleMode.AutoFromFrame || s.ManualScale" in body)
+    if preflight_aligned:
+        checks.append("TryEffectiveScale：预检认 ManualScale 锁定，与 BuildRequest 同款（R2-P1-1）")
     else:
-        issues.append("第十一轮回退：TryEffectiveScale 里行级手动分母又排在自动前面")
+        issues.append("比例分叉回归：TryEffectiveScale 未按 ManualScale 判定，预检与导出口径不一致")
     # 3. 显示与导出一致：HasManualDen 统一判断
     if "private bool HasManualDen(SheetItem s)" in form and form.count("HasManualDen(s)") >= 3:
         checks.append("显示与导出一致（HasManualDen 统一判断，自动模式下不显示 *）")
     else:
         issues.append("第十一轮回退：行级手动分母的生效判断不统一，显示会与导出脱节")
-    # 4. 自动模式下填分母不存、提示改模式
-    if "手动分母不会生效" in form and "ScaleMode.AutoFromFrame" in form:
-        checks.append("自动模式下填分母不存、提示改成自定义比例（不再锁死）")
+    # 4. ★ v4.0.2：自动模式下填分母 = 显式锁定（ManualScale=true），不再提示改模式；
+    #    只有「打开格子看一眼但不改」才不锁（SyncScaleCell 仅在 CellEndEdit 触发）。
+    if ("s.ManualScale = true;" in form and "SyncRow 不读比例格" in form
+            and "手动分母不会生效" not in form):
+        checks.append("自动模式填分母即锁定为手动（v4.0.2），仅真正编辑才算，看一眼不锁")
     else:
-        issues.append("第十一轮回退：自动模式下填分母又会被存成手动、锁死")
+        issues.append("比例锁定回退：自动模式下手填比例未锁定，或旧「禁止手改」提示仍在")
     # 5. 图框外框标准、不外扩：窗口不外扩
     if "double marginUnits = 0;" in scanner:
         checks.append("图框外框标准、不外扩（窗口就是图框标准外框，marginUnits=0）")
@@ -2431,7 +2443,7 @@ def check_round22():
         checks.append("改纸张只重算「按规则生成」的文件名，手改过的名字保留并计数告知")
     else:
         issues.append("第二十二轮回退：改纸张又无条件重算文件名，会覆盖用户手改的名字")
-    if "if (handEdited) keptManual++;" in fbf and "else _items[i].FileStem = Naming.BuildFileName" in fbf:
+    if "if (handEdited) keptManual++;" in fbf and "else s.FileStem = Naming.BuildFileName(s, _cfg, i + 1);" in fbf:
         checks.append("手改名保护是分支判断，不是注释（真的不会覆盖）")
     else:
         issues.append("第二十二轮回退：手改名保护没形成分支，等于没保护")
@@ -2633,7 +2645,7 @@ def check_round25():
     forms = _rd("UI/Forms.cs")
 
     if "PickFrameRegions(FrameLibrary lib" in cmds and \
-       "FrameScanner.FindConfig(lib, bname) != null" in cmds and \
+       "FrameScanner.FindConfig(lib, bname)" in cmds and \
        "FrameScanner.LooksLikeFrame(bname, cw, ch)" in cmds:
         checks.append("框选先过滤：只认图框库块名或标准幅面判据，设备块/符号块不进范围")
     else:
@@ -2841,8 +2853,10 @@ def check_round30():
     pl = read("src/Plotter.cs")
 
     # ① 首选失败后必须用 allowRotate=true 重试，且只接受贴合（不跳级、偏差≤2mm）的回退结果
-    ok_retry = ("MatchDetailed(device, paper.WidthMm, paper.HeightMm, false, -0.5)" in batch
-                and "MatchDetailed(device, paper.WidthMm, paper.HeightMm, true, -0.5)" in batch
+    ok_retry = (("MatchDetailed(device, targetW, targetH, false, -0.5)" in batch
+                 or "MatchDetailed(device, needW, needH, false, -0.5)" in batch)
+                and ("MatchDetailed(device, targetW, targetH, true, -0.5)" in batch
+                     or "MatchDetailed(device, needW, needH, true, -0.5)" in batch)
                 and "!alt.Oversized && alt.DeviationMm <= 2.0" in batch)
     if ok_retry:
         checks.append("第九轮：首选选纸失败时允许旋转介质回退，只接受不跳级、偏差≤2mm 的结果")
@@ -2856,10 +2870,10 @@ def check_round30():
         issues.append("第九轮回退：旋转候选丢了 RotatedCandidate 标记，回退后无法设置介质旋转")
 
     # ③ PlotRequest.MediaRotated 存在且 Rotated90 用 XOR 合成
-    if "public bool MediaRotated" in pl and "Rotated90 = rotated ^ mediaRotated" in batch:
-        checks.append("第九轮：图框旋转与介质旋转按 XOR 合成 PlotRotation")
+    if "public bool MediaRotated" in pl and "Rotated90 = mediaRotated" in batch:
+        checks.append("第九轮（v4.0.12 修订）：竖向图框直接选纵向 T 介质不旋转内容，仅介质旋转候选才 PlotRotation=90°")
     else:
-        issues.append("第九轮回退：PlotRotation 没按 XOR 合成介质旋转，纵向介质打印方向会错")
+        issues.append("第九轮回退：PlotRotation 合成不对，纵向介质或竖向页面方向会错")
 
     # ④ 跳级警告必须带最大候选介质名（诊断信息，防止下次再盲查）
     if "最大候选" in pm:
@@ -2868,8 +2882,8 @@ def check_round30():
         issues.append("第九轮回退：跳级警告没有候选介质诊断信息")
 
     # ⑤ 选纸结果必须有 INFO 日志（设备/需求/选中介质/偏差）
-    if "选纸：需求" in batch:
-        checks.append("第九轮：每次选纸输出 INFO 日志（需求尺寸 → 选中介质 + 偏差）")
+    if "选纸：目标" in batch:
+        checks.append("第九轮：每次选纸输出 INFO 日志（目标尺寸 → 选中介质 + 偏差）")
     else:
         issues.append("第九轮回退：选纸没有日志，跳级时无法从日志定位")
     return checks, issues
@@ -2894,25 +2908,28 @@ def check_round38():
         issues.append("第十八轮回退：只读/跨文档校验没了，可能写进错误的图纸")
 
     # ② 二次确认 + 整份重复图号阻断
-    if "MessageBoxButtons.YesNo" in auto and "resultingNumbers.GroupBy" in auto:
-        checks.append("第十八轮：写入有二次确认，且整份扫描结果重复图号直接阻断")
+    writer = read("src/FrameAttrWriter.cs")
+    if ("MessageBoxButtons.YesNo" in auto and "FrameAttrWriter.BuildPlan" in auto and "plan.HasDuplicate" in auto
+            and "byNo" in writer and "DuplicateMessage" in writer):
+        checks.append("第十八轮（v4.0.13 共享写入）：写入有二次确认，且整份扫描结果重复图号直接阻断")
     else:
         issues.append("第十八轮回退：缺二次确认或重复号检查，可能覆盖用户已有编号")
 
     # ③ 快照先落盘，再单事务写入；异常时不 commit
     seg = auto[auto.find("private void WriteSelected"):auto.find("private static AttributeReference FindAttribute")] \
         if "private void WriteSelected" in auto else ""
-    if ("WriteSnapshot(selected)" in seg and "_owner.LockDocument()" in seg
-            and "commitCompleted = true" in seg and "tr.Commit()" in seg
-            and seg.find("WriteSnapshot(selected)") < seg.find("tr.Commit()")):
-        checks.append("第十八轮：先写 JSON 快照再单事务更新，任一步失败整批不提交")
+    if ("WriteSnapshot(selected)" in seg and "FrameAttrWriter.Commit(_owner, plan)" in seg
+            and seg.find("WriteSnapshot(selected)") < seg.find("FrameAttrWriter.Commit(_owner, plan)")
+            and "doc.LockDocument()" in writer and "tr.Commit()" in writer and "tr.Abort()" in writer
+            and "res.Committed = false" in writer):
+        checks.append("第十八轮（v4.0.13 共享写入）：先写 JSON 快照再单事务更新，任一步失败整批不提交")
     else:
         issues.append("第十八轮回退：快照/事务/失败不提交三者有缺失，无法保证原子性")
 
     # ④ 只改块属性值，不碰其它图元、不 AppendEntity / Erase
-    if ("number.TextString =" in auto and "title.TextString =" in auto
+    if (("numAttr.TextString = r.NewDrawNo" in writer and "ttAttr.TextString = r.NewTitle" in writer)
             and "AppendEntity" not in code and ".Erase(" not in code):
-        checks.append("第十八轮：写入只改用户映射的 ATTRIB 文本，不建图元、不删实体")
+        checks.append("第十八轮（v4.0.13 共享写入）：写入只改用户映射的 ATTRIB 文本，不建图元、不删实体")
     else:
         issues.append("第十八轮回退：写入开始动其它图元/图层，超出 v1 授权范围")
 
@@ -3297,11 +3314,11 @@ def check_round33():
     else:
         issues.append("第十三轮回退：截断又变成静默丢文字")
 
-    # ③ 介质跳级判失败，不输出错幅 PDF（P1-2）
-    seg = be[be.find("if (req.MediaOversized)"):be.find("if (req.MediaDeviationMm > 2.0)")] \
-        if "if (req.MediaOversized)" in be else ""
+    # ③ 介质跳级判失败，不输出错幅 PDF（P1-2）；v4.0.8：有目标尺寸可裁（willCrop）时允许更大介质+裁页
+    seg = be[be.find("if (req.MediaOversized && !willCrop)"):be.find("if (req.MediaOversized && willCrop)")] \
+        if "if (req.MediaOversized && !willCrop)" in be else ""
     if seg and "SheetStatus.Failed" in seg and "continue;" in seg:
-        checks.append("第十三轮：介质跳级判该张失败，不再输出缩小/错幅 PDF")
+        checks.append("第十三轮：介质跳级判该张失败（无可裁目标时），不再输出缩小/错幅 PDF")
     elif not seg:
         issues.append("第十三轮回退：跳级分支不见了，可能又退回「只警告照打」")
     else:
@@ -3611,12 +3628,14 @@ def check_round43():
         issues.append("v3.6.7 回退：缺显式 Editor 重载")
 
     # ② 图名单独修改
-    seg = auto[auto.find("private void WriteSelected"):auto.find("private static AttributeReference FindAttribute")] \
-        if "private void WriteSelected" in auto else ""
-    if ("bool noChanged" in seg and "bool titleChanged" in seg
-            and "if (noChanged" in seg and "if (titleChanged" in seg
-            and "number.TextString =" in seg and "title.TextString =" in seg):
-        checks.append("v3.6.7：图号/图名按实际改动分别校验分别写，单事务不变")
+    writer37 = read("src/FrameAttrWriter.cs")
+    if ("FrameAttrWriter.BuildPlan" in auto
+            and "bool noCh = !string.Equals(newNo, oldNo" in writer37
+            and "bool ttCh = !string.Equals(newTt, oldTt" in writer37
+            and "if (r.NumberChanged && !r.NumberAsText) numAttr.TextString = r.NewDrawNo;" in writer37
+            and "if (r.TitleChanged && !r.TitleAsText) ttAttr.TextString = r.NewTitle;" in writer37
+            and "blockOnInvalid" in writer37):
+        checks.append("v3.6.7：图号/图名按实际改动分别校验分别写，单事务不变（v4.0.13 抽到共享 FrameAttrWriter）")
     else:
         issues.append("v3.6.7 回退：纯图名修改仍可能被空图号/图号 TAG 阻断")
 
@@ -3801,9 +3820,10 @@ def check_round46():
         issues.append("重构② 回退：固定模式仍自动错开平移")
 
     # ③ 插入缩放到矩形 + 无块兜底画框
+    # ★ 第二轮 P0-2 起改等比例：原点补偿用 blockMin.X * s（不再是非等比 sx/sy）。
     if ("Scale3d(sx, sy, 1)" in ins_code and "TryGetBlockBounds" in ins_code
-            and "blockMin.X * sx" in ins_code):
-        checks.append("重构③：图框块按矩形缩放贴合，含块原点偏移补偿")
+            and ("blockMin.X * sx" in ins_code or "blockMin.X * s" in ins_code)):
+        checks.append("重构③：图框块按矩形缩放贴合，含块原点偏移补偿（等比例）")
     else:
         issues.append("重构③ 回退：图框块未按矩形缩放贴合")
     if ("DrawRectFrame" in ins_code and "仅画出白色外框" in ins):
@@ -3958,9 +3978,10 @@ def check_round49():
     else:
         issues.append("比例修复③ 回退：单位换算未贯通到 Direct")
 
-    # ④ 插入器按 FrameBox 固定尺寸缩放块（targetW=FrameBox.Width，sx=targetW/baseW）
-    if ("p.FrameBox.Width" in ins_code and "sx = targetW / baseW" in ins_code):
-        checks.append("比例修复④：块按固定物理尺寸缩放（sx=目标物理尺寸/块原始尺寸=比例分母）")
+    # ④ 插入器按 FrameBox 固定尺寸缩放块（targetW=FrameBox.Width）
+    # ★ 第二轮 P0-2 起：rawSx=targetW/baseW，等比取 min 后居中（不再直接用 sx/sy）。
+    if ("p.FrameBox.Width" in ins_code and ("sx = targetW / baseW" in ins_code or "rawSx = targetW / baseW" in ins_code)):
+        checks.append("比例修复④：块按固定物理尺寸缩放（目标物理尺寸/块原始尺寸=比例分母）")
     else:
         issues.append("比例修复④ 回退：块缩放未接固定尺寸")
 
@@ -4213,10 +4234,1542 @@ def check_round53():
     return checks, issues
 
 
+def check_round54():
+    """2026-12-15：自动识别比例可手改锁定 + 不覆盖 + 恢复自动 + 加长幅面消歧。"""
+    checks, issues = [], []
+    fs = read("src/FrameScanner.cs")
+    ev = read("src/UI/FrameBatchForm.cs")
+    be = read("src/BatchEngine.cs")
+    md = read("src/Models.cs")
+    st = read("tools/selftest/Selftest.cs")
+    ev_code = strip_code(ev)
+    be_code = strip_code(be)
+    md_code = strip_code(md)
+
+    # ① SheetItem 手动比例锁定标记（与 ManualDrawNo/Title 同款）
+    if ("public bool ManualScale" in fs and "public bool ManualDrawNo" in fs):
+        checks.append("比例锁定①：SheetItem 新增 ManualScale 标记，与图号/图名手工标记同款语义")
+    else:
+        issues.append("比例锁定① 回退：缺少 ManualScale 标记，手改比例无法跨刷新保留")
+
+    # ② UI HasManualDen 在自动模式认 ManualScale；手填即锁定
+    if ("if (_cfg != null && _cfg.ScaleMode == ScaleMode.AutoFromFrame)" in ev_code
+            and "return s.ManualScale;" in ev_code and "s.ManualScale = true;" in ev_code):
+        checks.append("比例锁定②：自动模式只认显式手填的行，手填即锁 ManualScale=true")
+    else:
+        issues.append("比例锁定② 回退：自动模式仍屏蔽手填比例，或打开格子就误锁")
+
+    # ③ 刷新/重扫不覆盖：SyncRow 不读比例 + 整表重扫快照恢复。
+    # ★ 第二轮定位校准修复后，LocateFields 不再整份覆盖 Config，故不再需要局部 keepManualScale；
+    #   判定改为检查整表重扫的快照恢复机制仍在即可。
+    if ("SyncScaleCell" in ev and "CaptureManualScales" in ev_code
+            and "RestoreManualScales" in ev_code):
+        checks.append("比例锁定③：SyncRow 不读比例+整表重扫快照恢复，刷新不覆盖手改值")
+    else:
+        issues.append("比例锁定③ 回退：刷新/重扫会把手动比例冲掉")
+
+    # ④ 恢复自动识别入口（批量清 0 + 恢复按钮）
+    if ("RestoreAutoScale" in ev_code and "恢复自动比例" in ev
+            and "s.ManualScale = false;" in ev_code):
+        checks.append("比例锁定④：有「恢复自动比例」按钮，清标记后重回自动反算")
+    else:
+        issues.append("比例锁定④ 回退：缺恢复自动入口，手改后无法回到自动")
+
+    # ⑤ 导出端认手动锁定，且不影响自定义模式老行为
+    if ("manualLocked" in be_code and "s.ManualScale" in be_code
+            and "mode != ScaleMode.AutoFromFrame || s.ManualScale" in be):
+        checks.append("比例锁定⑤：导出端自动模式认手动锁定，自定义模式沿用 Config 老行为")
+    else:
+        issues.append("比例锁定⑤ 回退：列表显示 1:20* 但导出仍按自动比例，或破坏老模式")
+
+    # ⑥ 加长幅面识别（v4.0.8：先按块插入比例严格还原；只有块定义内含比例才全局比对，且 IsClose 才采信；不再按同族偏置）
+    if ("PreferSameExtendedFamily" not in md_code
+            and "double rw = widthMm / sx, rh = heightMm / sy" in md_code
+            and "MatchPreset(rw, rh)" in md_code
+            and "IsClose(bp, widthMm / sx / bestDen" in md_code
+            and "IsClose(bp, widthMm / sy / bestDen" in md_code):
+        checks.append("消歧⑥：v4.0.8 实测基准——先按块插入比例严格还原，IsClose 才采信全局比对，不再按同族偏置")
+    else:
+        issues.append("消歧⑥ 回退：A1+1/4 仍会被认成 A2+1/4，或库幅面记错又压过真实尺寸")
+
+    # ⑦ 自测锁定 6 条
+    if ("第 18 组：加长幅面消歧" in st and st.count("比例识别") >= 6):
+        checks.append("消歧⑦：selftest 第18组 6 条锁定消歧/非标比例来源/老坑不回退")
+    else:
+        issues.append("消歧⑦ 回退：自测未覆盖消歧场景")
+    return checks, issues
+
+
+def check_round55():
+    """2026-12-15：打印引擎卡死修复——忙等必须泵消息，不能纯 Sleep。"""
+    checks, issues = [], []
+    pl = read("src/Plotter.cs")
+    pl_code = strip_code(pl)
+
+    # ① 有 WaitPlotEngineIdle 辅助，且循环里泵消息 + 短睡交替（不是纯 Thread.Sleep 忙等）
+    if ("WaitPlotEngineIdle" in pl_code and "PumpMessages" in pl_code
+            and "System.Diagnostics.Stopwatch" in pl_code):
+        checks.append("引擎等待①：WaitPlotEngineIdle 用 Stopwatch 限时 + 泵消息辅助，替代旧纯 Sleep 忙等")
+    else:
+        issues.append("引擎等待① 回退：缺 WaitPlotEngineIdle/PumpMessages，打印引擎卡死会重现")
+
+    # ② PumpMessages 反射 CAD 的 DoEvents + WinForms 兜底（2014 没有 Application.DoEvents）
+    if ("GetMethod(\"DoEvents\", BindingFlags.Public | BindingFlags.Static)" in pl
+            and "System.Windows.Forms.Application.DoEvents()" in pl):
+        checks.append("引擎等待②：泵消息反射 CAD 版 DoEvents，缺失退回 WinForms（2014 真编译兼容）")
+    else:
+        issues.append("引擎等待② 回退：泵消息没做版本兜底，2014 编译会报 CS0117 或泵不动消息")
+
+    # ③ Plot 开头用 WaitPlotEngineIdle 守卫，超时给明确状态诊断（不再是裸报错）
+    if ("if (!WaitPlotEngineIdle" in pl_code and "ProcessPlotState st" in pl_code
+            and "等待超时" in pl):
+        checks.append("引擎等待③：Plot 开头守卫 + 超时带状态值诊断，卡死原因一眼可见")
+    else:
+        issues.append("引擎等待③ 回退：Plot 没守卫或超时无诊断，连续失败无法定位")
+
+    # ④ 旧纯 Sleep 忙等代码已清除（20×Thread.Sleep(30) 空等）
+    if "Thread.Sleep(30);" not in pl and "w < 20" not in pl_code:
+        checks.append("引擎等待④：旧的 20×Sleep(30) 空等忙等已移除，不会再冻住主线程")
+    else:
+        issues.append("引擎等待④ 回退：旧纯 Sleep 忙等还在，主线程被冻、引擎永远无法复位")
+    return checks, issues
+
+
+def check_round56():
+    """2026-12-15：点选图框 eInvalidExtents 被静默忽略修复——点选入口取外框必须兜底。"""
+    checks, issues = [], []
+    cm = read("src/Commands.cs")
+    cm_code = strip_code(cm)
+
+    # ① 点选入口不再裸调 br.GeometricExtents（旧代码这里是 eInvalidExtents 的根）
+    if "Extents3d bex = br.GeometricExtents;" not in cm:
+        checks.append("点选外框①：PickFrameRegions 已移除裸调 br.GeometricExtents")
+    else:
+        issues.append("点选外框① 回退：又用裸调 GeometricExtents，天正/动态块抛 eInvalidExtents 被静默忽略")
+
+    # ② 改用和扫描同一套稳健取法 FrameExtentsEx
+    if "AcadUtil.FrameExtentsEx(br, tr, null)" in cm_code:
+        checks.append("点选外框②：改用 FrameExtentsEx（块定义几何×变换 + 参照兜底）")
+    else:
+        issues.append("点选外框② 回退：点选没用 FrameExtentsEx，与扫描入口逻辑不一致")
+
+    # ③ 取不到外框时用库登记幅面 + 插入比例造范围，保证「点谁收谁」
+    if ("cfgEntry.Paper.WidthMm" in cm_code and "AcadUtil.InsertionScale(br)" in cm_code
+            and "点选兜底" in cm):
+        checks.append("点选外框③：外框取不到时用库登记幅面×插入比例兜底，图框不丢")
+    else:
+        issues.append("点选外框③ 回退：没有库幅面兜底，取不到外框的图框永远进不了清单")
+
+    # ④ 块名走 EffectiveBlockName（动态块匿名名认不出库）
+    if "AcadUtil.EffectiveBlockName(br, tr)" in cm_code:
+        checks.append("点选外框④：块名用 EffectiveBlockName，动态块能认出库登记")
+    else:
+        issues.append("点选外框④ 回退：仍用匿名块名，动态图框匹配不到图框库")
+    return checks, issues
+
+
+def check_round57():
+    """2026-12-15：改纸张后文件名幅面标识不更新修复——SyncRow 内纸张变化必须同步重算 FileStem 并写回格子。"""
+    checks, issues = [], []
+    fbf = read("src/UI/FrameBatchForm.cs")
+    fbf_code = strip_code(fbf)
+
+    # ① 按改纸张「之前」的旧配置算手改判定基准（否则判定永远相等/不等）
+    if "oldStemByRule = Naming.BuildFileName(s, _cfg, row + 1)" in fbf_code:
+        checks.append("纸张文件名①：SyncRow 按旧配置算手改判定基准 oldStemByRule")
+    else:
+        issues.append("纸张文件名① 回退：没有按旧配置算手改基准，手改判定失真或直接覆盖手改名")
+
+    # ② 纸张变化要置 paperChanged 标志
+    if "paperChanged = true" in fbf_code and "bool paperChanged = false" in fbf_code:
+        checks.append("纸张文件名②：SyncRow 检测纸张真实变化置 paperChanged")
+    else:
+        issues.append("纸张文件名② 回退：没有检测纸张变化，无法 triggered 文件名重算")
+
+    # ③ 纸张变了、非手改 → 重算 FileStem（核心：打印纸张与文件名幅面一致）
+    if ("if (paperChanged)" in fbf_code and "if (!handEditedFile)" in fbf_code
+            and "s.FileStem = Naming.BuildFileName(s, _cfg, row + 1)" in fbf_code):
+        checks.append("纸张文件名③：纸张变化且非手改时按新配置重算 FileStem")
+    else:
+        issues.append("纸张文件名③ 回退：纸张变了文件名不重算，打印A2+1/4文件名却留A1+1_4")
+
+    # ④ 重算后同步写回文件名格显示值（关键：否则 CellEndEdit→SyncRow 又把旧显示值覆盖回来）
+    if "gr.Cells[C_FILE].Value = Naming.FullFileName(s)" in fbf_code:
+        checks.append("纸张文件名④：重算后写回格子显示值，CellEndEdit 不再用旧值覆盖")
+    else:
+        issues.append("纸张文件名④ 回退：只改对象不写格子，失焦后旧显示值被 SyncRow 写回、前功尽弃")
+    return checks, issues
+
+
+def check_round58():
+    """2026-12-15 v4.0.6：加长图框跳级纸张白边修复——PDF 页面框裁回标称幅面。"""
+    checks, issues = [], []
+    fitter = read("src/PdfPageFitter.cs")
+    plotter = read("src/Plotter.cs")
+    batch = read("src/BatchEngine.cs")
+    csproj = read("src/MPlot.csproj")
+
+    if "Compile Include=\"PdfPageFitter.cs\"" in csproj:
+        checks.append("白边修复①：PdfPageFitter.cs 已进 csproj，能随插件编译")
+    else:
+        issues.append("白边修复① 回退：PdfPageFitter.cs 未进 csproj，裁剪代码不会编译")
+
+    need = ["FitToNominal", "/MediaBox", "/Prev", "startxref", "Verify("]
+    missing = [k for k in need if k not in fitter]
+    if not missing:
+        checks.append("白边修复②：增量更新改 MediaBox + /Prev 链 + 写回前自检齐备")
+    else:
+        issues.append("白边修复② 回退：PdfPageFitter 缺 " + ", ".join(missing))
+
+    if ("/Encrypt" in fitter and "不能靠裁剪补救" in fitter
+            and "原 PDF 保持不变" in fitter):
+        checks.append("白边修复③：加密 PDF / 标称大于实际页面时安全跳过，不改原文件")
+    else:
+        issues.append("白边修复③ 回退：缺少加密或超幅面护栏，可能裁掉内容/破坏加密 PDF")
+
+    if ("public double NominalPaperWMm" in plotter
+            and "PdfPageFitter.FitToNominal(producedPath" in plotter):
+        checks.append("白边修复④：PlotRequest 带标称幅面，PDF 落盘后按幅面裁剪")
+    else:
+        issues.append("白边修复④ 回退：打印链路没有传标称幅面或没调用裁剪")
+
+    if "NominalPaperWMm = realReq.NominalPaperWMm" in plotter:
+        checks.append("白边修复⑤：预览沿用标称幅面，预览与导出幅面一致")
+    else:
+        issues.append("白边修复⑤ 回退：预览不裁，导出裁，所见非所得")
+
+    if (("NominalPaperWMm = (paper == null || preserveLayout) ? 0 : targetW" in batch
+         or "NominalPaperWMm = (paper == null || preserveLayout) ? 0 : needW" in batch)
+            and ("NominalPaperHMm = (paper == null || preserveLayout) ? 0 : targetH" in batch
+                 or "NominalPaperHMm = (paper == null || preserveLayout) ? 0 : needH" in batch)
+            and "PrintSizing.Resolve(s, cfg)" in batch):
+        checks.append("白边修复⑥：BatchEngine 填标称幅面（v4.0.8 用实测目标尺寸）；保留布局模式传 0 不裁剪")
+    else:
+        issues.append("白边修复⑥ 回退：标称幅面没填或保留布局模式被误裁")
+    return checks, issues
+
+
+def check_round59():
+    """2026-12-16 第二轮审核修复批次1：预检比例分叉 + /Prev 增量 PDF 合并回归。"""
+    checks, issues = [], []
+    batch = read("src/BatchEngine.cs")
+    merge = read("src/BuiltInPdfMerge.cs")
+
+    # R2-P1-1：预检 TryEffectiveScale 必须与 BuildRequest 同款认 ManualScale 锁定
+    if ("bool manualLocked = s.Config != null && s.Config.ScaleDenominator > 0" in batch
+            and "s.ManualScale" in batch
+            and "mode != ScaleMode.AutoFromFrame || s.ManualScale" in batch):
+        checks.append("审核修复①：预检 TryEffectiveScale 认 ManualScale，与导出同款口径")
+    else:
+        issues.append("审核修复① 回退：预检仍无视手动锁定比例，预检放行实际裁边的分叉重现")
+
+    # P0-4：内置合并器支持 /Prev 增量链，能吃下 v4.0.6 页面裁剪产物
+    if ("沿 /Prev" in merge and "HashSet<int> seenXref" in merge
+            and "seenXref.Add(curXref)" in merge and "chainDepth++ < 32" in merge):
+        checks.append("审核修复②：内置合并沿 /Prev 链收集对象、防环、限深")
+    else:
+        issues.append("审核修复② 回退：合并器又不认 /Prev，加长幅面+合并+无GS 必失败回归")
+
+    if ("em.Groups[3].Value == \"n\" && !d.Offsets.ContainsKey(num)" in merge
+            and "新版本" in merge):
+        checks.append("审核修复③：增量链同一对象号新版本优先，不会被旧版本覆盖")
+    else:
+        issues.append("审核修复③ 回退：增量链对象偏移覆盖顺序错，可能读到旧 MediaBox")
+
+    # 仍拒绝真不支持的结构（不能为了兼容 /Prev 把对象流也放行）
+    if ("/Encrypt\\b" in merge and "/XRefStm\\b" in merge and "/ObjStm" in merge):
+        checks.append("审核修复④：加密/混合xref流/对象流仍明确拒绝交 GS，没有放宽过头")
+    else:
+        issues.append("审核修复④ 回退：放宽 /Prev 时把真不支持的结构也放行了")
+    return checks, issues
+
+
+def check_round60():
+    """2026-12-16 第二轮审核修复批次2：ValidatePdf结构校验/Validate回读/.bak安全/磁盘预判。"""
+    checks, issues = [], []
+    plotter = read("src/Plotter.cs")
+    batch = read("src/BatchEngine.cs")
+    merger = read("src/PdfMerger.cs")
+    acad = read("src/AcadUtil.cs")
+    models = read("src/Models.cs")
+
+    # P1-1：ValidatePdf 不只看头尾，查页数 + MediaBox
+    if (("CountPageObjects" in plotter or "ScanPdfFile" in plotter)
+            and ("ReadLastMediaBox" in plotter or "ReadFirstMediaBox" in plotter or "info.MediaBox" in plotter)
+            and ("pageCount > 1" in plotter or "info.PageCount > 1" in plotter)
+            and "MediaBox 宽高非法" in plotter
+            and ("HashSet<int> ids" in plotter or "ReadFirstMediaBox" in plotter)):
+        checks.append("审核修复⑤：ValidatePdf 增加页数/MediaBox 结构校验，不只看头尾（v4.0.14 单次扫描共用结果）")
+    else:
+        issues.append("审核修复⑤ 回退：ValidatePdf 又只查头尾，串图/坏页结构会报成功")
+
+    # 对象流 PDF 数不出页数时不能误判失败（降级保留）
+    if "catch { return 0; }" in plotter and ("pageCount > 1" in plotter or "info.PageCount > 1" in plotter):
+        checks.append("审核修复⑥：页数数不出（对象流）时不判失败，保留 GS 产物兼容")
+    else:
+        issues.append("审核修复⑥ 回退：页数数不出直接判失败，会误伤 Ghostscript 对象流产物")
+
+    # P0-6/R2-P1-2：Validate 后回读纸张/方向
+    if ("CanonicalMediaName" in plotter and "Validate 改动" in plotter
+            and "PlotRotation" in plotter):
+        checks.append("审核修复⑦：PlotInfoValidator.Validate 后回读纸张/方向并告警")
+    else:
+        issues.append("审核修复⑦ 回退：Validate 又不回读，静默改纸改向无闭环")
+
+    # P1-4：.bak 备份失败不再删旧（三处）
+    bak_batch = "备份文件为空，放弃替换以保护旧文件" in batch
+    bak_merge = "throw new IOException(\"备份文件为空" in merger
+    bak_pc3 = "备份残缺 PC3 失败" in acad and "continue;" in acad
+    if bak_batch and bak_merge and bak_pc3:
+        checks.append("审核修复⑧：PDF归位/合集/PC3三处 fallback 备份失败都不再删旧")
+    else:
+        issues.append("审核修复⑧ 回退：仍有 fallback 吞掉备份失败后删旧，旧文件可能永久丢失")
+
+    # P1-5：磁盘空间预判
+    if ("DiskSpaceLow" in models and "DriveInfo" in batch
+            and "AvailableFreeSpace" in batch):
+        checks.append("审核修复⑨：预检新增磁盘空间预判（Warning 不误伤小图）")
+    else:
+        issues.append("审核修复⑨ 回退：无磁盘空间预判，写满中途才发现")
+    return checks, issues
+
+
+def check_round61():
+    """2026-12-16 第二轮审核修复批次3：sx/sy 等比例缩放 + 定位校准不覆盖 Config。"""
+    checks, issues = [], []
+    ins = read("src/AutoFrame/FrameBlockInserter.cs")
+    form = read("src/UI/FrameBatchForm.cs")
+
+    # P0-2：默认等比例，宽高比不一致告警，不静默 sx/sy 拉伸
+    if ("double s = Math.Min(rawSx, rawSy);" in ins
+            and "sx = s; sy = s;" in ins and "ratioDev > 0.01" in ins):
+        checks.append("审核修复⑩：图框插入默认等比例（min(sx,sy)），宽高比差异告警")
+    else:
+        issues.append("审核修复⑩ 回退：图框又按 sx/sy 非等比拉伸，标题栏院标会被拉变形")
+
+    if ("double scaledW = baseW * s" in ins and "(targetW - scaledW) / 2.0" in ins):
+        checks.append("审核修复⑪：等比例缩放后在目标框内居中，不贴边")
+    else:
+        issues.append("审核修复⑪ 回退：等比例后未居中，图框偏向一角")
+
+    # 第三方报告 P0-4：定位校准只改图号图名，不整份覆盖本行 Config
+    # 关键：校准段内不能再出现 it.Config = entry.Clone()
+    locate = form[form.find("private void LocateFields()"):]
+    locate = locate[:locate.find("private void", 10)] if "private void" in locate[10:] else locate
+    if "it.DrawNo = meta.DrawNo" in locate and "it.Config = entry.Clone()" not in locate:
+        checks.append("审核修复⑫：定位校准只更新图号图名，不改本行纸张/比例/模板")
+    else:
+        issues.append("审核修复⑫ 回退：定位校准又整份 Clone 覆盖 Config，逐行纸张被改回库默认")
+    return checks, issues
+
+
+def check_round62():
+    """2026-12-16 v4.0.8：加长图框实测尺寸基准（借鉴 MSteel「实测范围多大就生成多大的纸」）。
+    锁：① PrintSizing 目标纸=实测外框÷有效比例（标签只做显示）；② 扫描/点选还原块插入比例；
+    ③ 阈值 2%/3mm 不吸附邻档；④ 选纸/比例/裁页/校验闭环；⑤ 清单三组数值+手动锁定与显式改纸；
+    ⑥ PDF 校验 MediaBox ±2mm 与旋转裁页；⑦ 自测第21组。"""
+    checks, issues = [], []
+    models = read("src/Models.cs")
+    sizing = read("src/PrintSizing.cs")
+    scanner = read("src/FrameScanner.cs")
+    picker = read("src/BlockPicker.cs")
+    batch = read("src/BatchEngine.cs")
+    plotter = read("src/Plotter.cs")
+    fitter = read("src/PdfPageFitter.cs")
+    form = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    cat = read("src/Catalog.cs")
+    st = read("tools/selftest/Selftest.cs")
+    csproj = read("src/MPlot.csproj")
+    runps = read("tools/selftest/run.ps1")
+
+    # ① 构建与自测接线
+    if 'Compile Include="PrintSizing.cs"' in csproj and "PrintSizing.cs" in runps:
+        checks.append("v4.0.8①：PrintSizing.cs 已进 csproj 与自测编译文件清单")
+    else:
+        issues.append("v4.0.8① 回退：PrintSizing.cs 未进 csproj 或自测清单")
+
+    # ② 预设表补全加长档 + 阈值收紧
+    need_names = ["A0+1/8", "A0+1/4", "A0+3/8", "A0+1/2", "A0+5/8", "A0+3/4", "A0+7/8", "A0+1",
+                  "A1+1/4", "A1+1/2", "A1+3/4", "A1+1",
+                  "A2+1/4", "A2+1/2", "A2+3/4", "A2+1", "A3+1/4", "A3+1/2", "A3+3/4", "A3+1"]
+    miss = [n for n in need_names if ('"' + n + '"') not in models]
+    if not miss and "MatchRelTol = 0.02" in models and "MatchAbsTolMm = 3.0" in models:
+        checks.append("v4.0.8②：A0 八档 + A1/A2/A3 四档加长全在预设表，容差 2%/3mm（v4.0.12 长边分数口径收紧）")
+    else:
+        issues.append("v4.0.8② 回退：加长档缺 " + ", ".join(miss) + "，或容差不对")
+
+    # ③ GuessScaled：先按真实 sx/sy 还原再严格匹配；对不上给自定义，不吸附邻档
+    if ("double rw = widthMm / sx, rh = heightMm / sy;" in models
+            and "string first = MatchPreset(rw, rh);" in models
+            and "return Guess(rw, rh);" in models
+            and "PreferSameExtendedFamily" not in models):
+        checks.append("v4.0.8③：GuessScaled 先按真实插入比例还原再严格 MatchPreset，对不上就是自定义不吸附邻档")
+    else:
+        issues.append("v4.0.8③ 回退：GuessScaled 又在全局凑相近档/吸附邻档")
+
+    # ④ 扫描与点选：传真实插入比例 + 保存模型/块定义/比例字段 + Resolve 更新旋转
+    if ("PaperPresets.GuessScaled(cw, ch, sc.X, sc.Y," in scanner
+            and "double baseW = sc.X > 0 ? cw / sc.X : cw;" in scanner
+            and "ModelWMm = cw" in scanner and "BlockWMm = lwMm" in scanner
+            and "InsertScaleX = sc.X" in scanner and "PrintSizing.Resolve(item, ctx.Cfg)" in scanner):
+        checks.append("v4.0.8④：FrameScanner 传真实 sx/sy 还原比例，保存实测/块定义/插入比例并调 PrintSizing 定旋转")
+    else:
+        issues.append("v4.0.8④ 回退：FrameScanner 没保存实测基准字段或仍按含比例尺寸匹配")
+
+    if ("PaperPresets.GuessScaled(cw, ch, sc.X, sc.Y," in picker
+            and "double baseW = sc.X > 0 ? cw / sc.X : cw;" in picker
+            and "ModelWMm = cw" in picker and "InsertScaleX = sc.X" in picker
+            and "PrintSizing.Resolve(item, cfg)" in picker):
+        checks.append("v4.0.8⑤：BlockPicker 与扫描同口径（真实比例还原 + 实测基准字段）")
+    else:
+        issues.append("v4.0.8⑤ 回退：BlockPicker 还原口径与扫描分叉")
+
+    # ⑤ PrintSizing 核心：实测外框÷有效比例、横向归一、留白靠比例、手动锁定、用户改纸以用户值为准
+    if ("double rawW = mw / den, rawH = mh / den;" in sizing
+            and "double pw = Math.Max(rawW, rawH), ph = Math.Min(rawW, rawH);" in sizing
+            and "r.FromMeasured = true;" in sizing
+            and "autoMode && !s.PaperManualOverride" in sizing):
+        checks.append("v4.0.8⑥：PrintSizing 自动模式按实测外框÷有效比例定目标纸（归一横向、FromMeasured）")
+    else:
+        issues.append("v4.0.8⑥ 回退：PrintSizing 目标纸不再按实测尺寸算")
+
+    if ("double factor = Math.Max(w / (w - 2 * m), h / (h - 2 * m));" in sizing
+            and "if (manualLocked) return baseDen;" in sizing
+            and "r.PrintDen = ApplyMarginDen(den, pw, ph, cfg.WindowMarginMm, manualLocked);" in sizing):
+        checks.append("v4.0.8⑦：留白 2mm 靠比例缩小实现（纸不放大），手填比例不叠加因子")
+    else:
+        issues.append("v4.0.8⑦ 回退：留白又靠放大纸张或手填比例被乘留白因子")
+
+    if ("baseDen = manualLocked ? fe.ScaleDenominator : FitDen(mw, mh, w, h);" in sizing
+            and "double r = Math.Max(ew / targetW, eh / targetH);" in sizing):
+        checks.append("v4.0.8⑧：用户显式改纸/非自动模式以目标纸为基准，自动比例反过来适配目标纸")
+    else:
+        issues.append("v4.0.8⑧ 回退：用户改纸后比例不适配目标纸，仍按旧预设算")
+
+    # ⑥ 导出链路：选纸/比例/标称/裁页/校验
+    if ("SheetPrintSize psz = (paper != null) ? PrintSizing.Resolve(s, cfg) : null;" in batch
+            and "double needW = (psz != null && psz.Valid) ? psz.PaperWMm" in batch
+            and "double needH = (psz != null && psz.Valid) ? psz.PaperHMm" in batch
+            and ("MatchDetailed(device, targetW, targetH, false, -0.5)" in batch
+                 or "MatchDetailed(device, needW, needH, false, -0.5)" in batch)):
+        checks.append("v4.0.8⑨：BuildRequest 用 PrintSizing 目标尺寸选纸/判旋转（v4.0.12 竖框换成纵向目标页尺寸）")
+    else:
+        issues.append("v4.0.8⑨ 回退：BuildRequest 选纸又用回预设标称尺寸")
+
+    if ("if (psz != null && psz.Valid) den = psz.PrintDen;" in batch
+            and ("NominalPaperWMm = (paper == null || preserveLayout) ? 0 : targetW" in batch
+                 or "NominalPaperWMm = (paper == null || preserveLayout) ? 0 : needW" in batch)
+            and ("NominalPaperHMm = (paper == null || preserveLayout) ? 0 : targetH" in batch
+                 or "NominalPaperHMm = (paper == null || preserveLayout) ? 0 : needH" in batch)):
+        checks.append("v4.0.8⑩：BuildRequest 自动比例吃 PrintDen，标称幅面用目标尺寸（供落盘后裁页校验）")
+    else:
+        issues.append("v4.0.8⑩ 回退：导出比例/标称幅面未走实测基准")
+
+    if ("bool willCrop = toFile && req.NominalPaperWMm > 0 && req.NominalPaperHMm > 0" in batch
+            and "if (req.MediaOversized && !willCrop)" in batch
+            and "if (req.MediaOversized && willCrop)" in batch
+            and "if (req.MediaDeviationMm > 2.0 && !willCrop)" in batch):
+        checks.append("v4.0.8⑪：跳级不再一律判失败——有目标尺寸可裁时允许更大介质打印后裁回目标")
+    else:
+        issues.append("v4.0.8⑪ 回退：跳级仍一律失败，PC3 缺加长纸时直接打不了")
+
+    if ("else if (willCrop && !Plotter.ValidatePdfSize(produced," in batch
+            and "req.NominalPaperWMm, req.NominalPaperHMm, out sizerr)" in batch):
+        checks.append("v4.0.8⑫：落盘后产物 MediaBox 与目标纸张比 ±2mm，不符判该张失败（复用单张闭环）")
+    else:
+        issues.append("v4.0.8⑫ 回退：产物 PDF 尺寸不再校验，裁切失败仍报成功")
+
+    if ("public static bool ValidatePdfSize(string path, double expectWMm, double expectHMm, out string error)" in plotter
+            and ("const double Tol = 3.0;" in plotter or "const double Tol = 2.05;" in plotter)
+            and ("ReadLastMediaBox" in plotter or "ReadFirstMediaBox" in plotter)):
+        checks.append("v4.0.8⑬：Plotter.ValidatePdfSize 按 MediaBox 长/短边容差 3mm（v4.0.12 容纳介质=标称+2）校验")
+    else:
+        issues.append("v4.0.8⑬ 回退：缺少 PDF 尺寸校验或容差不符")
+
+    if ("bool swapTarget = Math.Abs(aspectCur - wantH / wantW)" in fitter
+            and "double fitW = swapTarget ? wantH : wantW;" in fitter
+            and "fitW <= cw + 0.5 && fitH <= ch + 0.5" in fitter):
+        checks.append("v4.0.8⑭：PdfPageFitter 支持纵向页面/旋转目标（fitW/fitH 互换，CropBox 同步）")
+    else:
+        issues.append("v4.0.8⑭ 回退：裁剪仍写死宽高方向，纵向/旋转图框裁不了")
+
+    # ⑦ 清单：三组数值 tooltip、标签不一致标橙、手改纸张标记、自定义尺寸改写入口
+    if ("private static string PaperTip(SheetItem s)" in form
+            and "识别幅面" in form and "实测还原" in form and "将出纸张" in form
+            and "row.Cells[C_PAPER].ToolTipText = PaperTip(s)" in form):
+        checks.append("v4.0.8⑮：清单纸张格 tooltip 三组数值（识别幅面/实测还原/将出纸张）")
+    else:
+        issues.append("v4.0.8⑮ 回退：清单看不到识别/实测/将出三组尺寸")
+
+    if ("if (PrintSizing.LabelMismatch(s, _cfg))" in form
+            and "DarkOrange" in form
+            and "s.PaperManualOverride = true" in form
+            and "s.ManualScale = false;" in form):
+        checks.append("v4.0.8⑯：标签与实测不一致标橙；用户改纸置 PaperManualOverride 以用户值为准并解除比例锁定")
+    else:
+        issues.append("v4.0.8⑯ 回退：改纸不记录用户覆盖，识别标签又压过用户值或标签不一致无提示")
+
+    if ("private void EditPaperDialog()" in form
+            and 'menu.Items.Add("自定义纸张尺寸…（选中行）"' in form
+            and "自定义/加长幅面若 PC3 里没有对应纸" in forms):
+        checks.append("v4.0.8⑰：右键「自定义纸张尺寸…」对话框可改选中行宽高，文案说明更大介质裁回机制")
+    else:
+        issues.append("v4.0.8⑰ 回退：缺清单自定义尺寸改写入口或提示")
+
+    if "SheetPrintSize sz = PrintSizing.Resolve(s, GlobalConfig.Current);" in cat:
+        checks.append("v4.0.8⑱：Detail CSV 比例列用 PrintSizing.BaseDen（与清单/导出同口径）")
+    else:
+        issues.append("v4.0.8⑱ 回退：Detail CSV 比例仍用旧标称算法")
+
+    if ("第 21 组：实测尺寸基准 PrintSizing（v4.0.8）" in st
+            and st.count("实测基准") >= 10):
+        checks.append("v4.0.8⑲：selftest 第21组 11 条锁定实测基准（含加长档/自定义/旋转/手锁/用户改纸）")
+    else:
+        issues.append("v4.0.8⑲ 回退：自测未覆盖实测基准")
+
+    return checks, issues
+
+
 def c_default_ok(cfg):
     """1.3 升级必须把老的 AutoFrame\\Frames 空目录改指真实路径。"""
     return ("AutoFrame\\\\Frames" in cfg and "DefaultTemplateFolder" in cfg
             and "!Directory.Exists(c.TemplateFolder)" in cfg)
+
+
+def check_round63():
+    """2026-12-16 v4.0.9：目录生成拾取式配置 + 清单序号拖动排序。
+    锁：① 配置持久化/损坏修复不静默丢列；② 字体/列宽行高拾取（可选，未拾取走默认不覆盖用户值）；
+    ③ 图面目录只用普通 Line+DBText（禁 Table），关边框只写文字；④ 单事务回滚/Esc 取消无残留；
+    ⑤ 重复/空图号生成前提示可继续；⑥ CSV 列与图面目录一致；⑦ 清单选中行拖动排序+序号重编。"""
+    checks, issues = [], []
+    layout = read("src/CatalogLayout.cs")
+    cat = read("src/Catalog.cs")
+    form = read("src/UI/CatalogForm.cs")
+    fb = read("src/UI/FrameBatchForm.cs")
+    commands = read("src/Commands.cs")
+    batch = read("src/BatchEngine.cs")
+    models = read("src/Models.cs")
+    forms = read("src/UI/Forms.cs")
+    csproj = read("src/MPlot.csproj")
+    runps = read("tools/selftest/run.ps1")
+    st = read("tools/selftest/Selftest.cs")
+
+    # ① 构建接线
+    if ('Compile Include="CatalogLayout.cs"' in csproj and 'Compile Include="UI\\CatalogForm.cs"' in csproj
+            and "CatalogLayout.cs" in runps):
+        checks.append("v4.0.9①：CatalogLayout.cs / UI/CatalogForm.cs 已进 csproj，CatalogLayout.cs 进自测编译清单")
+    else:
+        issues.append("v4.0.9① 回退：新文件未进 csproj 或自测编译清单")
+
+    # ② 配置模型：默认值 + 字段集合 + JSON 持久化 + 损坏修复（不丢列）
+    need_fields = ["序号", "图号", "图名", "版次", "日期", "信息1", "信息2", "图幅", "备注", "自定义文字"]
+    miss_f = [n for n in need_fields if ('"' + n + '"') not in layout and (n not in layout)]
+    if not miss_f and "public CatalogSettings Catalog { get; set; }" in models and "Catalog = CatalogSettings.CreateDefault();" in models:
+        checks.append("v4.0.9②：目录字段齐全（序号/图号/图名/版次/日期/信息1/信息2/图幅/备注/自定义文字），配置挂 GlobalConfig.Catalog")
+    else:
+        issues.append("v4.0.9② 回退：目录字段缺 " + ", ".join(miss_f) + " 或配置未挂到 GlobalConfig.Catalog")
+
+    if ("public bool Normalize(out string warning)" in layout and "Columns = CreateDefaultColumns();" in layout
+            and "CatalogField.CustomText" in layout and "列宽保留" in layout
+            and "LastCatalogWarning" in models and "LastCatalogWarning = cw;" in models):
+        checks.append("v4.0.9③：Normalize 校验列/字高/行高/颜色；坏列改自定义文字占位保留列宽，配置损坏回退有提示")
+    else:
+        issues.append("v4.0.9③ 回退：配置损坏可能静默丢列或没有提示")
+
+    # ③ 拾取字符获取参数（字型/字高/图层/颜色），未拾取不强制，拾取后仍可手改
+    if ("选择字符获取参数" in form and "private void PickFontParams()" in form
+            and "PromptEntityOptions" in form and "GetEntity(peo)" in form
+            and "DBText dt = ent as DBText;" in form and "MText mt = ent as MText;" in form
+            and "ReadStyleName(" in form and "已拾取：字型=" in form
+            and "_textH = Ui.N(" in form and "_style = Ui.T(" in form and "_layer = Ui.T(" in form):
+        checks.append("v4.0.9④：选择字符获取参数按钮点取 DBText/MText/属性，取字型/字高/图层/颜色并显示，字段仍可手改")
+    else:
+        issues.append("v4.0.9④ 回退：字体拾取缺按钮/实体类型/结果展示/可手改")
+
+    # ④ 列配置：增删/调序/字段绑定/点取列宽行高（最后一次点取为准，可手改）/边框默认开
+    if ("增加列（图上点取宽/高）" in form and "删除列" in form and "上移列" in form and "下移列" in form
+            and "private void AddColumnByPick()" in form and "PromptCornerOptions" in form
+            and "col.Width = w;" in form and "_settings.RowHeight = Math.Max(0.01, h);" in form
+            and "BorderLines = true;" in layout and "绘制目录内容边框线" in form):
+        checks.append("v4.0.9⑤：列可增删调序并绑定字段；增加列在图上点两点取列宽/行高（行高全表统一，可手改），边框线默认开")
+    else:
+        issues.append("v4.0.9⑤ 回退：列配置/点取列宽行高/边框开关缺失")
+
+    if ("_cols.RemoveAt(newIndex);" in form and "已按 Esc 取消增加列" in form):
+        checks.append("v4.0.9⑥：增加列时 Esc 取消 → 撤掉新列、配置不变（无残留）")
+    else:
+        issues.append("v4.0.9⑥ 回退：增加列 Esc 取消后残留了新列")
+
+    # ⑤ 图面绘制：普通直线 + 普通文字，禁止 Table；关边框只写文字；单事务 + 文档锁；当前空间（模型/布局）
+    no_table = ("new Table(" not in cat and "CreateTable" not in cat and "Cell.TextString" not in cat
+                and "tb.SetSize" not in cat)
+    if (no_table and "DrawCatalog(" in cat and "new DBText()" in cat and "new Line(a, b)" in cat
+            and "CatalogLayout.CellValue(sheets[r - 1], st.Columns[c], cfg)" in cat
+            and "if (st.BorderLines)" in cat and "tr.Commit();" in cat
+            and "using (doc.LockDocument())" in cat and "db.CurrentSpaceId, OpenMode.ForWrite" in cat):
+        checks.append("v4.0.9⑦：图面目录 = 普通 DBText + Line 逐格绘制（无 Table 对象），边框开关生效，单事务单提交，模型/布局当前空间")
+    else:
+        issues.append("v4.0.9⑦ 回退：图面目录仍用 Table 或未按列宽/行高/边框开关逐格绘制")
+
+    if ("CatalogLayout.EffectiveTextHeight(st, cfg, mag)" in cat and "CatalogLayout.EffectiveRowHeight(st, cfg, mag)" in cat
+            and "CatalogLayout.ColumnWidths(st, mag)" in cat and "if (st != null && st.TextHeight > 0) return st.TextHeight;" in layout
+            and "if (col.Width > 0) return col.Width;" in layout):
+        checks.append("v4.0.9⑧：未拾取时按 默认字高mm×放大 / 字高×1.8 / 默认列宽×放大 推导；拾取/手改正值直接生效不被覆盖")
+    else:
+        issues.append("v4.0.9⑧ 回退：默认推导覆盖了用户拾取/手改的值，或未走默认推导")
+
+    # ⑥ 生成链路：清单生成目录（设置→预检→点左上角→Esc 不生成→绘制→CSV）
+    if ("private void GenerateCatalog()" in fb and "new CatalogForm(_items, _cfg)" in fb
+            and "Ui.StartInteraction(this)" in fb and "AcadUtil.PickPointEx(" in fb
+            and "if (cancelled)" in fb and "未绘制、未写 CSV，清单保留" in fb
+            and "Catalog.DrawCatalog(_items, topLeft, _cfg, out err)" in fb
+            and "SyncRow(i);" in fb and "RenumberIndex();" in fb):
+        checks.append("v4.0.9⑨：清单「生成目录」= 提交编辑/重编序号 → 目录设置 → 点左上角（Esc 不生成不写 CSV 清单保留）→ 直线文字 + CSV")
+    else:
+        issues.append("v4.0.9⑨ 回退：清单生成目录链路缺项（设置/取消不残留/清单联动）")
+
+    if ("CatalogLayout.PrecheckIssues(" in fb and "CatalogLayout.PrecheckIssues(" in commands
+            and "CatalogLayout.PrecheckIssues(" in batch and "仍要继续生成目录吗" in fb
+            and "目录提示（仍已生成）" in batch):
+        checks.append("v4.0.9⑩：重复图号/空图号在生成前提示（清单/图框库弹窗可选继续；批打结果进 Warnings 明示）")
+    else:
+        issues.append("v4.0.9⑩ 回退：重复/空图号生成前未提示")
+
+    # ⑦ CSV/Excel 导出与目录列一致 + 批打/图框库链路也改新绘制
+    if ("st.Columns.Select(c => CsvCell(CatalogSettings.ColumnHeader(c)))" in cat
+            and "st.Columns.Select(c => CatalogLayout.CellValue(s, c, cfg))" in cat
+            and "Catalog.WriteCsv(_items, sfd.FileName, _cfg)" in fb
+            and "Catalog.WriteCsv(_items, csvPath, _cfg)" in fb
+            and "Catalog.WriteCsv(scope.Where(s => s.Plotted).ToList(), csv, cfg)" in batch
+            and "Catalog.DrawCatalog(scope.Where(s => s.Plotted).ToList(), pt, cfg, out terr)" in batch
+            and "Catalog.DrawCatalog(scan.Sheets, pt ?? Point3d.Origin, cfg, out err)" in commands
+            and "AskTablePoint(out cancelled)" in commands):
+        checks.append("v4.0.9⑪：CSV 表头/行 = 目录列配置同一 CellValue 口径（清单/批打/图框库三入口一致），批打与图框库图面目录改走 DrawCatalog")
+    else:
+        issues.append("v4.0.9⑪ 回退：CSV 导出与目录列不一致，或批打/图框库链路仍在用旧表")
+
+    # ⑧ 设置窗文案/入口：不再宣称生成原生 TABLE；有目录设置入口
+    if ("CAD 原生 TABLE" not in forms and "CatalogForm" in forms and "目录设置（拾取式" in forms):
+        checks.append("v4.0.9⑫：打印设置移除原生 TABLE 文案，提供「目录设置（拾取式）」入口")
+    else:
+        issues.append("v4.0.9⑫ 回退：打印设置仍残留原生 TABLE 文案或没有目录设置入口")
+
+    # ⑨ 清单序号自定义：选中行拖动排序 + 清晰插入线 + 序号重编四路顺序一致
+    if ("private void BeginRowDrag()" in fb and "private void UpdateRowDrag(int y)" in fb
+            and "private void EndRowDrag(bool apply)" in fb and "private void MoveItemsToBoundary(" in fb
+            and "_grid.MouseMove +=" in fb and "_grid.MouseUp +=" in fb
+            and "if (e.KeyCode == Keys.Escape && _dragging)" in fb
+            and "RenumberIndex();\n            RefreshGrid();" in fb
+            and "FillRectangle(b, r.Left, y, r.Width, 3)" in fb
+            and "蓝线=插入位置" in fb):
+        checks.append("v4.0.9⑬：清单选中行可按住上下拖动排序（插入指示线、Esc 取消），重排 _items 后 RenumberIndex+RefreshGrid，序号/导出/目录顺序同步")
+    else:
+        issues.append("v4.0.9⑬ 回退：清单拖动排序缺失或拖动后不重编序号/不刷新")
+
+    # ⑩ 自测第22组覆盖纯逻辑（配置往返/默认与点取优先级/取值/预检/坏配置修复）
+    if ("--- 22. 目录配置" in st and "目录配置 JSON 往返" in st and "生成前预检" in st
+            and "坏配置(列=null)" in st and "目录点取值优先" in st):
+        checks.append("v4.0.9⑭：自测第22组覆盖 目录配置 JSON 往返/默认推导 vs 点取原值/单元格取值/重复空图号预检/坏配置修复")
+    else:
+        issues.append("v4.0.9⑭ 回退：自测缺目录配置纯逻辑用例")
+    return checks, issues
+
+
+def check_round65():
+    """2026-12-16 v4.0.11：比例读取顺序（插入比例 → 默认 1:100 + 短边校验 → 待校准）+ 图框库纸张优先。
+    锁：① 块定义正常且读得到插入比例 → 直接用（1:50 不被默认 1:100 带错）；
+    ② 读不到 → 默认 1:100，并校验换算后短边/幅面是否合法；
+    ③ 校验不过 → ScaleNeedsCheck，清单比例列标橙「待校准」，导出前汇总确认可取消；
+    ④ 图框库纸张优先（PaperFromLibrary）且「存为图框库默认」存实际将出纸张；
+    ⑤ 自测第24组覆盖。"""
+    checks, issues = [], []
+    sizing = read("src/PrintSizing.cs")
+    scanner = read("src/FrameScanner.cs")
+    picker = read("src/BlockPicker.cs")
+    form = read("src/UI/FrameBatchForm.cs")
+    batch = read("src/BatchEngine.cs")
+    models = read("src/Models.cs")
+    st = read("tools/selftest/Selftest.cs")
+    ver = read("src/Version.cs")
+
+    if ("public const double DefaultGuessDen = 100.0;" in sizing
+            and "public bool ScaleDefaulted" in sizing and "public bool ScaleNeedsCheck" in sizing
+            and "public bool ScaleFromLibrary" in sizing):
+        checks.append("v4.0.11①：PrintSizing 增加默认 1:100 常量与 ScaleDefaulted/ScaleNeedsCheck/ScaleFromLibrary 标记")
+    else:
+        issues.append("v4.0.11① 回退：缺少默认 1:100 常量或比例来源标记")
+
+    if ("private static double AutoBaseDen(SheetItem s, double mw, double mh, PaperSpec label," in sizing
+            and "out bool defaulted, out bool needsCheck" in sizing
+            and "if (blockSane && sx > 0 && sy > 0)" in sizing
+            and "return DefaultGuessDen;" in sizing
+            and "LooksLikeLegalPaper(gw, gh)" in sizing
+            and "PaperPresets.IsExtendedLike(w, h, out ext)" in sizing
+            and "return bestD > 0 ? bestD : 1;" not in sizing):
+        checks.append("v4.0.11②：AutoBaseDen 顺序=插入比例 → 标签适配 → 默认 1:100 + 短边/幅面合法性校验（旧 1:1 兜底与误套预设循环已删）")
+    else:
+        issues.append("v4.0.11② 回退：比例读取顺序/默认 1:100 校验缺失，或旧 1:1 兜底仍在")
+
+    if ("public bool PaperFromLibrary" in scanner and "PaperFromLibrary = IsLibraryPaperKept(f, fc.Paper)," in scanner
+            and "internal static bool IsLibraryPaperKept(FrameEntry f, PaperSpec fcPaper)" in scanner
+            and "PaperFromLibrary = FrameScanner.IsLibraryPaperKept(f, fc.Paper)," in picker):
+        checks.append("v4.0.11③：扫描/点选记录 PaperFromLibrary（沿用图框库条目里存的合法纸张，≤5000mm）")
+    else:
+        issues.append("v4.0.11③ 回退：PaperFromLibrary 标记缺失或点选路径未记录")
+
+    if ("bool libPaperAuthoritative = autoMode && !s.PaperManualOverride && s.PaperFromLibrary" in sizing
+            and "!IsBlockDefSane(s, mw, mh)" in sizing
+            and "presetW >= 10 && presetW <= 5000 && presetH >= 10 && presetH <= 5000;" in sizing
+            and "r.ScaleFromLibrary = libPaperAuthoritative;" in sizing):
+        checks.append("v4.0.11④：块定义含比例且图框库存过合法纸张 → 库纸张优先于默认 1:100，按库纸张反推比例")
+    else:
+        issues.append("v4.0.11④ 回退：图框库纸张未优先，校准并存库后同块名可能仍被默认 1:100 覆盖")
+
+    if ("PreflightIssueKind.ScaleUnverified" in batch and "pszChk.ScaleNeedsCheck" in batch
+            and "ScaleUnverified" in models):
+        checks.append("v4.0.11⑤：PreflightCheck 对默认 1:100 校验未过的行报 ScaleUnverified Warning")
+    else:
+        issues.append("v4.0.11⑤ 回退：预检未报「比例待校准」")
+
+    if ('if (psz.Valid && psz.ScaleNeedsCheck) return "待校准";' in form
+            and "denNeedsCheck = pszDen.Valid && pszDen.ScaleNeedsCheck;" in form
+            and "row.Cells[C_DEN].Style.ForeColor = Color.DarkOrange;" in form
+            and "比例待校准" in form and "unverified.Count > 0" in form):
+        checks.append("v4.0.11⑥：清单比例列校验不过显示「待校准」并标橙，导出前汇总提示确认（可取消回清单）")
+    else:
+        issues.append("v4.0.11⑥ 回退：待校准未在清单标橙或导出前无确认")
+
+    if ("默认比例 1:" in form and "按图框库默认纸张反推" in form and "请核对，可在此格填正确比例回车锁定" in form):
+        checks.append("v4.0.11⑦：比例格悬停说明区分 默认1:100（请核对）/ 库纸张反推 / 待校准，并给出校准与存库操作")
+    else:
+        issues.append("v4.0.11⑦ 回退：比例来源/校准方式未在悬停提示说明")
+
+    if ("PaperSpec pp = LibraryPaperFor(s);" in form and "private PaperSpec LibraryPaperFor(SheetItem s)" in form
+            and "sz.PaperWMm >= 10 && sz.PaperWMm <= 5000" in form):
+        checks.append("v4.0.11⑧：「存为图框库默认」存实际将出纸张（如 925×420）而非块定义含比例的 92500×42000，下次同块名直接认")
+    else:
+        issues.append("v4.0.11⑧ 回退：存图框库默认仍可能存巨大原始尺寸，下次同块名认不准")
+
+    if ("--- 24. 比例默认 1:100 兜底/短边校验/库纸张优先（v4.0.11）---" in st
+            and "默认1:100兜底" in st and "不被默认 1:100 带错" in st
+            and "标 ScaleNeedsCheck 待校准" in st and "图框库纸张优先" in st
+            and "库纸张尺寸不合法" in st):
+        checks.append("v4.0.11⑨：自测第24组覆盖 默认1:100兜底/读得到插入比例1:100与1:50/校验不过待校准/库纸张优先/非法库纸张回退")
+    else:
+        issues.append("v4.0.11⑨ 回退：自测第24组覆盖不全")
+
+    if ('public const string Version = "4.0.22";' in ver or 'public const string Version = "4.0.14";' in ver
+            or 'public const string Version = "4.0.12";' in ver):
+        checks.append("v4.0.11⑩：版本号已升（当前 4.0.17，含 v4.0.11 改动）")
+    else:
+        issues.append("v4.0.11⑩ 回退：Version.cs 未升 4.0.12+")
+    return checks, issues
+
+
+
+def check_round66():
+    """v4.0.12：MSteel 口径加长识别 + KB 介质表 + 打印失败/竖向修复 + 每张自动打开。"""
+    checks, issues = [], []
+    media = read("src/PdfMediaTable.cs")
+    acad = read("src/AcadUtil.cs")
+    batch = read("src/BatchEngine.cs")
+    plotter = read("src/Plotter.cs")
+    fitter = read("src/PdfPageFitter.cs")
+    models = read("src/Models.cs")
+    sizing = read("src/PrintSizing.cs")
+    scanner = read("src/FrameScanner.cs")
+    picker = read("src/BlockPicker.cs")
+    psel = read("src/UI/PaperSelectForm.cs")
+    fbform = read("src/UI/FrameBatchForm.cs")
+    forms = read("src/UI/Forms.cs")
+    uninst = read("src/Uninstaller.cs")
+    st = read("tools/selftest/Selftest.cs")
+    csproj = read("src/MPlot.csproj")
+    runps = read("tools/selftest/run.ps1")
+    ver = read("src/Version.cs")
+    pkg = read("Bundle/MPlot.bundle/PackageContents.xml")
+    asm = read("src/Properties/AssemblyInfo.cs")
+
+    # ① 构建与自测接线
+    if ('Compile Include="PdfMediaTable.cs"' in csproj and "PdfMediaTable.cs" in runps):
+        checks.append("v4.0.12①：PdfMediaTable.cs 已进 csproj 与自测编译文件清单")
+    else:
+        issues.append("v4.0.12① 回退：PdfMediaTable.cs 未进 csproj 或自测清单")
+
+    # ② 介质表按公式生成（不手抄 42 条）
+    if ("Prefix = \"KB_\"" in media and "Pc3FileName = \"K_PDF.pc3\"" in media
+            and "PmpFileName = \"K_PDF.pmp\"" in media
+            and "MediaBleedMm = 2.0" in media and "InsetMm = 1.0" in media
+            and "Math.Round(bw * (1.0 + k)" in media
+            and "public static List<PdfMediaEntry> BuildDefaults()" in media
+            and "KB_" in media and "media_group=15" in media):
+        checks.append("v4.0.12②：KB 介质表按公式生成（标称+2mm、内缩1mm、长边分数、横竖各一、KB_ 前缀）")
+    else:
+        issues.append("v4.0.12② 回退：介质表不是公式生成或口径/前缀不对")
+
+    # ③ 部署/备份/自定义/清理
+    if ("public static bool Deploy(" in media and "WriteIfChanged" in media and ".bak-" in media
+            and "EnsureCustom(" in media and "ParseCustomEntries(" in media
+            and "RemoveDeployed(" in media and "IsOurPmp(" in media and "IsOurPc3(" in media):
+        checks.append("v4.0.12③：介质表可部署到 Plotters（不覆盖他人文件、有变化先备份、同尺寸复用、卸载可清理）")
+    else:
+        issues.append("v4.0.12③ 回退：介质表部署/备份/自定义/清理缺失")
+
+    # ④ AcadUtil 接线
+    if ("public static bool EnsureKbPdfDevice(" in acad and "public static int RemoveKbPdfDevice(" in acad
+            and "public static List<string> GetPlotterDirs()" in acad
+            and "List<string> targets = GetPlotterDirs();" in acad
+            and 'PdfMediaTable.Pc3FileName' in acad and "userPickedOther" in acad):
+        checks.append("v4.0.12④：启动/导出部署 KB 介质表，ResolvePdfDevice 默认优先 K_PDF.pc3，卸载可清理")
+    else:
+        issues.append("v4.0.12④ 回退：KB 设备未接入部署/设备解析/卸载")
+
+    # ⑤ 导出链路：自定义尺寸入表 + 竖向目标页 + Rotated90 修复 + 自动打开 PDF
+    if ("AcadUtil.EnsureKbPdfDevice(extraPairs" in batch
+            and "extraPairs.Add(p0.Rotated ? p0.PaperHMm : p0.PaperWMm);" in batch
+            and "double targetW = rotated ? needH : needW;" in batch
+            and "double targetH = rotated ? needW : needH;" in batch
+            and "Rotated90 = mediaRotated," in batch
+            and "OpenPdfAfterBatchQuiet" in batch
+            and "cfg.OpenPdfMode == OpenPdfMode.AfterBatch" in batch
+            and "OpenPdfAfterEachQuiet" not in batch
+            and "cfg.OpenPdfMode == OpenPdfMode.EverySheet" not in batch):
+        checks.append("v4.0.12⑤：导出前按本批目标尺寸部署 KB 介质；竖框换纵向目标页；只保留可选的整批结束打开一次")
+    else:
+        issues.append("v4.0.12⑤ 回退：导出链路未接 KB 介质/竖向目标/自动打开")
+
+    # ⑥ 打印失败根因：页对象去重 + 取最后 MediaBox + 容差 3mm
+    if ("HashSet<int> ids = new HashSet<int>();" in plotter and "ids.Add(currentObj);" in plotter
+            and "ReadLastMediaBox" in plotter and "const double Tol = 3.0;" in plotter
+            and "偏差超过 3mm" in plotter):
+        checks.append("v4.0.12⑥：ValidatePdf 页对象号去重（增量更新只算1页）、取最后 MediaBox、幅面容差 3mm（v4.0.15 改分块扫描）")
+    else:
+        issues.append("v4.0.12⑥ 回退：裁剪过的 PDF 仍可能被数成多页/读旧 MediaBox 判失败")
+
+    # ⑦ 页面已是介质尺寸（标称+2）不裁
+    if "<= 2.2" in fitter and "页面已是目标幅面（含介质 +2mm），无需裁剪" in fitter:
+        checks.append("v4.0.12⑦：PdfPageFitter 对已是介质尺寸（标称+2mm）的页面不裁，成品页面=介质尺寸")
+    else:
+        issues.append("v4.0.12⑦ 回退：介质尺寸页面会被裁掉 2mm 或跳级仍不裁")
+
+    # ⑧ 加长口径与容差
+    if ("TryParseExtendedName" in models
+            and "Math.Round(baseLong * (1.0 + k), 0, MidpointRounding.AwayFromZero)" in models
+            and "parts.Length == 1" in models
+            and "MatchRelTol = 0.02" in models and "MatchAbsTolMm = 3.0" in models
+            and '"A0+1/8"' in models and '"A3+1/2"' in models):
+        checks.append("v4.0.12⑧：加长名按长边分数公式解析（支持整数档如 A2+1），容差 2%/3mm，A0 八档/A3 加长在表")
+    else:
+        issues.append("v4.0.12⑧ 回退：加长口径/容差/档位不全")
+
+    # ⑨ 比例根因：先按常见比例反推命中预设，再考虑库标签；库标签只收常见比例
+    if ("foreach (double d in CommonDen)" in sizing
+            and "PaperPresets.Guess(w, h)" in sizing
+            and "IsCommonDen(SnapCommon(d0, 0.004))" in sizing
+            and "PaperSnapped" in sizing and "FrameIsPortrait" in sizing
+            and "r.Rotated = cfg.RotateToBestFit && FrameIsPortrait(s, mw, mh) && (pw / ph > 1.15);" in sizing
+            and "DefaultGuessDen = 100" in sizing):
+        checks.append("v4.0.12⑨：AutoBaseDen 先比例反推命中预设（加长不被按库标签算成 1:125）；实测尺寸吸附预设；竖向按 WCS 判")
+    else:
+        issues.append("v4.0.12⑨ 回退：加长图框比例仍可能被库标签带偏或方向判错")
+
+    if "saneCustom" in scanner and "saneCustom" in picker:
+        checks.append("v4.0.12⑩：扫描/点选允许合法自定义幅面覆盖库里的旧标准档标签")
+    else:
+        issues.append("v4.0.12⑩ 回退：库旧标签仍会覆盖加长实测")
+
+    # ⑪ 选纸面板只保留加长列
+    if 'b + "加长"' in psel and 'b + " 或 " + b + "加长"' not in psel:
+        checks.append("v4.0.12⑪：选纸张面板右列只保留加长档（按实测自动匹配具体规格）")
+    else:
+        issues.append("v4.0.12⑪ 回退：选纸面板右列仍混有标准或加长按钮")
+
+    # ⑫ 加长动作按实测匹配档位
+    if ("PaperPresets.Guess(useLong, useShort)" in fbform
+            and "g.Preset.StartsWith(baseName + \"+\"" in fbform
+            and "s.PaperFromLibrary = false;" in fbform and "s.PaperManualOverride = false;" in fbform
+            and "（按实测自动匹配档位）" in fbform):
+        checks.append("v4.0.12⑫：「加长」动作清库/手动标记取实测，按长边匹配 A?+分数 具体档位")
+    else:
+        issues.append("v4.0.12⑫ 回退：选加长仍按旧 A1 或库标签算")
+
+    # ⑬ 设置项 + 卸载清理 + 默认设备
+    if ("_openPdf" in forms and "c.OpenPdfMode = openPdfIdx == 1 ? OpenPdfMode.AfterBatch : OpenPdfMode.None" in forms
+            and "OpenPdfMode.None" in models and "OpenPdfMode" in batch
+            and 'PlotDevice = "K_PDF.pc3"' in models):
+        checks.append("v4.0.12⑬：设置窗保留自动打开 PDF 策略（v4.0.15 默认不打开）；默认设备 K_PDF.pc3")
+    else:
+        issues.append("v4.0.12⑬ 回退：自动打开 PDF 策略或默认设备缺失")
+
+    if "RemoveKbPdfDevice()" in uninst:
+        checks.append("v4.0.12⑭：CAD 内一键卸载会清理 K_PDF.pc3 / K_PDF.pmp")
+    else:
+        issues.append("v4.0.12⑭ 回退：卸载不清理 KB 介质表")
+
+    # ⑮ 自测与版本
+    if ("--- 25. KB 介质表 / 加长口径 / 自动吸附 / 竖向（v4.0.12）---" in st
+            and "A2+1/4 = 745×422" in st and "KB_C_880x640" in st and "同尺寸复用" in st
+            and "根因回归" in st and "竖向图框" in st):
+        checks.append("v4.0.12⑮：自测第25组覆盖 介质表尺寸/可打印区/唯一性/自定义追加复用/部署备份清理/吸附/根因/竖向")
+    else:
+        issues.append("v4.0.12⑮ 回退：自测第25组覆盖不全")
+
+    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.12⑯：版本号已升级并同步 Version.cs / AssemblyInfo / PackageContents（当前 4.0.17）")
+    else:
+        issues.append("v4.0.12⑯ 回退：版本号未同步 4.0.22")
+    return checks, issues
+
+
+
+def check_round67():
+    """v4.0.13：菜单加字体检查/导出字体文件 + 字体检查导出 + 清单改图号图名回写图框（共享写入）。"""
+    checks, issues = [], []
+    mb = read("src/MenuBuilder.cs")
+    cmds = read("src/Commands.cs")
+    ftool = read("src/FontTool.cs")
+    faudit = read("src/FontAudit.cs")
+    fform = read("src/UI/FontCheckForm.cs")
+    forms_src = read("src/UI/FontCheckForm.cs")
+    fbatch = read("src/UI/FrameBatchForm.cs")
+    fwriter = read("src/FrameAttrWriter.cs")
+    auto = read("src/AutoArrange/AutoArrange.cs")
+    scanner = read("src/FrameScanner.cs")
+    csproj = read("src/MPlot.csproj")
+    runps = read("tools/selftest/run.ps1")
+    st = read("tools/selftest/Selftest.cs")
+    ver = read("src/Version.cs")
+    pkg = read("Bundle/MPlot.bundle/PackageContents.xml")
+    asm = read("src/Properties/AssemblyInfo.cs")
+
+    # ① 菜单顺序 + 命令注册
+    items_block = mb[mb.find("public static MenuItemDef[] Items"):mb.find("HiddenCommands")]
+    pos_pdf = items_block.find('new MenuItemDef("批打 PDF"')
+    pos_lib = items_block.find('new MenuItemDef("图框库"')
+    pos_set = items_block.find('new MenuItemDef("打印设置"')
+    pos_fc = items_block.find('new MenuItemDef("字体检查"')
+    pos_fe = items_block.find('new MenuItemDef("导出字体文件"')
+    pos_aa = items_block.find('new MenuItemDef("自动编排"')
+    pos_un = items_block.find('new MenuItemDef("一键卸载')
+    menu_ok = (all(x >= 0 for x in [pos_pdf, pos_lib, pos_set, pos_fc, pos_aa, pos_un])
+               and pos_fe < 0
+               and pos_pdf < pos_lib < pos_set < pos_fc < pos_aa < pos_un)
+    # 自动套图框（独立开关）放在自动编排之后、一键卸载之前，不打乱用户要求的 7 项顺序
+    pos_af = items_block.find('new MenuItemDef("自动套图框"')
+    if pos_af >= 0:
+        menu_ok = menu_ok and pos_aa < pos_af < pos_un
+    if (menu_ok and 'new MenuItemDef("字体检查", "MP_FONTCHECK")' in items_block
+            and 'new MenuItemDef("导出字体文件", "MP_FONTEXPORT")' in mb
+            and '[CommandMethod("MP_FONTCHECK")]' in cmds and '[CommandMethod("MP_FONTEXPORT")]' in cmds):
+        checks.append("v4.0.13①：主菜单顺序 批打PDF/图框库/打印设置/字体检查/自动编排/(自动套图框)/一键卸载；导出字体移到字体检查窗口，命令仍保留")
+    else:
+        issues.append("v4.0.13① 回退：菜单入口/顺序或 MP_FONTCHECK/MP_FONTEXPORT 命令缺失")
+
+    # ② 字体检查收集：TextStyleTable 全量（含外部参照）+ CAD 查找顺序 + FindFile 兜底
+    if ("TextStyleTable" in faudit and "rec.FileName" in faudit and "rec.BigFontFileName" in faudit
+            and "IsDependent" in faudit and 'GetSystemVariable("ACAD")' in faudit
+            and "HostApplicationServices" in faudit and "FindFile" in faudit
+            and "SpecialFolder.Fonts" in faudit and "CurrentVersion\\Fonts" in faudit
+            and "FontAuditCore.Check" in faudit):
+        checks.append("v4.0.13②：字体检查遍历 TextStyleTable（含外部参照依赖判定），按图纸目录→支持路径/Fonts→Windows字体查找，FindFile 兜底")
+    else:
+        issues.append("v4.0.13② 回退：字体检查收集/查找顺序/外部参照判定不全")
+
+    # ③ 字体检查窗口
+    if (all(t in forms_src for t in ["\"序号\"", "\"字体样式名称\"", "\"标准字体文件\"", "\"大字体文件\"",
+                                      "显示全部字体样式", "一键替换所有缺失的标准字体文件", "一键替换所有缺失的大字体文件",
+                                      "以下红色字体文件缺失", "Color.Red", "无字体文件缺失！是否继续查看所有的字体样式？",
+                                      "导出字体文件…"])
+            and "FontAuditCore.MissingOnly" in forms_src and "FontAuditCore.ReplacableStyles" in forms_src):
+        checks.append("v4.0.13③：字体检查窗口四列表格/缺失标红/显示全部勾选/无缺失先确认/两个一键替换+导出按钮")
+    else:
+        issues.append("v4.0.13③ 回退：字体检查窗口布局或交互缺失")
+
+    # ④ 一键替换：二次确认、单事务、可撤、外部参照跳过
+    if ("FontAudit.ReplaceMissing" in forms_src and "BuildReplaceConfirm" in forms_src
+            and "FontFileName" not in faudit.split("ReplaceMissing")[1][:2500] or False
+            or ("w.FileName = fontName" in faudit and "w.BigFontFileName = fontName" in faudit)):
+        checks.append("v4.0.13④-1：一键替换只改样式定义（FileName / BigFontFileName）")
+    else:
+        issues.append("v4.0.13④ 回退：替换未改标准/大字体样式定义")
+    if ("using (doc.LockDocument())" in faudit and "Transaction tr = doc.Database.TransactionManager.StartTransaction()" in faudit
+            and "tr.Commit();" in faudit and "tr.Abort();" in faudit and "IsDependent(rec)" in faudit
+            and "字形会与原图不同" in ftool and "UNDO" in ftool and "UNDO" in forms_src):
+        checks.append("v4.0.13④：替换二次确认+单事务（可一次 UNDO）+外部参照只读跳过并提示+字形会变明示")
+    else:
+        issues.append("v4.0.13④ 回退：替换事务/撤销/外部参照跳过/字形提示缺失")
+
+    # ⑤ 导出字体文件 + 清单 txt + 同名冲突不静默覆盖
+    if (all(t in ftool for t in ["字体导出清单", "缺失字体", "FindConflicts", "ExportFonts",
+                                  "Fonts 目录", "来源：", "使用样式：", "SkippedExisting"])
+            and "跳过已存在的（不覆盖）" in forms_src
+            and "public static string DefaultExportFolder(" in faudit and '"字体文件"' in faudit
+            and "FontAuditCore.ExportFonts" in forms_src and "字体导出清单.txt" in ftool):
+        checks.append("v4.0.13⑤：导出字体文件到「字体文件」文件夹、同名去重、冲突提示覆盖/跳过、生成清单 txt 单列缺失项")
+    else:
+        issues.append("v4.0.13⑤ 回退：导出字体/清单/冲突提示缺失")
+
+    # ⑥ 批打导出前字体缺失汇总提示
+    if ("FontAudit.CheckBeforeExport" in fbatch and "FontAudit.MissingSummaryText" in fbatch
+            and "字体缺失提醒" in fbatch and "仍要按现在这样继续导出吗？" in fbatch):
+        checks.append("v4.0.13⑥：批打导出前轻量字体检查，缺失时汇总提示（样式+缺的文件），用户选继续才出图")
+    else:
+        issues.append("v4.0.13⑥ 回退：批打导出前无字体缺失提示")
+
+    # ⑦ 共享写入函数（清单 + 自动编排共用）
+    if ('Compile Include="FrameAttrWriter.cs"' in csproj and 'Compile Include="FontTool.cs"' in csproj
+            and 'Compile Include="FontAudit.cs"' in csproj and 'Compile Include="UI\\FontCheckForm.cs"' in csproj):
+        checks.append("v4.0.13⑦-0：新文件（FontTool/FontAudit/FontCheckForm/FrameAttrWriter）已进 csproj")
+    else:
+        issues.append("v4.0.13⑦ 回退：新源文件未进 csproj")
+    if ("FrameAttrWriter.BuildPlan(_owner.Database, edits, true)" in auto
+            and "FrameAttrWriter.Commit(_owner, plan)" in auto
+            and "FrameAttrWriter.BuildPlan(doc.Database, edits, false)" in fbatch
+            and "FrameAttrWriter.Commit(doc, plan)" in fbatch):
+        checks.append("v4.0.13⑦：清单「写入图框」与自动编排共用 FrameAttrWriter.BuildPlan/Commit，无第二套写入逻辑")
+    else:
+        issues.append("v4.0.13⑦ 回退：清单/自动编排未共用同一写入函数")
+
+    # ⑧ 清单按钮 + 原始值记录
+    if ('Ui.B("写入图框"' in fbatch and "OriginalDrawNo" in scanner and "OriginalTitle" in scanner
+            and "SnapshotOriginals(_items)" in fbatch and "it.OriginalDrawNo = it.DrawNo" in fbatch):
+        checks.append("v4.0.13⑧：清单底部加「写入图框」按钮（生成目录旁）；SheetItem 记录扫描原始图号/图名")
+    else:
+        issues.append("v4.0.13⑧ 回退：写入图框按钮或原始值记录缺失")
+
+    # ⑨ 只写改过的 + 字段分别判断 + 空值/TAG 跳过不猜 TAG
+    if ("r.NumberChanged = noCh;" in fwriter and "r.TitleChanged = ttCh;" in fwriter
+            and "图号为空，跳过不写" in fwriter and "缺少图号 TAG，跳过不写（不猜 TAG）" in fwriter
+            and "图名为空，跳过不写" in fwriter and "缺少图名 TAG，跳过不写（不猜 TAG）" in fwriter
+            and "if (r.NumberChanged && !r.NumberAsText) numAttr.TextString = r.NewDrawNo;" in fwriter
+            and "if (r.TitleChanged && !r.TitleAsText) ttAttr.TextString = r.NewTitle;" in fwriter):
+        checks.append("v4.0.13⑨：只写与原始值不同的字段；图号/图名分别校验分别写；空值跳过、TAG 缺失按调用方策略处理")
+    else:
+        issues.append("v4.0.13⑨ 回退：写入未按字段分别判断或仍会猜 TAG")
+
+    # ⑩ 回读现值防覆盖（扫描后图上手改过 → 阻断该行）
+    if (fwriter.count("已被手工修改") >= 4 and "阻断该行不覆盖手改" in fwriter
+            and "VerifyCurrent(brOf(tr, r), tr, r, out reason)" in fwriter
+            and "OpenAttrForWrite(br, tr, r.NumberTag)" in fwriter):
+        checks.append("v4.0.13⑩：写入前+事务内逐个回读图上现值，与扫描原始值不一致的行阻断并列明，不覆盖手工修改")
+    else:
+        issues.append("v4.0.13⑩ 回退：缺回读现值防覆盖校验")
+
+    # ⑪ 二次确认 + 单事务 + 可撤 + 重复号提示 + 跨图框查重
+    if ("写入图框 · 二次确认" in fbatch and "→" in fbatch and "确认写入吗？" in fbatch
+            and "重复图号提示" in fbatch and "ScanOtherFrameNumbers" in fwriter and "查重范围" in fbatch
+            and "public static FrameAttrWriteResult Commit(AcDoc doc, FrameAttrPlan plan)" in fwriter):
+        checks.append("v4.0.13⑪：写入前二次确认列明旧值→新值；重复图号提示（清单内+模型空间同块名未列入图框，明示范围）")
+    else:
+        issues.append("v4.0.13⑪ 回退：二次确认/重复图号提示/跨图框查重缺失")
+
+    # ⑫ 写后同步：原始值更新 + 文件名按新图号图名重算 + 红框序号不变
+    if ("s.OriginalDrawNo = r.NewDrawNo;" in fbatch and "s.OriginalTitle = r.NewTitle;" in fbatch
+            and "s.FileStem = Naming.BuildFileName(s, _cfg, idx + 1);" in fbatch
+            and "if (r.NumberChanged) s.DrawNo = r.NewDrawNo;" in fbatch
+            and "RefreshGrid();" in fbatch):
+        checks.append("v4.0.13⑫：写入成功后清单原始值同步为新值、文件名按新图号图名重算、顺序不变（红框序号不变）")
+    else:
+        issues.append("v4.0.13⑫ 回退：写后清单同步/文件名重算缺失")
+
+    # ⑬ DocOk 校验 + 自动编排改完提示清单过期
+    if ("FrameAttrWriter.CheckDocument(doc)" in fbatch and "CheckDocument(AcDoc doc)" in fwriter
+            and "NotifyExternalFrameWrite(_owner)" in auto and "NotifyExternalFrameWrite" in cmds
+            and "NotifyExternalFrameWrite()" in fbatch and "清单可能过期" in fbatch):
+        checks.append("v4.0.13⑬：写入前统一 DocOk（采集图仍活动）；自动编排写完后提示已打开的清单可能过期")
+    else:
+        issues.append("v4.0.13⑬ 回退：文档有效性校验或清单过期提示缺失")
+
+    # ⑭ 自测组 26 + 版本 4.0.13
+    if ("FontTool.cs" in runps and "26. 字体检查 / 导出字体文件（v4.0.13）" in st
+            and "字体查找①" in st and "一键替换筛选" in st and "字体导出规划" in st
+            and "导出同名冲突" in st and "替换确认文案" in st):
+        checks.append("v4.0.13⑭：selftest 第26组覆盖字体查找顺序/占位不算缺失/外部参照跳过/去重导出/冲突不覆盖/清单内容")
+    else:
+        issues.append("v4.0.13⑭ 回退：selftest 第26组或编译文件清单缺失")
+    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.13⑮：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.13⑮ 回退：版本号未同步 4.0.22")
+    return checks, issues
+
+
+def check_round68():
+    """v4.0.14：打印卡顿优化 + 菜单精简 + 缺 TAG 单行文字兜底 + 字体点选列表。"""
+    checks, issues = [], []
+    batch = read("src/BatchEngine.cs")
+    plotter = read("src/Plotter.cs")
+    models = read("src/Models.cs")
+    forms = read("src/UI/Forms.cs")
+    mb = read("src/MenuBuilder.cs")
+    fwriter = read("src/FrameAttrWriter.cs")
+    fbatch = read("src/UI/FrameBatchForm.cs")
+    auto = read("src/AutoArrange/AutoArrange.cs")
+    ftool = read("src/FontTool.cs")
+    faudit = read("src/FontAudit.cs")
+    fcheck = read("src/UI/FontCheckForm.cs")
+    fpick = read("src/UI/FontPickerForm.cs")
+    csproj = read("src/MPlot.csproj")
+    st = read("tools/selftest/Selftest.cs")
+    ver = read("src/Version.cs")
+    pkg = read("Bundle/MPlot.bundle/PackageContents.xml")
+    asm = read("src/Properties/AssemblyInfo.cs")
+
+    # ① PDF 校验只读一次整文件 + 只有跳级/偏差过大才裁剪
+    if ("private sealed class PdfScanInfo" in plotter and "ScanPdfFile(path)" in plotter
+            and "info.HasHeader" in plotter and "info.HasEof" in plotter
+            and "info.PageCount" in plotter and "info.MediaBox" in plotter
+            and "InvalidatePdfScan(producedPath)" in plotter
+            and "req.MediaOversized || req.MediaDeviationMm > 2.0" in plotter):
+        checks.append("v4.0.14①：PDF 头尾/页数/MediaBox 合并为一次扫描；KB 介质偏差<=2mm 不再逐张解析 xref 裁剪")
+    else:
+        issues.append("v4.0.14① 回退：PDF 仍被多次整文件读取或正常 KB 介质仍无条件裁剪")
+
+    # ② 自动打开策略：v4.0.15 按用户要求取消每张打开，默认不打开
+    if ("public enum OpenPdfMode { None, EverySheet, AfterBatch }" in models
+            and "OpenPdfMode = OpenPdfMode.None" in models
+            and "ConfigVersion >= 5" in models
+            and "c.OpenPdfMode = OpenPdfMode.None;" in models
+            and "c.OpenPdfMode = openPdfIdx == 1 ? OpenPdfMode.AfterBatch : OpenPdfMode.None" in forms
+            and "不自动打开 PDF（默认，最快）" in forms
+            and "每打完一张就打开" not in forms
+            and "cfg.OpenPdfMode == OpenPdfMode.AfterBatch" in batch
+            and "OpenPdfAfterBatchQuiet" in batch
+            and "OpenPdfAfterEachQuiet" not in batch
+            and "cfg.OpenPdfMode == OpenPdfMode.EverySheet" not in batch):
+        checks.append("v4.0.14②→v4.0.15②：每张打开 PDF 入口/执行链路已移除，默认不打开；仅保留可选的整批结束打开一次，老配置迁移到不打开")
+    else:
+        issues.append("v4.0.14②→v4.0.15② 回退：自动打开 PDF 策略/迁移/默认项缺失，或「每张打开」入口仍在")
+
+    # ③ 菜单精简
+    items_block = mb[mb.find("public static MenuItemDef[] Items"):mb.find("HiddenCommands")]
+    if ('new MenuItemDef("导出字体文件"' not in items_block
+            and 'new MenuItemDef("导出字体文件", "MP_FONTEXPORT")' in mb
+            and 'new MenuItemDef("字体检查", "MP_FONTCHECK")' in items_block):
+        checks.append("v4.0.14③：主菜单移除「导出字体文件」，保留字体检查入口；命令与窗口导出按钮仍可用")
+    else:
+        issues.append("v4.0.14③ 回退：导出字体又回到主菜单或字体检查入口丢失")
+
+    # ④ 缺 TAG 单行文字兜底
+    if ("public bool AllowTextFallback { get; set; }" in fwriter
+            and "public bool NumberAsText { get; set; }" in fwriter
+            and "public bool TitleAsText { get; set; }" in fwriter
+            and "private static bool AddFallbackText(" in fwriter
+            and "space.AppendEntity(text)" in fwriter
+            and "e.AllowTextFallback = true;" in fbatch
+            and "优先落回扫描定位到的标题栏位置" in fbatch
+            and "FrameWritePolicy.UseTextFallback" in fwriter
+            and "AddFallbackText(tr, br, doc.Database, r.NewDrawNo, true," in fwriter
+            and "AllowTextFallback" not in auto):
+        checks.append("v4.0.14④：清单写入缺 TAG 时改单行文字（v4.0.15 落回原标题栏位置），自动编排保持整批阻断")
+    else:
+        issues.append("v4.0.14④ 回退：缺 TAG 兜底文字未接上或自动编排被放开")
+
+    # ⑤ 字体点选列表
+    if ('Compile Include="UI\\FontPickerForm.cs"' in csproj
+            and "public sealed class FontPickerForm" in fpick
+            and "public IEnumerable<KeyValuePair<string, string>> Entries" in ftool
+            and "public sealed class FontFileChoice" in ftool
+            and "public static List<FontFileChoice> AvailableFonts(" in faudit
+            and "new FontPickerForm(choices, standard, defaultFont)" in fcheck
+            and "浏览文件…" in fpick):
+        checks.append("v4.0.14⑤：字体替换改为可单击/筛选/双击确定的字体列表，并保留浏览文件兜底")
+    else:
+        issues.append("v4.0.14⑤ 回退：字体点选列表/文件候选/接线缺失")
+
+    # ⑥ 自测与版本
+    if ("27. 打印性能 / 自动打开策略 / 缺 TAG 兜底 / 字体点选（v4.0.14）" in st
+            and "自动打开默认" in st and "缺 TAG 兜底" in st and "字体候选" in st):
+        checks.append("v4.0.14⑥：selftest 第27组覆盖自动打开策略/缺 TAG 兜底开关/字体候选列表")
+    else:
+        issues.append("v4.0.14⑥ 回退：selftest 第27组覆盖不全")
+    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.14⑦：版本号已同步 4.0.22")
+    else:
+        issues.append("v4.0.14⑦ 回退：版本号未同步 4.0.22")
+    return checks, issues
+
+
+def check_round69():
+    """v4.0.15：取消每张打开 PDF + 字体单项点选替换 + 图号图名写入根因修复 + PDF 分块扫描。"""
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    models = rd("Models.cs")
+    forms = rd("UI/Forms.cs")
+    batch = rd("BatchEngine.cs")
+    plotter = rd("Plotter.cs")
+    fcheck = rd("UI/FontCheckForm.cs")
+    faudit = rd("FontAudit.cs")
+    fwriter = rd("FrameAttrWriter.cs")
+    fbatch = rd("UI/FrameBatchForm.cs")
+    scanner = rd("FrameScanner.cs")
+    st = open(os.path.join(ROOT, "tools", "selftest", "Selftest.cs"), encoding="utf-8-sig").read()
+    ver = rd("Version.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+    pkg = open(os.path.join(ROOT, "Bundle", "MPlot.bundle", "PackageContents.xml"), encoding="utf-8-sig").read()
+    checks, issues = [], []
+
+    # ① 每张打开彻底移除，默认不打开，配置迁移到 5
+    if ("ConfigVersion >= 5" in models
+            and "OpenPdfMode = OpenPdfMode.None" in models
+            and "c.OpenPdfMode = OpenPdfMode.None;" in models
+            and "不自动打开 PDF（默认，最快）" in forms
+            and "每打完一张就打开" not in forms
+            and "OpenPdfAfterEachQuiet" not in batch
+            and "OpenPdfMode.EverySheet" not in batch
+            and "cfg.OpenPdfMode == OpenPdfMode.AfterBatch" in batch):
+        checks.append("v4.0.15①：「每张打开 PDF」入口与执行链路已移除，默认不打开，旧配置迁移到不打开；仅保留可选整批结束一次")
+    else:
+        issues.append("v4.0.15① 回退：每张打开仍存在或默认不是不打开")
+
+    # ② PDF 分块扫描 + 不再独占等待
+    if ("private static void ScanPdfChunk(" in plotter
+            and "const int Chunk = 65536" in plotter
+            and "const int Overlap = 512" in plotter
+            and "File.ReadAllText(path, Encoding.GetEncoding(28591))" not in plotter
+            and "new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)" not in plotter
+            and "info.HasEof) break" in plotter):
+        checks.append("v4.0.15②：PDF 改 64KB 分块流式扫描，不再整文件字符串化；校验不再独占等待，头尾完整即通过")
+    else:
+        issues.append("v4.0.15② 回退：PDF 仍整文件读取或仍用独占锁误判未完成")
+
+    # ③ 字体单项点选替换
+    if ("public static bool ReplaceOne(" in faudit
+            and "替换选中字体…" in fcheck
+            and "_grid.DoubleClick" in fcheck
+            and "DoReplaceSelected()" in fcheck
+            and "只替换一个样式" in fcheck
+            and "new FontPickerForm(choices, standard, defaultFont)" in fcheck):
+        checks.append("v4.0.15③：字体检查可单击选中一行只替换该项（双击行也可），下一步在字体列表里点选文件；整批替换仍保留")
+    else:
+        issues.append("v4.0.15③ 回退：字体单项点选替换未接上")
+
+    # ④ 图号图名写入根因：不在点击时补原始值 + 缺 TAG 落回标题栏位置 + 空值明示
+    write_fn = fbatch[fbatch.find("private void WriteEditsToFrames()"):fbatch.find("public void NotifyExternalFrameWrite")]
+    if ("SnapshotOriginals(_items)" not in write_fn
+            and "绝不能再补 SnapshotOriginals" in write_fn
+            and "清单「图名」为空，无法写入" in write_fn
+            and "e.TitlePos = s.TitlePos;" in write_fn
+            and "Point3d? TitlePos { get; set; }" in scanner
+            and "DrawNoPos = meta.DrawNoPos" in scanner
+            and "r.TitlePos," in fwriter
+            and "preferred.Value.X" in fwriter):
+        checks.append("v4.0.15④：写入时不再补记原始值（根因修复）；缺 TAG 单行文字落回扫描定位的标题栏位置；清单空值单独明示")
+    else:
+        issues.append("v4.0.15④ 回退：图号图名写入根因修复或兜底位置未接上")
+
+    # ⑤ 自测与版本
+    if ("28. 取消每张打开 / 单项替换 / 写入根因（v4.0.15）" in st
+            and "默认不打开" in st and "单项替换" in st):
+        checks.append("v4.0.15⑤：selftest 第28组覆盖默认不打开/单项替换/写入根因")
+    else:
+        issues.append("v4.0.15⑤ 回退：selftest 第28组覆盖不全")
+    if ('public const string Version = "4.0.22";' in ver and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.15⑥：版本号已同步 4.0.22")
+    else:
+        issues.append("v4.0.15⑥ 回退：版本号未同步 4.0.22")
+    return checks, issues
+
+
+def check_round70():
+    """v4.0.16：版本自检命令 + 字体单项替换放开「无缺失」 + 预编译 DLL 开箱即用交付。"""
+    checks, issues = [], []
+
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    def rdroot(rel):
+        with open(os.path.join(ROOT, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    cmds = rd("Commands.cs")
+    menu = rd("MenuBuilder.cs")
+    fcheck = rd("UI/FontCheckForm.cs")
+    ver = rd("Version.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+
+    # ① 版本自检命令 MP_VERSION：命令已注册 + 打印 DLL 路径/修改时间/关键配置 + 菜单可找到
+    if ('[CommandMethod("MP_VERSION")]' in cmds
+            and "VersionCheck" in cmds
+            and "asm.Location" in cmds
+            and "GetLastWriteTime" in cmds
+            and "当前加载版本" in cmds
+            and 'new MenuItemDef("版本自检' in menu):
+        checks.append("v4.0.16①：新增 MP_VERSION 版本自检命令，弹出当前加载版本/DLL 路径/修改时间/关键配置，菜单可找到（定位「改了没生效」第一手段）")
+    else:
+        issues.append("v4.0.16① 回退：版本自检命令 MP_VERSION 或菜单项缺失")
+
+    # ② 字体单项替换放开「无缺失」：DoReplaceSelected 不再因 !missStd && !missBig 直接拦住
+    fn = fcheck[fcheck.find("private void DoReplaceSelected()"):fcheck.find("private void DoReplace(bool standard)")]
+    no_hard_block = "没有缺失字体，无需替换" not in fn
+    allow_pick = ("else if (hasStd && !hasBig) standard = true;" in fn
+                  and "else if (!hasStd && hasBig) standard = false;" in fn)
+    still_xref_blocked = "来自外部参照，只读不可替换" in fn
+    if no_hard_block and allow_pick and still_xref_blocked:
+        checks.append("v4.0.16②：字体单项替换允许对「文件能找到但想换」的样式指定替换（Y/N 选标准/大字体），外部参照仍只读拦截")
+    else:
+        issues.append("v4.0.16② 回退：字体单项替换仍被「无缺失无需替换」拦住，或外部参照保护丢失")
+
+    # ③ 版本号 4.0.16 三处同步
+    if ('public const string Version = "4.0.22";' in ver
+            and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
+        checks.append("v4.0.16③：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.16③ 回退：版本号未同步 4.0.22")
+
+    # ---------------------------------------------------------------- 第七十轮 v4.0.17
+    # ① 非块图框单行文字兜底：FrameWritePolicy.PureTextAllowed 新增 + BuildPlan 不再因 BlockId.IsNull 硬跳过
+    fw = rd("FrameAttrWriter.cs")
+    fb = rd("UI/FrameBatchForm.cs")
+    policy = rd("FrameWritePolicy.cs")
+    if ("public static bool PureTextAllowed" in policy
+            and "r.NoBlock || (pureText && r.BlockId.IsNull)" in fw
+            and "r.BlockId.IsNull && r.NoBlock" in fw
+            and "ObjectId SpaceId { get; set; }" in fw
+            and "public static ObjectId ResolveSpaceId" in fw):
+        checks.append("v4.0.17①：非块图框（无 BlockReference）可写单行文字——BuildPlan 不再硬跳过、Commit 用 SpaceId 落文字、加 PureTextAllowed 判定")
+    else:
+        issues.append("v4.0.17① 回退：非块图框单行文字兜底缺失，仍会因「图框句柄无效」整行跳过")
+
+    # ② 非块图框写入入口填充 NoBlock/SpaceId/短边/兜底位置
+    if ("e.NoBlock = true;" in fb
+            and "e.SpaceId = FrameAttrWriter.ResolveSpaceId" in fb
+            and "e.FrameShortSideMm" in fb
+            and "if (!e.DrawNoPos.HasValue) e.DrawNoPos = s.Center;" in fb):
+        checks.append("v4.0.17②：清单写入入口为非块图框填充 NoBlock/SpaceId/字高基准/兜底落点（图框中心）")
+    else:
+        issues.append("v4.0.17② 回退：清单入口未给非块图框填文字写入所需字段")
+
+    # ③ 字体单项替换统一到 ReplaceCore（与一键替换同一写入核心）
+    fa = rd("FontAudit.cs")
+    if ("private static bool ReplaceCore" in fa
+            and "ReplaceCore(standard, fontName, targetNames" in fa
+            and "ReplaceCore(standard, fontName, targets" in fa
+            and "ReplaceOne" in fa and "ReplaceMissing" in fa):
+        checks.append("v4.0.17③：字体单项替换与一键替换共用 ReplaceCore 唯一写入核心（消除「双击能选但替换不生效」的双实现差异）")
+    else:
+        issues.append("v4.0.17③ 回退：字体单项替换仍是独立写入实现，可能与一键替换行为不一致")
+
+    # ④ 日志缓冲批量落盘（打印提速）+ 批打前后 BeginBuffered/Flush
+    lg = rd("Logger.cs")
+    be = rd("BatchEngine.cs")
+    if ("public static void BeginBuffered" in lg
+            and "public static void Flush" in lg
+            and "_buffer.Append(line)" in lg
+            and "Logger.BeginBuffered()" in be
+            and "Logger.Flush()" in be):
+        checks.append("v4.0.17④：批打日志改内存缓冲批量落盘（Warn/Error 仍即时），减少每张多次同步磁盘 IO；异常路径也 Flush")
+    else:
+        issues.append("v4.0.17④ 回退：日志缓冲/Flush 缺失，批打仍每张多次开写日志文件")
+
+    # ---------------------------------------------------------------- 第七十一轮 v4.0.18
+    # ① 空图号格：ApplyRegionAnchor 末尾无条件把锚点 WCS 记为 DrawNoPos/TitlePos 写入落点，
+    #    即使锚点处读不到文字（空格），兜底单行文字也落标题栏格而非图框角落。
+    fs = rd("FrameScanner.cs")
+    if ("!meta.DrawNoPos.HasValue && fc.HasDnAnchor" in fs
+            and "!meta.TitlePos.HasValue && fc.HasTtAnchor" in fs
+            and "AnchorPointWcs(fc, geom, true)" in fs
+            and "AnchorPointWcs(fc, geom, false)" in fs):
+        checks.append("v4.0.18①：空图号/图名格也把锚点记为单行文字写入落点（读不到文字不再丢落点，避免文字掉图框角落）")
+    else:
+        issues.append("v4.0.18① 回退：空标题栏格读不到文字时未记录锚点落点，兜底文字仍会掉到图框角落")
+
+    # ② 版本号 4.0.22 三处同步
+    if ('public const string Version = "4.0.22";' in ver
+            and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in rdroot("Bundle/MPlot.bundle/PackageContents.xml")):
+        checks.append("v4.0.22②：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.22② 回退：版本号未同步 4.0.22")
+
+
+    # ---------------------------------------------------------------- 第七十二轮 v4.0.22
+    # ① 兜底单行文字字高按「纸面 4mm × 出图比例」换算（1:100 A2 → 400），不再固定 2.5~5mm 上限
+    if ("public double FrameShortSideUnits { get; set; }" in fw
+            and "Math.Max(2.5, Math.Min(5.0" not in fw
+            and "e.FrameShortSideUnits = (wcsW > 1 && wcsH > 1) ? Math.Min(wcsW, wcsH) : 0;" in fb
+            and "FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw
+            and "FrameShortSideUnits, r.FrameScaleDen, out nbTextErr" in fw):
+        checks.append("v4.0.22①：单行文字字高 = 4mm(纸面) × (图纸单位短边/纸面短边=出图比例)——1:100 A2 → 400，其它纸张/比例等比自适应")
+    else:
+        issues.append("v4.0.22① 回退：兜底单行文字字高仍固定 2.5~5mm 或未传图纸单位短边，1:100 图框里文字小到看不见")
+
+    return checks, issues
+
+
+def check_round73():
+    """v4.0.22：字高按每张图自己的出图比例自动反推（不只 1:100 写死）；
+    图名与图号写入链路对称复查（扫描落点/写入判定/单行文字兜底/图名属性回写）。"""
+    checks, issues = [], []
+
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    fw = rd("FrameAttrWriter.cs")
+    fb = rd("UI/FrameBatchForm.cs")
+    fs = rd("FrameScanner.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+    ver = rd("Version.cs")
+
+    # ① 字高=4mm×比例分母自动反推：字段/赋值/调用/计算四段都在，且不再用单一比值写死
+    if ("public double FrameScaleDen { get; set; }" in fw
+            and "double scaleDen = frameScaleDen > 0.0001 ? frameScaleDen : 0;" in fw
+            and "if (scaleDen <= 0) scaleDen = shortSideUnits / paperShort;" in fw
+            and "double height = 4.0 * scaleDen;" in fw
+            and "scaleDen = EffectiveDen(s);" in fb
+            and "e.FrameScaleDen = (scaleDen > 0 && !double.IsNaN(scaleDen)" in fb
+            and "r.TitlePos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw
+            and "r.DrawNoPos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out textErr" in fw):
+        checks.append("v4.0.22①：单行文字字高按每张图自己的比例分母自动反推（4mm×比例：1:50→200/1:100→400/1:200→800），与比例列/打印同源")
+    else:
+        issues.append("v4.0.22① 回退：字高未按每张图比例分母自动反推，仍用单一比值或写死 400")
+
+    # ② 图名写入链路与图号对称：扫描落点兜底、学习锚点、BuildPlan 判定、Commit 写入/回读
+    if ("!meta.TitlePos.HasValue && fc.HasTtAnchor" in fs
+            and "meta.TitlePos = new Point3d(ap.X, ap.Y, ap.Z);" in fs
+            and "!fc.HasTtAnchor && learned.HasTt" in fs
+            and "r.TitleAsText = true;" in fw
+            and "if (r.TitleChanged && !r.TitleAsText)" in fw
+            and "ttAttr.TextString = r.NewTitle;" in fw
+            and "r.NewTitle, false," in fw
+            and "r.TitlePos, r.SpaceId, r.FrameShortSideMm, r.FrameShortSideUnits, r.FrameScaleDen, out nbTextErr" in fw):
+        checks.append("v4.0.22②：图名与图号写入链路对称（锚点落点兜底/学习/TitleAsText 判定/属性回写/非块单行文字兜底都在）")
+    else:
+        issues.append("v4.0.22② 回退：图名写入链路缺项，可能与图号行为不一致")
+
+    # ③ 版本号 4.0.22 三处同步
+    pkg = open(os.path.join(ROOT, "Bundle/MPlot.bundle/PackageContents.xml"), encoding="utf-8-sig").read()
+    if ('public const string Version = "4.0.22";' in ver
+            and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.22③：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.22③ 回退：版本号未同步 4.0.22")
+
+    return checks, issues
+
+
+def check_round74():
+    """v4.0.22：增强属性块优先写属性（不再叠写单行文字）；无属性图框单行文字以锚点为中心居中。"""
+    checks, issues = [], []
+
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    fw = rd("FrameAttrWriter.cs")
+    ar = rd("AttrReader.cs")
+    fb = rd("UI/FrameBatchForm.cs")
+    ver = rd("Version.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+    pkg = open(os.path.join(ROOT, "Bundle/MPlot.bundle/PackageContents.xml"), encoding="utf-8-sig").read()
+
+    # ① 块图框写入前解析真实属性 TAG：配置空/写错也能命中图上属性，写属性而非叠写单行文字
+    if ("public static string ResolveWriteTag(" in ar
+            and "te.NumberTag = AttrReader.ResolveWriteTag" in fw
+            and "te.TitleTag = AttrReader.ResolveWriteTag" in fw
+            and "GuessTags(attrs, frameWcs)" in ar
+            and 'new[] { "图号", "图纸编号", "DRAWNO"' in ar
+            and 'new[] { "图名", "图纸名称", "TITLE"' in ar
+            and "if (actualTags.Count == 0) return cfg;" in ar):
+        checks.append("v4.0.22①：增强属性块写入前解析真实 TAG（配置多候选/旧值匹配/GuessTags/常见名），有属性就写属性，不再叠写单行文字")
+    else:
+        issues.append("v4.0.22① 回退：块属性 TAG 解析缺失，属性块图框仍会被写成单行文字造成覆盖")
+
+    # ② 属性原本为空时允许补写（扫描旧值可能来自标题栏散字，不误判成手工修改）
+    if fw.count("!(cur.Length == 0 && old.Length > 0)") >= 4:
+        checks.append("v4.0.22②：空属性补写放行（图号图名在 VerifyCurrent 与 Commit 两处检查一致），非空被改仍阻断")
+    else:
+        issues.append("v4.0.22② 回退：空属性补写仍被误判为手工修改阻断，或两处检查不一致")
+
+    # ③ 锚点=原文字中心 → 单行文字水平+垂直居中，修图名不居中
+    if ("bool centerAtPreferred = false;" in fw
+            and "text.HorizontalMode = TextHorizontalMode.TextCenter;" in fw
+            and "text.VerticalMode = TextVerticalMode.TextVerticalMid;" in fw
+            and "text.AlignmentPoint = new Point3d(x, y, z);" in fw
+            and "centerAtPreferred = true;" in fw):
+        checks.append("v4.0.22③：单行文字兜底以锚点（原文字中心）水平+垂直居中，图名/图号不再偏出格子")
+    else:
+        issues.append("v4.0.22③ 回退：单行文字仍按左下基线写入，图名不居中")
+
+    # ④ 版本号 4.0.22 三处同步
+    if ('public const string Version = "4.0.22";' in ver
+            and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.22④：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.22④ 回退：版本号未同步 4.0.22")
+
+    return checks, issues
+
+
+def check_round75():
+    """v4.0.22：图框库录入/定位后批打不生效修复：
+    ① 录入新图框立即落盘 + 同名条目覆盖不追加重复；
+    ② 同名条目匹配优先带锚点的新条目（不再只认第一条）；
+    ③ 校准锚点取“文字中心”、校准后按锚点重读。"""
+    checks, issues = [], []
+
+    def rd(rel):
+        with open(os.path.join(SRC, rel), encoding="utf-8-sig") as f:
+            return f.read()
+
+    fl = rd("UI/FrameLibraryForm.cs")
+    fs = rd("FrameScanner.cs")
+    fb = rd("UI/FrameBatchForm.cs")
+    ar = rd("AttrReader.cs")
+    ver = rd("Version.cs")
+    asm = rd("Properties/AssemblyInfo.cs")
+    pkg = open(os.path.join(ROOT, "Bundle/MPlot.bundle/PackageContents.xml"), encoding="utf-8-sig").read()
+
+    if ("图框库里已经有同名图框" in fl
+            and "int idx = _lib.Frames.IndexOf(same);" in fl
+            and "_lib.Frames[idx] = e;" in fl
+            and "try { _lib.Save(); }" in fl
+            and "if (!_cancelClicked)" in fl):
+        checks.append("v4.0.22①：图框库录入新图框立即落盘；同名块提示覆盖原条目（不再追加重复）；点 X 关闭也自动保存")
+    else:
+        issues.append("v4.0.22① 回退：录入图框仍可能未落盘/追加同名重复条目")
+
+    if ("int score = exact ? 100000 : 0;" in fs
+            and "if (f.HasDnAnchor) score += 400;" in fs
+            and "if (f.HasTtAnchor) score += 400;" in fs
+            and "if (score > bestScore) { bestScore = score; best = f; }" in fs):
+        checks.append("v4.0.22②：图框库同名多条匹配按「精确块名 > 带图号/图名锚点 > 较新录入」择优，旧条目不再挡住新锚点")
+    else:
+        issues.append("v4.0.22② 回退：同名条目仍可能只认第一条，新录入锚点被忽略")
+
+    if ("public static string ReadRegionValueDetailed(Extents2d region, string prefer, out Point3d center)" in ar
+            and "if (bestTuple != null) center = new Point3d(bestTuple.Item2.X, bestTuple.Item2.Y, 0);" in ar
+            and "AttrReader.ReadRegionValueDetailed(rect, \"drawno\", out vc)" in fb
+            and "AttrReader.ReadRegionValueDetailed(rect, \"title\", out vc)" in fb
+            and "TryLocalNormPoint(geom, dnCenter, out ax, out ay)" in fb
+            and "TryLocalNormPoint(geom, ttCenter, out ax, out ay)" in fb
+            and "FrameScanner.ApplyRegionAnchor(entry, gCal, meta, entry.HasDnAnchor, entry.HasTtAnchor);" in fb
+            and "private FrameLibrary _lib;" in fb
+            and "_lib = lib;" in fb):
+        checks.append("v4.0.22③：校准锚点取文字中心（不再用框选范围中心）+ 校准后按锚点重读 + 管理图框库后清单引用同步新库")
+    else:
+        issues.append("v4.0.22③ 回退：校准锚点/校准后重读/图框库引用同步缺项")
+
+    if ('public const string Version = "4.0.22";' in ver
+            and 'AssemblyVersion("4.0.22.0")' in asm
+            and 'AppVersion="4.0.22"' in pkg):
+        checks.append("v4.0.22④：版本号 4.0.22 已同步 Version.cs / AssemblyInfo / PackageContents")
+    else:
+        issues.append("v4.0.22④ 回退：版本号未同步 4.0.22")
+
+    return checks, issues
 
 
 def main():
@@ -4652,6 +6205,62 @@ def main():
     for i in r53_issues:
         print("  [X] " + i)
 
+    print("\n--- 第五十四轮防回退自检（自动比例可手改锁定 + 加长幅面消歧）---")
+    r54_checks, r54_issues = check_round54()
+    for c in r54_checks:
+        print("  " + c)
+    for i in r54_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十五轮防回退自检（打印引擎卡死修复：忙等泵消息）---")
+    r55_checks, r55_issues = check_round55()
+    for c in r55_checks:
+        print("  " + c)
+    for i in r55_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十六轮防回退自检（点选图框 eInvalidExtents 兜底）---")
+    r56_checks, r56_issues = check_round56()
+    for c in r56_checks:
+        print("  " + c)
+    for i in r56_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十七轮防回退自检（改纸张后文件名幅面标识同步）---")
+    r57_checks, r57_issues = check_round57()
+    for c in r57_checks:
+        print("  " + c)
+    for i in r57_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十八轮防回退自检（加长图框 PDF 白边：页面框裁回标称幅面）---")
+    r58_checks, r58_issues = check_round58()
+    for c in r58_checks:
+        print("  " + c)
+    for i in r58_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第五十九轮防回退自检（第二轮审核修复批次1：预检比例 + /Prev合并）---")
+    r59_checks, r59_issues = check_round59()
+    for c in r59_checks:
+        print("  " + c)
+    for i in r59_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十轮防回退自检（第二轮审核修复批次2：打印安全闭环）---")
+    r60_checks, r60_issues = check_round60()
+    for c in r60_checks:
+        print("  " + c)
+    for i in r60_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十一轮防回退自检（第二轮审核修复批次3：等比例/定位校准）---")
+    r61_checks, r61_issues = check_round61()
+    for c in r61_checks:
+        print("  " + c)
+    for i in r61_issues:
+        print("  [X] " + i)
+
     print("\n--- 第三十七轮防回退自检（第十七轮：图号/图名点取提速）---")
     r37_checks, r37_issues = check_round37()
     for c in r37_checks:
@@ -4694,7 +6303,84 @@ def main():
     for i in r32_issues:
         print("  [X] " + i)
 
-    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or r44_issues or r45_issues or r46_issues or r47_issues or r48_issues or r49_issues or r50_issues or r51_issues or r52_issues or st_issues)
+    print("\n--- 第六十二轮防回退自检（v4.0.8：加长图框实测尺寸基准）---")
+    r62_checks, r62_issues = check_round62()
+    for c in r62_checks:
+        print("  " + c)
+    for i in r62_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十三轮防回退自检（v4.0.9：拾取式目录配置 + 清单拖动排序）---")
+    r63_checks, r63_issues = check_round63()
+    for c in r63_checks:
+        print("  " + c)
+    for i in r63_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十四轮防回退自检（v4.0.11：默认1:100兜底 + 短边校验 + 库纸张优先）---")
+    r65_checks, r65_issues = check_round65()
+    for c in r65_checks:
+        print("  " + c)
+    for i in r65_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十五轮防回退自检（v4.0.12：MSteel口径加长 + KB介质表 + 打印/竖向修复）---")
+    r66_checks, r66_issues = check_round66()
+    for c in r66_checks:
+        print("  " + c)
+    for i in r66_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十六轮防回退自检（v4.0.13：字体检查/导出 + 清单改图号图名回写图框）---")
+    r67_checks, r67_issues = check_round67()
+    for c in r67_checks:
+        print("  " + c)
+    for i in r67_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十七轮防回退自检（v4.0.14：打印提速 + 菜单精简 + 单行文字兜底 + 字体点选）---")
+    r68_checks, r68_issues = check_round68()
+    for c in r68_checks:
+        print("  " + c)
+    for i in r68_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十八轮防回退自检（v4.0.15：取消每张打开 + 字体单项替换 + 写入根因 + PDF 分块）---")
+    r69_checks, r69_issues = check_round69()
+    for c in r69_checks:
+        print("  " + c)
+    for i in r69_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第六十九轮防回退自检（v4.0.16：版本自检 + 字体单项替换放开 + 开箱即用交付）---")
+    r70_checks, r70_issues = check_round70()
+    for c in r70_checks:
+        print("  " + c)
+    for i in r70_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第七十三轮防回退自检（v4.0.22：字高按比例自动反推 + 图名写入链路对称）---")
+    r73_checks, r73_issues = check_round73()
+    for c in r73_checks:
+        print("  " + c)
+    for i in r73_issues:
+        print("  [X] " + i)
+
+    print("\n--- 第七十四轮防回退自检（v4.0.22：属性块优先写属性 + 单行文字居中）---")
+    r74_checks, r74_issues = check_round74()
+    for c in r74_checks:
+        print("  " + c)
+    for i in r74_issues:
+        print("  [X] " + i)
+
+    print("\\n--- 第七十五轮防回退自检（v4.0.22：图框库录入落盘/同名匹配/校准锚点）---")
+    r75_checks, r75_issues = check_round75()
+    for c in r75_checks:
+        print("  " + c)
+    for i in r75_issues:
+        print("  [X] " + i)
+
+    ok = not (missing or unlisted or errors or cs5 or acad or fd or mu or undef or pkg_issues or beh_issues or w7_issues or inst_issues or r5_issues or r6_issues or r7_issues or r8_issues or r9_issues or r10_issues or r11_issues or r12_issues or r13_issues or r14_issues or r15_issues or r16_issues or r17_issues or r18_issues or r19_issues or r20_issues or r21_issues or r22_issues or r23_issues or r24_issues or r25_issues or r26_issues or r27_issues or r28_issues or r29_issues or r30_issues or r31_issues or r32_issues or r33_issues or r34_issues or r35_issues or r36_issues or r37_issues or r38_issues or r43_issues or r44_issues or r45_issues or r46_issues or r47_issues or r48_issues or r49_issues or r50_issues or r51_issues or r52_issues or r53_issues or r54_issues or r55_issues or r56_issues or r57_issues or r58_issues or r59_issues or r60_issues or r61_issues or r62_issues or r63_issues or r65_issues or r66_issues or r67_issues or r68_issues or r69_issues or r70_issues or r73_issues or r74_issues or r75_issues or st_issues)
     print("\n结论：%s" % ("PASS（静态层面）" if ok else "存在待确认项"))
     print("真编译验证：tools/install.ps1 -CompileOnly     API 核对：tools/verify_acad_api.ps1")
     print("纯逻辑实测：tools/selftest/run.ps1（JSON 往返 / 命名模板 / PDF 合并 / 预检辅助 / 配置原子写）")

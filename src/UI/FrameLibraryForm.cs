@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -22,6 +22,7 @@ namespace MPlot
     public sealed class FrameLibraryForm : Form
     {
         private FrameLibrary _lib;
+        private bool _cancelClicked;
         private readonly TabControl _tabs = new TabControl { Dock = DockStyle.Fill, Font = Ui.Font9 };
         private readonly DataGridView _grid = new DataGridView();
         private readonly TextBox _project = Ui.T("", 220);
@@ -59,7 +60,16 @@ namespace MPlot
             Controls.Add(top);
             BuildButtons();
             FillGrid();
-            FormClosing += delegate { try { SheetOrderOverlay.Clear(); } catch { } };
+            FormClosing += delegate
+            {
+                try { SheetOrderOverlay.Clear(); } catch { }
+                // ★ v4.0.22：点窗口 X 关闭时也把表格里改过的内容落盘；只有明确点「取消」才放弃。
+                //   旧实现 X 关闭直接丢修改（录入锚点是点开子弹窗保存的，表格里的改动全没了）。
+                if (!_cancelClicked)
+                {
+                    try { SaveAll(); } catch (Exception ex) { Logger.Warn("关窗自动保存图框库失败：" + ex.Message); }
+                }
+            };
         }
 
         // ================================================================ 表格
@@ -350,7 +360,7 @@ namespace MPlot
             left.Controls.Add(Ui.B("导出设置", delegate { Export(); }, 95));
             left.Controls.Add(Ui.B("导入设置", delegate { Import(); }, 95));
             left.Controls.Add(Ui.B("确定", delegate { Ok(); }, 85));
-            left.Controls.Add(Ui.B("取消", delegate { Close(); }, 85));
+            left.Controls.Add(Ui.B("取消", delegate { _cancelClicked = true; Close(); }, 85));
 
             FlowLayoutPanel right = new FlowLayoutPanel
             { FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Right, Width = 520, AutoSize = false };
@@ -440,9 +450,43 @@ namespace MPlot
                 {
                     if (f.ShowDialog() != DialogResult.OK || f.Result == null) return;
                     FrameEntry e = f.Result;
-                    e.Seq = _lib.Frames.Count + 1;
-                    _lib.Frames.Add(e);
+                    // ★ v4.0.22：同名块重复录入不再默默追加成第二条。
+                    //   旧实现直接 Add：图框库里出现两条同名条目，扫描/写入只认第一条（旧条目），
+                    //   新录入并定位的图号/图名锚点根本不生效——表现为「录入了但批打没读取」。
+                    FrameEntry same = _lib.Frames.FirstOrDefault(x => !x.Deleted
+                        && string.Equals((x.BlockName ?? "").Trim(), (e.BlockName ?? "").Trim(),
+                                         StringComparison.OrdinalIgnoreCase));
+                    if (same != null)
+                    {
+                        DialogResult r = MessageBox.Show(
+                            "图框库里已经有同名图框：「" + (same.BlockName ?? "").Trim() + "」。\r\n\r\n"
+                            + "是 = 用这次录入的配置覆盖原条目（推荐；保留序号，旧的图号/图名锚点被替换）\r\n"
+                            + "否 = 仍作为新条目追加（重复条目可能导致批打只认其中一条）",
+                            "K-批量打印 · 同名图框", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        if (r == DialogResult.Yes)
+                        {
+                            e.Seq = same.Seq;
+                            int idx = _lib.Frames.IndexOf(same);
+                            _lib.Frames[idx] = e;
+                        }
+                        else
+                        {
+                            e.Seq = _lib.Frames.Count + 1;
+                            _lib.Frames.Add(e);
+                        }
+                    }
+                    else
+                    {
+                        e.Seq = _lib.Frames.Count + 1;
+                        _lib.Frames.Add(e);
+                    }
+                    _lib.Renumber();
                     FillGrid();
+                    // ★ v4.0.22：录入完立即落盘。旧实现只在点「确定 / 开始批打 / 生成目录」时才 SaveAll，
+                    //   用户录完直接关窗（X）或点「取消」再去菜单点「批打 PDF」，新条目根本没存进 frames.json，
+                    //   批打自然读不到刚录入的图框。
+                    try { _lib.Save(); }
+                    catch (Exception ex) { Ui.Warn("图框库保存失败：" + ex.Message); }
                 }
             }
             finally

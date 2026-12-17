@@ -11,8 +11,10 @@ namespace MPlot
     /// 零第三方依赖的 PDF 合并器 —— 让「开箱即用」不依赖 Ghostscript / NuGet。
     ///
     /// 适用范围：AutoCAD「DWG To PDF.pc3」以及绝大多数虚拟打印机输出的单页 PDF，
-    /// 即：经典 xref 表 + 未加密 + 无对象流 + 对象代为 0 + 无增量更新。
-    /// 遇到不认识的结构（xref stream / ObjStm / 加密 / 前次版本链）会**明确报错**，
+    /// 即：经典 xref 表 + 未加密 + 无对象流 + 对象代为 0。
+    /// ★ 第二轮起支持经典 /Prev 增量更新链（v4.0.6 页面裁剪产物就是这种），沿链收集对象偏移、
+    ///   新版本优先；但 xref stream / ObjStm / 加密仍是明确报错交给 Ghostscript。
+    /// 遇到不认识的结构会**明确报错**，
     /// 由 PdfMerger 自动切到 Ghostscript，绝不输出一个看起来成功其实损坏的合集。
     ///
     /// 做法：把每个源文件的对象整体复制并重新编号，重写字典里的间接引用，
@@ -333,54 +335,74 @@ namespace MPlot
                     if (!long.TryParse(om.Groups[1].Value, out xrefOff) || xrefOff <= 0 || xrefOff >= text.Length)
                     { error = "startxref 偏移越界"; return false; }
 
-                    int p = (int)xrefOff;
-                    if (!Starts(text, p, "xref"))
-                    { error = "使用交叉引用流（PDF 1.5+ 对象流），请用 Ghostscript 通道"; return false; }
-
-                    // ---- xref 表 ----
-                    p += 4;
-                    int guard = 0;
-                    while (p < text.Length && guard++ < 100000)
+                    // ★ 第二轮 P0-4（v4.0.6 引入回归的根治）：沿 /Prev 增量更新链读所有 xref 段。
+                    //   v4.0.6 的 PdfPageFitter 用增量更新把跳级纸张的页面框裁回标称幅面，
+                    //   产物合法但含 /Prev；旧版合并器见 /Prev 就拒绝，导致「加长幅面 + 合并
+                    //   + 未装 GS」必失败。按 PDF 规范：链首是最新版本，对象以先遇到的偏移为准；
+                    //   Root 取链首最新 trailer。加密 / XRefStm / 对象流仍按原样拒绝。
+                    int curXref = (int)xrefOff;
+                    int chainDepth = 0;
+                    HashSet<int> seenXref = new HashSet<int>();
+                    bool firstSeg = true;
+                    while (curXref > 0 && curXref < text.Length && chainDepth++ < 32)
                     {
-                        string line = ReadLine(text, ref p);
-                        if (line.TrimStart().StartsWith("trailer")) break;
-                        Match sm = Regex.Match(line, @"^\s*(\d+)\s+(\d+)\s*$");
-                        if (!sm.Success) continue;
-                        int start = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture);
-                        int count = int.Parse(sm.Groups[2].Value, CultureInfo.InvariantCulture);
-                        if (count < 0 || count > text.Length) { error = "xref 段计数异常"; return false; }
-                        for (int i = 0; i < count; i++)
+                        if (!seenXref.Add(curXref)) break;   // 防 /Prev 成环
+                        int p = curXref;
+                        if (!Starts(text, p, "xref"))
                         {
-                            string e = ReadLine(text, ref p);
-                            Match em = Regex.Match(e, @"^\s*(\d+)\s+(\d+)\s+([nf])");
-                            if (!em.Success) { error = "xref 条目格式异常"; return false; }
-                            int num = start + i;
-                            if (num > d.MaxObjNum) d.MaxObjNum = num;
-                            if (em.Groups[3].Value == "n")
-                                d.Offsets[num] = long.Parse(em.Groups[1].Value, CultureInfo.InvariantCulture);
+                            if (firstSeg) { error = "使用交叉引用流（PDF 1.5+ 对象流），请用 Ghostscript 通道"; return false; }
+                            break;
                         }
-                    }
+                        firstSeg = false;
+                        p += 4;
+                        int guard = 0;
+                        while (p < text.Length && guard++ < 100000)
+                        {
+                            string line = ReadLine(text, ref p);
+                            if (line.TrimStart().StartsWith("trailer")) break;
+                            Match sm = Regex.Match(line, @"^\s*(\d+)\s+(\d+)\s*$");
+                            if (!sm.Success) continue;
+                            int start = int.Parse(sm.Groups[1].Value, CultureInfo.InvariantCulture);
+                            int count = int.Parse(sm.Groups[2].Value, CultureInfo.InvariantCulture);
+                            if (count < 0 || count > text.Length) { error = "xref 段计数异常"; return false; }
+                            for (int i = 0; i < count; i++)
+                            {
+                                string e = ReadLine(text, ref p);
+                                Match em = Regex.Match(e, @"^\s*(\d+)\s+(\d+)\s+([nf])");
+                                if (!em.Success) { error = "xref 条目格式异常"; return false; }
+                                int num = start + i;
+                                if (num > d.MaxObjNum) d.MaxObjNum = num;
+                                // 新版本（链首）优先：同一对象号只记第一次遇到的偏移。
+                                if (em.Groups[3].Value == "n" && !d.Offsets.ContainsKey(num))
+                                    d.Offsets[num] = long.Parse(em.Groups[1].Value, CultureInfo.InvariantCulture);
+                            }
+                        }
 
-                    // ---- trailer ----
-                    int tEnd = text.IndexOf("startxref", p, StringComparison.Ordinal);
-                    if (tEnd < 0) tEnd = Math.Min(text.Length, p + 4096);
-                    string trailer = text.Substring(p, tEnd - p);
-                    // ★ 2026-12-12 第三轮：报错补上可执行出路。
-                    //   旧版只回「PDF 已加密」四个字，用户不知道该干什么，只会以为插件坏了。
-                    if (Regex.IsMatch(trailer, @"/Encrypt\b"))
-                    {
-                        error = "PDF 已加密（含 /Encrypt 字典），内置合并不解密。"
-                              + "两条出路：① CAD 打印设置里关掉「加密 PDF」重新导出；"
-                              + "② 改用 Ghostscript 合并通道（它能解密后合并）；"
-                              + "③ 若文件是被加密软件（IP-Guard / 亿赛通 / 天锐绿盾）实时加密的，"
-                              + "请把输出目录加入加密软件白名单";
-                        return false;
+                        // ---- trailer（加密 / XRefStm 每段都查；Root 取链首最新段） ----
+                        int tEnd = text.IndexOf("startxref", p, StringComparison.Ordinal);
+                        if (tEnd < 0) tEnd = Math.Min(text.Length, p + 4096);
+                        string trailer = text.Substring(p, tEnd - p);
+                        if (Regex.IsMatch(trailer, @"/Encrypt\b"))
+                        {
+                            error = "PDF 已加密（含 /Encrypt 字典），内置合并不解密。"
+                                  + "两条出路：① CAD 打印设置里关掉「加密 PDF」重新导出；"
+                                  + "② 改用 Ghostscript 合并通道（它能解密后合并）；"
+                                  + "③ 若文件是被加密软件（IP-Guard / 亿赛通 / 天锐绿盾）实时加密的，"
+                                  + "请把输出目录加入加密软件白名单";
+                            return false;
+                        }
+                        if (Regex.IsMatch(trailer, @"/XRefStm\b")) { error = "PDF 含混合 xref 流"; return false; }
+                        Match rm = RootRx.Match(trailer);
+                        if (rm.Success && d.RootNum <= 0)
+                            d.RootNum = int.Parse(rm.Groups[1].Value, CultureInfo.InvariantCulture);
+
+                        Match pm = Regex.Match(trailer, @"/Prev\s+(\d+)");
+                        int prev;
+                        if (!pm.Success || !int.TryParse(pm.Groups[1].Value, NumberStyles.Integer,
+                                CultureInfo.InvariantCulture, out prev) || prev <= 0) break;
+                        curXref = prev;
                     }
-                    if (Regex.IsMatch(trailer, @"/Prev\b")) { error = "PDF 含增量更新，请用 Ghostscript 通道"; return false; }
-                    if (Regex.IsMatch(trailer, @"/XRefStm\b")) { error = "PDF 含混合 xref 流"; return false; }
-                    Match rm = RootRx.Match(trailer);
-                    if (!rm.Success) { error = "trailer 缺少 /Root"; return false; }
-                    d.RootNum = int.Parse(rm.Groups[1].Value, CultureInfo.InvariantCulture);
+                    if (d.RootNum <= 0) { error = "trailer 缺少 /Root"; return false; }
 
                     // ---- 逐个对象取字典 / 流 ----
                     foreach (KeyValuePair<int, long> kv in d.Offsets)

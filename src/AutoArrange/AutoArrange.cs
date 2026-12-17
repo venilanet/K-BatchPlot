@@ -942,66 +942,68 @@ namespace MPlot.AutoArrange
                     (!string.Equals(x.DrawNo, x.OriginalDrawNo, StringComparison.Ordinal)
                      || !string.Equals(x.Title, x.OriginalTitle, StringComparison.Ordinal))).ToList();
                 if (selected.Count == 0) { MessageBox.Show(this, "选中行中没有已勾选且发生变化的图框。", "自动编排"); return; }
-                // ★ v3.6.7：按「实际改了哪个字段」分别校验。
-                //   旧逻辑无条件要求图号非空 + 图号 TAG 存在，导致纯改图名被图号空拦死；
-                //   反过来图名 TAG 缺失也不该拦住纯改图号。两者互不牵连。
-                string missing = "";
-                foreach (ArrangeRecord r in selected)
+                // ★ v4.0.13：写入链路改用共享 FrameAttrWriter（与批打清单「写入图框」同一套校验/回读/单事务逻辑）。
+                //   全部记录都传入参与查重，只有选中且勾选写入的行 Eligible=true；blockOnInvalid=true 保持旧行为整批阻断。
+                List<FrameAttrEdit> edits = new List<FrameAttrEdit>();
+                HashSet<string> selectedSet = new HashSet<string>(selected.Select(x => x.Handle), StringComparer.OrdinalIgnoreCase);
+                foreach (ArrangeRecord r in _records)
                 {
-                    bool noChanged = !string.Equals(r.DrawNo, r.OriginalDrawNo, StringComparison.Ordinal);
-                    bool titleChanged = !string.Equals(r.Title, r.OriginalTitle, StringComparison.Ordinal);
-                    if (!noChanged && !titleChanged) continue;
-                    if (noChanged && string.IsNullOrWhiteSpace(r.DrawNo))
-                    { missing = "图框 " + r.Handle + " 的图号为空，不能写入图号。"; break; }
-                    if (noChanged && string.IsNullOrWhiteSpace(r.NumberTag))
-                    { missing = "图框 " + r.Handle + " 缺少图号 TAG，不能写入图号。"; break; }
-                    if (titleChanged && string.IsNullOrWhiteSpace(r.TitleTag))
-                    { missing = "图框 " + r.Handle + " 缺少图名 TAG，不能写入图名。"; break; }
-                    if (titleChanged && string.IsNullOrWhiteSpace(r.Title))
-                    { missing = "图框 " + r.Handle + " 的图名为空，不能写入图名。"; break; }
+                    FrameAttrEdit ed = new FrameAttrEdit();
+                    ed.Key = r.Handle;
+                    ed.Label = "图框 " + r.Handle;
+                    ed.BlockId = r.Sheet == null ? ObjectId.Null : r.Sheet.BlockId;
+                    ed.NumberTag = r.NumberTag;
+                    ed.TitleTag = r.TitleTag;
+                    ed.OldDrawNo = r.OriginalDrawNo;
+                    ed.OldTitle = r.OriginalTitle;
+                    ed.NewDrawNo = r.DrawNo;
+                    ed.NewTitle = r.Title;
+                    ed.Eligible = selectedSet.Contains(r.Handle) && r.IncludeWrite;
+                    edits.Add(ed);
                 }
-                if (!string.IsNullOrEmpty(missing)) { MessageBox.Show(this, missing + "已阻断整批写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-                HashSet<string> editedHandles = new HashSet<string>(selected.Select(x => x.Handle), StringComparer.OrdinalIgnoreCase);
-                IEnumerable<string> resultingNumbers = _records.Select(x => editedHandles.Contains(x.Handle) ? (x.DrawNo ?? "").Trim() : (x.OriginalDrawNo ?? "").Trim())
-                    .Where(x => !string.IsNullOrWhiteSpace(x));
-                string duplicate = resultingNumbers.GroupBy(x => x, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) == null ? "" : "整份扫描结果中存在重复图号。";
-                if (!string.IsNullOrEmpty(duplicate)) { MessageBox.Show(this, duplicate + "已阻断整批写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                FrameAttrPlan plan = FrameAttrWriter.BuildPlan(_owner.Database, edits, true);
+                if (plan.Blocked)
+                {
+                    MessageBox.Show(this, plan.BlockingMessage + "已阻断整批写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (plan.HasDuplicate)
+                {
+                    MessageBox.Show(this, plan.DuplicateMessage + "\r\n已阻断整批写入。", "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (plan.Writes.Count == 0) { MessageBox.Show(this, "选中行中没有已勾选且发生变化的图框。", "自动编排"); return; }
                 DialogResult confirm = MessageBox.Show(this,
-                    "将写入 " + selected.Count + " 个图框的图号/图名属性。\r\n写入前会保存快照；确认继续？",
+                    "将写入 " + plan.Writes.Count + " 个图框的图号/图名属性。\r\n写入前会保存快照；确认继续？",
                     "自动编排 · 二次确认", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (confirm != DialogResult.Yes) return;
 
                 string snapshot = WriteSnapshot(selected);
-                using (_owner.LockDocument())
-                using (Transaction tr = _owner.Database.TransactionManager.StartTransaction())
+                FrameAttrWriteResult wr = FrameAttrWriter.Commit(_owner, plan);
+                if (!wr.Committed)
                 {
-                    foreach (ArrangeRecord r in selected)
-                    {
-                        bool noChanged = !string.Equals(r.DrawNo, r.OriginalDrawNo, StringComparison.Ordinal);
-                        bool titleChanged = !string.Equals(r.Title, r.OriginalTitle, StringComparison.Ordinal);
-                        BlockReference br = tr.GetObject(r.Sheet.BlockId, OpenMode.ForWrite) as BlockReference;
-                        if (br == null || br.IsErased) throw new InvalidOperationException("图框已失效：" + r.Handle);
-                        // 只写真正改过的字段：纯图名修改绝不碰图号属性，反之亦然。
-                        if (noChanged)
-                        {
-                            AttributeReference number = FindAttribute(br, tr, r.NumberTag);
-                            if (number == null) throw new InvalidOperationException("图框 " + r.Handle + " 缺少图号属性 TAG：" + r.NumberTag);
-                            number.TextString = (r.DrawNo ?? "").Trim();
-                        }
-                        if (titleChanged)
-                        {
-                            AttributeReference title = FindAttribute(br, tr, r.TitleTag);
-                            if (title == null) throw new InvalidOperationException("图框 " + r.Handle + " 缺少图名属性 TAG：" + r.TitleTag);
-                            title.TextString = (r.Title ?? "").Trim();
-                        }
-                    }
-                    tr.Commit();
-                    commitCompleted = true;
+                    MessageBox.Show(this, "写入失败，整批未提交：" + wr.Message + "\r\n自动编排日志已单独记录。",
+                        "自动编排", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
                 }
-                foreach (ArrangeRecord r in selected) { r.OriginalDrawNo = (r.DrawNo ?? "").Trim(); r.OriginalTitle = (r.Title ?? "").Trim(); }
+                Dictionary<string, FrameAttrEdit> byKey = new Dictionary<string, FrameAttrEdit>(StringComparer.OrdinalIgnoreCase);
+                foreach (FrameAttrEdit w in wr.WrittenRows) byKey[w.Key] = w;
+                foreach (ArrangeRecord r in selected)
+                {
+                    FrameAttrEdit w;
+                    if (byKey.TryGetValue(r.Handle, out w))
+                    {
+                        r.DrawNo = w.NewDrawNo ?? "";
+                        r.Title = w.NewTitle ?? "";
+                        r.OriginalDrawNo = r.DrawNo;
+                        r.OriginalTitle = r.Title;
+                    }
+                }
                 RefreshGrid();
-                _status.Text = "写入完成：" + selected.Count + " 个图框；快照：" + Path.GetFileName(snapshot);
-                AutoArrangeLog.Info("写入完成，图框数=" + selected.Count + "，快照=" + snapshot);
+                _status.Text = "写入完成：" + wr.Written + " 个图框；快照：" + Path.GetFileName(snapshot);
+                AutoArrangeLog.Info("写入完成，图框数=" + wr.Written + "，快照=" + snapshot);
+                // ★ v4.0.13：批打清单若还开着（同一张图），提示清单数据可能过期
+                try { Commands.NotifyExternalFrameWrite(_owner); } catch { }
             }
             catch (System.Exception ex)
             {

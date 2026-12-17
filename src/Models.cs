@@ -20,6 +20,11 @@ namespace MPlot
     public enum AttrReadMode { DisplayText, RawAttribute }
     /// <summary>颜色输出快捷预设；选 Custom 时完全以 CTB 下拉为准。</summary>
     public enum ColorMode { Custom, Color, Monochrome, Grayscale }
+    /// <summary>
+    /// 导出 PDF 后自动打开策略。v4.0.15：按真机反馈彻底取消「每张打开」入口，
+    /// 默认不打开；仅保留可选的「整批结束打开一次」。老配置一律迁移到「不打开」。
+    /// </summary>
+    public enum OpenPdfMode { None, EverySheet, AfterBatch }   // EverySheet 仅兼容旧配置反序列化；界面与执行链路已移除
     /// <summary>批量导出里一张图纸的独立状态（重试/结果窗口/清单状态列共用）。</summary>
     public enum SheetStatus { Pending, Exporting, Success, Failed, Skipped }
     /// <summary>一张图纸状态的中文显示（清单、结果窗口共用）。</summary>
@@ -44,7 +49,9 @@ namespace MPlot
     public enum PreflightIssueKind
     {
         EmptyFileName, IllegalFileName, ReservedFileName, DuplicateFileName, DuplicateDrawNo,
-        InvalidWindow, InvalidSize, InvalidPaper, InvalidScale, OutputDirNotWritable, FileExists
+        InvalidWindow, InvalidSize, InvalidPaper, InvalidScale, OutputDirNotWritable, FileExists,
+        DiskSpaceLow,  // 第二轮审核 P1-5：输出盘剩余空间不足以容纳本批 PDF
+        ScaleUnverified // ★ v4.0.11：默认 1:100 兜底但短边校验未过，比例待手动校准（Warning）
     }
     /// <summary>导出前检查发现的一项问题：行号（从 0 计）+ 图号 + 原因；可修复的标 AutoFixable。</summary>
     public sealed class PreflightIssue
@@ -126,11 +133,29 @@ namespace MPlot
     {
         public static readonly string[] Names = {
             "A0", "A1", "A2", "A3", "A4",
-            "A0+1/4", "A0+1/2", "A1+1/4", "A1+1/2", "A1+3/4", "A2+1/4", "A2+1/2", "A2+3/4", "A3+1/2", "A3+3/4",
+            "A0+1/8", "A0+1/4", "A0+3/8", "A0+1/2", "A0+5/8", "A0+3/4", "A0+7/8", "A0+1",
+            "A1+1/4", "A1+1/2", "A1+3/4", "A1+1",
+            "A2+1/4", "A2+1/2", "A2+3/4", "A2+1",
+            "A3+1/4", "A3+1/2", "A3+3/4", "A3+1",
             "自定义"
         };
 
-        /// <summary>按名称返回 宽×高（mm，横向）。A1+1/4 = 841+594/4 → 989.5×594。</summary>
+        /// <summary>幅面名匹配容差：相对误差和 &lt; 2% 或单边偏差 ≤ 3mm（v4.0.12 回调）。
+        /// v4.0.12 按 MSteel 口径改用「长边分数加长」后，相邻档长边差 12.5%~25%，
+        /// 但任意非标加长（如 925×420）离邻近档可能只有 3%~4%，4% 容差会把它误吸附成标准档
+        /// （925 被认成 A2+1/2 891），导致尺寸与比例都错。2%/3mm 既容得下外框绘制误差，
+        /// 也不会把非标尺寸误认成预设档。</summary>
+        public const double MatchRelTol = 0.02;
+        public const double MatchAbsTolMm = 3.0;
+
+        /// <summary>
+        /// ★ v4.0.12：加长口径改为 MSteel/M_PDF.pmp 拆解实测的「长边分数加长」：
+        ///   长边 = 基档长边 × (1 + 分数) 四舍五入到整 mm，短边保持基档短边。
+        ///   例：A2+1/4 = 594×1.25 = 743×420（旧口径按短边加 105 得 699×420，与图纸/对方介质表差 44mm，
+        ///   这正是 A1/A2 加长图框认不出、被当标准档把比例放大成 1:125/1:150 的根因）。
+        ///   分档：A0 八档（1/8 步进）、A1/A2/A3 四档（1/4 步进）；A3 加长是对照同口径补的。
+        ///   介质尺寸（PMP）在标称基础上宽高各 +2mm，见 PdfMediaTable。
+        /// </summary>
         public static PaperSpec Get(string name)
         {
             double w, h;
@@ -141,20 +166,55 @@ namespace MPlot
                 case "A2": w = 594; h = 420; break;
                 case "A3": w = 420; h = 297; break;
                 case "A4": w = 297; h = 210; break;
-                case "A0+1/4": w = 1189 + 841.0 / 4; h = 841; break;
-                case "A0+1/2": w = 1189 + 841.0 / 2; h = 841; break;
-                case "A1+1/4": w = 841 + 594.0 / 4; h = 594; break;
-                case "A1+1/2": w = 841 + 594.0 / 2; h = 594; break;
-                case "A1+3/4": w = 841 + 594.0 * 3 / 4; h = 594; break;
-                case "A2+1/4": w = 594 + 420.0 / 4; h = 420; break;
-                case "A2+1/2": w = 594 + 420.0 / 2; h = 420; break;
-                case "A2+3/4": w = 594 + 420.0 * 3 / 4; h = 420; break;
-                case "A3+1/2": w = 420 + 297.0 / 2; h = 297; break;
-                case "A3+3/4": w = 420 + 297.0 * 3 / 4; h = 297; break;
                 case "自定义": w = 841; h = 594; break;
-                default: w = 841; h = 594; name = "A1"; break;
+                default:
+                    if (TryParseExtendedName(name, out w, out h)) break;
+                    w = 841; h = 594; name = "A1"; break;
             }
             return new PaperSpec { Preset = name, WidthMm = w, HeightMm = h, IsCustom = name == "自定义" };
+        }
+
+        /// <summary>解析「A0+1/8」「A2+1/4」这类长边分数加长名 → 标称宽×高（横向）。</summary>
+        public static bool TryParseExtendedName(string name, out double w, out double h)
+        {
+            w = 0; h = 0;
+            if (string.IsNullOrEmpty(name)) return false;
+            int plus = name.IndexOf('+');
+            if (plus <= 0 || plus + 1 >= name.Length) return false;
+            string baseName = name.Substring(0, plus).Trim().ToUpperInvariant();
+            PaperSpec bs;
+            if (baseName == "A0") bs = new PaperSpec { Preset = "A0", WidthMm = 1189, HeightMm = 841 };
+            else if (baseName == "A1") bs = new PaperSpec { Preset = "A1", WidthMm = 841, HeightMm = 594 };
+            else if (baseName == "A2") bs = new PaperSpec { Preset = "A2", WidthMm = 594, HeightMm = 420 };
+            else if (baseName == "A3") bs = new PaperSpec { Preset = "A3", WidthMm = 420, HeightMm = 297 };
+            else if (baseName == "A4") bs = new PaperSpec { Preset = "A4", WidthMm = 297, HeightMm = 210 };
+            else return false;
+            string frac = name.Substring(plus + 1).Trim();
+            string[] parts = frac.Split('/');
+            double k;
+            if (parts.Length == 1)
+            {
+                // 整数档（如 A0+1 / A2+1）
+                if (!double.TryParse(parts[0], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out k) || k <= 0) return false;
+            }
+            else
+            {
+                double num, den;
+                if (parts.Length != 2
+                    || !double.TryParse(parts[0], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out num)
+                    || !double.TryParse(parts[1], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out den)
+                    || num <= 0 || den <= 0) return false;
+                k = num / den;
+            }
+            double baseLong = Math.Max(bs.WidthMm, bs.HeightMm);
+            double baseShort = Math.Min(bs.WidthMm, bs.HeightMm);
+            double nl = Math.Round(baseLong * (1.0 + k), 0, MidpointRounding.AwayFromZero);
+            if (nl <= baseLong || baseShort <= 0) return false;
+            w = nl; h = baseShort;
+            return true;
         }
 
         /// <summary>解析清单纸张列里的显示文字回纸张定义：接受 "A1"、"自定义"、"自定义 880×640mm"、"A1+1/2"。</summary>
@@ -190,61 +250,113 @@ namespace MPlot
                 if (string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
                 { spec = Get(n); return true; }
             }
+            // v4.0.10：「A2加长 925×420」这类任意加长幅面的显示文字
+            if (name.Length > 2 && name.EndsWith("加长", StringComparison.Ordinal))
+            {
+                string bn = name.Substring(0, name.Length - 2);
+                foreach (string n in Names)
+                {
+                    if (!string.Equals(n, bn, StringComparison.OrdinalIgnoreCase)) continue;
+                    PaperSpec bs = Get(n);
+                    double gw = bs.WidthMm, gh = bs.HeightMm;
+                    string rest = t.Substring(name.Length).Trim().Replace("mm", "").Replace("MM", "").Trim();
+                    if (rest.Length > 0)
+                    {
+                        string[] wh = rest.Split(new char[] { '×', 'x', 'X' }, StringSplitOptions.RemoveEmptyEntries);
+                        double pw, ph;
+                        if (wh.Length == 2
+                            && double.TryParse(wh[0].Trim(), System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out pw)
+                            && double.TryParse(wh[1].Trim(), System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out ph)
+                            && pw > 0 && ph > 0)
+                        { gw = pw; gh = ph; }
+                    }
+                    spec = new PaperSpec { Preset = name, WidthMm = gw, HeightMm = gh, IsCustom = true };
+                    return true;
+                }
+            }
             return false;
         }
 
-        /// <summary>按尺寸反查最接近的预设名，给「框选图框」自动识别纸张用。</summary>
+        /// <summary>
+        /// v4.0.10：任意「加大/加长」幅面判据：短边接近某个标准档短边（±4%），
+        /// 长边不小于该档长边、且不超过短边的 2.2 倍（GB/T 14689 加长最大 +1 也只有约 1.6 倍）。
+        /// 用于图框库未录入的块：尺寸是任意加长的图框（不是 GB 1/4 整档）也不被静默丢出清单。
+        /// </summary>
+        public static bool IsExtendedLike(double widthMm, double heightMm, out string baseName)
+        {
+            baseName = "";
+            double lo = Math.Min(widthMm, heightMm), hi = Math.Max(widthMm, heightMm);
+            if (lo <= 0 || hi <= 0) return false;
+            if (hi < lo * 1.15) return false;   // 近似正方形不是加长幅面
+            // ★ v4.0.12：长边分数口径下 A2+1 / A1+1 / A0+1 长边约为短边的 2.83 倍
+            //   （1189/420、1682/594、2378/841），旧上限 2.5 会把最大档判成「不像加长」。
+            if (hi / lo > 3.0) return false;
+            foreach (string n in new[] { "A4", "A3", "A2", "A1", "A0" })
+            {
+                PaperSpec p = Get(n);
+                double bl = Math.Max(p.WidthMm, p.HeightMm), bs = Math.Min(p.WidthMm, p.HeightMm);
+                if (Math.Abs(lo - bs) / bs > 0.04) continue;
+                // 长边至少明显大于标准档长边（A0+1/8 为 1.125 倍，旧阈值 1.15 会漏掉最小加长档）
+                if (hi < bl * 1.09 || hi > bs * 3.0) continue;
+                baseName = n;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>按尺寸反查最接近的预设名，给「框选图框」自动识别纸张用。
+        /// v4.0.8：容差收紧到 2%（或单边≤3mm），对不上就返回「自定义 宽×高」，绝不强行吸附邻档。
+        /// 幅面名只是标签，真正出纸尺寸由 PrintSizing 按实测外框 ÷ 有效比例计算。</summary>
         public static PaperSpec Guess(double widthMm, double heightMm)
         {
             string best = "自定义";
-            double bestErr = double.MaxValue;
+            double bestRel = double.MaxValue;
             foreach (string n in Names)
             {
                 if (n == "自定义") continue;
                 PaperSpec p = Get(n);
-                double err = Math.Abs(p.WidthMm - widthMm) + Math.Abs(p.HeightMm - heightMm);
-                // 也允许旋转 90° 后匹配
-                double errR = Math.Abs(p.HeightMm - widthMm) + Math.Abs(p.WidthMm - heightMm);
-                if (Math.Min(err, errR) < bestErr) { bestErr = Math.Min(err, errR); best = n; }
+                double rel = RelErr(widthMm, heightMm, p);
+                if (rel < bestRel) { bestRel = rel; best = n; }
             }
-            // 吸附放宽到 10%：图框包围盒常比标称纸多几毫米（外框线、图签伸出），
-            // 6% 时 A1 实测 870×620 这类只大 3% 左右的也会掉进自定义；10% 仍远小于相邻幅面差距。
-            PaperSpec r = bestErr < Math.Max(widthMm, heightMm) * 0.10
+            return best != "自定义" && IsClose(Get(best), widthMm, heightMm)
                 ? Get(best)
                 : new PaperSpec { Preset = "自定义", WidthMm = widthMm, HeightMm = heightMm, IsCustom = true };
-            return r;
         }
 
         /// <summary>常见出图比例（1:2 … 1:1000）。同一图框在 CAD 里常以 1:100、1:150 插入，
         /// 实测尺寸是纸张 × 比例；只按实测尺寸查会掉进自定义。按从小到大试，还原后命中标准幅面即认。</summary>
         private static readonly double[] ScaleDivisors = {
-            1, 2, 2.5, 4, 5, 10, 20, 25, 30, 50, 60, 75, 100, 150, 200, 250, 500, 1000
+            1, 1.25, 2, 2.5, 4, 5, 10, 12.5, 20, 25, 30, 50, 60, 75, 100, 125, 150, 200, 250, 300, 500, 1000
         };
 
-        /// <summary>按插入比例还原后的尺寸反查纸张。sx/sy 是块参照的插入比例（X/Y）；
-        /// 旋转 90° 时 X/Y 对调，两种配对都试。先按真实插入比例还原（第零遍），
-        /// 对不上再全量比对全局最小相对误差。prefer 参数已废弃（库纸张不再优先，
-        // 否则库里记错的纸张会压过量出来的真实纸张），调用方传 "" 即可。
-        /// 猜不到标准幅面时返回自定义（调用方应保留库纸张，不要拿它覆盖）。</summary>
+        /// <summary>按插入比例还原后的尺寸反查纸张。</summary>
+        /// <para>v4.0.8（借鉴 MSteel「实测范围多大就生成多大的纸」）：</para>
+        /// <para>① 先用块参照真实插入比例 sx/sy 把模型实测尺寸还原成块定义纸面尺寸
+        ///    （widthMm / sx, heightMm / sy）；</para>
+        /// <para>② 还原尺寸在合理纸面范围（30~5000mm）内时，只做严格匹配（相对误差和&lt;2% 或
+        ///    单边≤3mm），对不上就直接返回「自定义 实测宽×高」——不再遍历比例去硬凑邻档；</para>
+        /// <para>③ 只有块定义本身就把比例画进去了（还原后仍 &gt;5000mm，如 1:100 画成 84100），
+        ///    才遍历常见比例还原后严格匹配；仍对不上就按还原尺寸给自定义。</para>
+        /// <para>prefer（库登记幅面）不再覆盖几何结果：幅面名仅作显示标签，不参与尺寸计算。</para>
         public static PaperSpec GuessScaled(double widthMm, double heightMm, double sx, double sy, string prefer)
         {
             if (sx <= 0 || double.IsNaN(sx) || double.IsInfinity(sx)) sx = 1;
             if (sy <= 0 || double.IsNaN(sy) || double.IsInfinity(sy)) sy = 1;
-            // 第零遍：先按块参照真实的插入比例还原（图上这张图框的真实纸张），
-            // 能对上标准幅面就直接认——库里记的纸张不能反过来覆盖图上的真实尺寸。
-            // 反例：A1 以 1:100 插入，实测 84100×59400，库里若记成 A3，旧的
-            // 库优先会试 divisor 2 拼出 A3（84000×59400 既是 A1×100 也是 A3×200），
-            // 纸张与比例全错（2026-11-19 真机反馈：真实 A1 1:100 显示成 A3 1:200）。
-            // 只有真实比例还原后对不上任何标准幅面（如比例 baked 进定义、sx=1），
-            // 才往下走全量比对（全局最小相对误差，不再库优先——库里记错的纸张
-            // 会压过量出来的真实纸张，模拟 13 个 case 已验：拿掉库优先后全对）。
-            string scaleFirst = MatchPreset(widthMm / sx, heightMm / sy);
-            if (scaleFirst == "") scaleFirst = MatchPreset(widthMm / sy, heightMm / sx);
-            if (scaleFirst != "") return Get(scaleFirst);
-            // 第二遍：全量找「相对误差最小」的（幅面，比例）组合。
-            // 不能按比例从小到大取第一个就中的——小比例下大一号纸也可能落在 10% 吸附带内
-            // （如 1:150 的 A1 在 1:100 下会误吸成 A0），必须比完全局误差。
-            string bestName = ""; double bestRel = double.MaxValue;
+            double rw = widthMm / sx, rh = heightMm / sy;
+            if (rw <= 0 || rh <= 0) return new PaperSpec { Preset = "自定义", WidthMm = widthMm, HeightMm = heightMm, IsCustom = true };
+
+            bool sane = rw >= 30 && rw <= 5000 && rh >= 30 && rh <= 5000;
+            if (sane)
+            {
+                string first = MatchPreset(rw, rh);
+                if (first != "") return Get(first);
+                return Guess(rw, rh);   // 对不上就是自定义 宽×高，不吸附邻档
+            }
+
+            // 块定义内含比例：按常见比例还原（两种配对都试，sx/sy 不等时交换）
+            string bestName = ""; double bestRel = double.MaxValue; double bestDen = 0;
             foreach (double d in ScaleDivisors)
             {
                 foreach (string n in Names)
@@ -254,14 +366,20 @@ namespace MPlot
                     double r1 = RelErr(widthMm / sx / d, heightMm / sy / d, p);
                     double r2 = RelErr(widthMm / sy / d, heightMm / sx / d, p);
                     double r = Math.Min(r1, r2);
-                    if (r < bestRel) { bestRel = r; bestName = n; }
+                    if (r < bestRel) { bestRel = r; bestName = n; bestDen = d; }
                 }
             }
-            if (bestName != "" && bestRel < 0.10) return Get(bestName);
-            return Guess(widthMm, heightMm);
+            if (bestName != "" && bestDen > 0)
+            {
+                PaperSpec bp = Get(bestName);
+                if (IsClose(bp, widthMm / sx / bestDen, heightMm / sy / bestDen)
+                    || IsClose(bp, widthMm / sy / bestDen, heightMm / sx / bestDen))
+                    return bp;
+            }
+            return Guess(widthMm / sx, heightMm / sy);
         }
 
-        /// <summary>按尺寸反查标准幅面名（相对误差之和 &lt; 10%，含 90° 旋转）；对不上返回 ""。</summary>
+        /// <summary>按尺寸反查标准幅面名：相对误差和 &lt; 2% 或单边偏差 ≤ 3mm（含 90° 旋转）；对不上返回 ""。</summary>
         private static string MatchPreset(double w, double h)
         {
             if (w <= 0 || h <= 0) return "";
@@ -271,9 +389,19 @@ namespace MPlot
                 if (n == "自定义") continue;
                 PaperSpec p = Get(n);
                 double r = RelErr(w, h, p);
-                if (r < bestRel) { bestRel = r; bestName = n; }
+                if (r < bestRel && IsClose(p, w, h)) { bestRel = r; bestName = n; }
             }
-            return bestRel < 0.10 ? bestName : "";
+            return bestName;
+        }
+
+        /// <summary>尺寸与预设严格吻合：相对误差和 &lt; 2%，或单边偏差均 ≤ 3mm（两个方向都试）。</summary>
+        public static bool IsClose(PaperSpec p, double w, double h)
+        {
+            if (p == null || p.IsCustom || w <= 0 || h <= 0) return false;
+            if (RelErr(w, h, p) < MatchRelTol) return true;
+            bool normal = Math.Abs(p.WidthMm - w) <= MatchAbsTolMm && Math.Abs(p.HeightMm - h) <= MatchAbsTolMm;
+            bool swapped = Math.Abs(p.HeightMm - w) <= MatchAbsTolMm && Math.Abs(p.WidthMm - h) <= MatchAbsTolMm;
+            return normal || swapped;
         }
 
         /// <summary>尺寸与预设的相对误差之和（双向都算，取小值；用于比例吸附的全局比较）。</summary>
@@ -285,15 +413,12 @@ namespace MPlot
             return Math.Min(e1, e2);
         }
 
-        /// <summary>尺寸是否与指定预设吻合（相对误差之和 &lt; 10%，含 90° 旋转；与 Guess 吸附同阈）。</summary>
+        /// <summary>尺寸是否与指定预设吻合（相对误差和 &lt; 2% 或单边 ≤3mm，含 90° 旋转）。</summary>
         private static bool MatchesPreset(double w, double h, string name)
         {
             if (w <= 0 || h <= 0) return false;
             PaperSpec p = Get(name);
-            if (p.IsCustom) return false;
-            double e1 = Math.Abs(p.WidthMm - w) / p.WidthMm + Math.Abs(p.HeightMm - h) / p.HeightMm;
-            double e2 = Math.Abs(p.HeightMm - w) / p.HeightMm + Math.Abs(p.WidthMm - h) / p.WidthMm;
-            return Math.Min(e1, e2) < 0.10;
+            return !p.IsCustom && IsClose(p, w, h);
         }
     }
 
@@ -650,6 +775,12 @@ namespace MPlot
         public MergeMode MergeMode { get; set; }
         public bool OverwriteExisting { get; set; }
         public bool KeepSinglePdfsAfterMerge { get; set; }
+        /// <summary>★ v4.0.10：导出 PDF 完成后自动打开输出文件夹（默认开）。</summary>
+        public bool OpenOutputFolder { get; set; }
+        /// <summary>v4.0.12 旧字段：保留只为兼容老配置；v4.0.15 起恒为 false，不再触发任何自动打开。</summary>
+        public bool OpenPdfAfterEach { get; set; }
+        /// <summary>★ v4.0.15：导出后打开 PDF 的策略（不打开 / 整批结束打开一次；「每张打开」已取消）。</summary>
+        public OpenPdfMode OpenPdfMode { get; set; }
 
         public bool CatalogCsv { get; set; }
         public string CatalogCsvName { get; set; }
@@ -657,6 +788,8 @@ namespace MPlot
         public double TableTextHeightMm { get; set; }
         public double TableColumnWidthsMm { get; set; }
         public bool TableAskForInsertPoint { get; set; }
+        /// <summary>★ v4.0.9：拾取式目录配置（字体/列定义/行高/边框开关）。旧配置没有此节时按默认值补齐。</summary>
+        public CatalogSettings Catalog { get; set; }
 
         public SortMode SortMode { get; set; }
         public bool SortDescending { get; set; }
@@ -726,11 +859,36 @@ namespace MPlot
                 Logger.Warn("配置读取失败，使用默认值：" + ex.Message);
             }
             MigrateConfig(c);
+            // ★ v4.0.9：目录配置校验/补齐。旧配置文件没有 Catalog 节 → 静默补默认（向后兼容）；
+            //   有 Catalog 节但列缺失/字段损坏 → Normalize 修复（不静默丢列）并留下提示，
+            //   由启动提示与目录设置窗展示，绝不无声无息回退。
+            LastCatalogWarning = "";
+            if (c.Catalog == null)
+            {
+                c.Catalog = CatalogSettings.CreateDefault();
+            }
+            else
+            {
+                string cw;
+                if (c.Catalog.Normalize(out cw) && !string.IsNullOrEmpty(cw))
+                {
+                    LastCatalogWarning = cw;
+                    Logger.Warn(cw);
+                    if (string.IsNullOrEmpty(LastLoadError)) LastLoadError = cw;
+                    else LastLoadError = LastLoadError + "\r\n" + cw;
+                }
+            }
             return c;
         }
 
         /// <summary>★ P0-3：最近一次 Load 失败的原因（供 UI 弹窗告知用户）；成功时为空串。</summary>
         public static string LastLoadError { get; private set; }
+
+        /// <summary>★ v4.0.9：目录配置损坏被修复/回退时的提示（供目录设置窗展示）；正常时为空串。</summary>
+        public static string LastCatalogWarning { get; private set; }
+
+        /// <summary>目录设置窗成功保存修复结果后清掉旧提示，避免下次打开还挂着「请检查」。</summary>
+        public static void ClearCatalogWarning() { LastCatalogWarning = ""; }
 
         /// <summary>
         /// ★ 第三批：把保存前的 JSON 灌回实例。设置窗落盘失败时用它回滚内存，
@@ -753,8 +911,12 @@ namespace MPlot
         {
             try
             {
-                if (c.ConfigVersion >= 3) return;   // 已是新版本，无需迁移
-                c.ConfigVersion = 3;
+                if (c == null || c.ConfigVersion >= 5) return;
+                // ★ v4.0.15：用户明确要求取消「每张打开 PDF」。不论旧配置是布尔开关还是 v4.0.14 的三档，
+                //   升级后一律落到「不打开」；需要核对时可手动改成「整批结束打开一次」。
+                c.OpenPdfMode = OpenPdfMode.None;
+                c.OpenPdfAfterEach = false;
+                c.ConfigVersion = 5;
                 try { c.Save(); } catch { }
             }
             catch { }
@@ -768,7 +930,8 @@ namespace MPlot
 
         private void SetDefaults()
         {
-            PlotDevice = "DWG To PDF.pc3";
+            // ★ v4.0.12：默认用自带的 K_PDF.pc3（KB_ 标准+加长介质表）；设备不可用时 ResolvePdfDevice 自动回退 DWG To PDF.pc3
+            PlotDevice = "K_PDF.pc3";
             StyleSheet = "monochrome.ctb";
             ColorMode = ColorMode.Custom;
             PlotWithPlotStyles = true;
@@ -781,7 +944,7 @@ namespace MPlot
             MmPerDrawingUnit = 0;   // 0 = 读 INSUNITS 自动推断
             RotateToBestFit = true;
             HideSystemPrinters = true;
-            ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 3
+            ConfigVersion = 0;            // 0 = 尚未迁移；Load() 里 MigrateConfig 会升到 5
             EnableAutoArrange = true;     // 新模块默认开：只多一个菜单项，不影响既有打印流程
 
             OutputDir = "";
@@ -791,6 +954,9 @@ namespace MPlot
             MergeMode = MergeMode.BuiltInFirst;
             OverwriteExisting = false;
             KeepSinglePdfsAfterMerge = true;
+            OpenOutputFolder = true;
+            OpenPdfAfterEach = false;          // 旧字段保留兼容；v4.0.15 起恒 false
+            OpenPdfMode = OpenPdfMode.None;      // v4.0.15：默认不自动打开 PDF（用户要求，最快）
 
             CatalogCsv = true;
             CatalogCsvName = "图纸目录.csv";
@@ -798,6 +964,7 @@ namespace MPlot
             TableTextHeightMm = 3.5;
             TableColumnWidthsMm = 40;
             TableAskForInsertPoint = true;
+            Catalog = CatalogSettings.CreateDefault();
 
             SortMode = SortMode.Priority;
             SortDescending = false;

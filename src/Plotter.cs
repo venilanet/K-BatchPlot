@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -50,6 +52,13 @@ namespace MPlot
         public bool MediaOversized { get; set; }
         /// <summary>选纸说明（跳级原因等），供结果窗提示。</summary>
         public string MediaNote { get; set; }
+        /// <summary>
+        /// ★ v4.0.6：图框标称纸张尺寸（mm）。PC3 没有加长幅面时会跳级到更大的纸
+        /// （A2+1/4 699×420 → B2 707×500），PDF 页面因此多出白边。
+        /// PDF 落盘后按这两个值把页面框居中裁回标称幅面；0 = 不裁剪。
+        /// </summary>
+        public double NominalPaperWMm { get; set; }
+        public double NominalPaperHMm { get; set; }
         public double OriginX { get; set; }
         public double OriginY { get; set; }
         public bool PlotToFile { get; set; }
@@ -74,6 +83,209 @@ namespace MPlot
     /// </summary>
     public static class Plotter
     {
+        /// <summary>v4.0.14：一张 PDF 只整文件扫描一次；页数、MediaBox、头尾标记共用结果。
+        /// 真机「打 PDF 很卡」的主要代码侧原因：校验幅面、页数、裁剪判断各读一遍整份 PDF，
+        /// A0 矢量图动辄几十 MB，逐张重复解析会明显拖慢整批。</summary>
+        private sealed class PdfScanInfo
+        {
+            public bool HasHeader;
+            public bool HasEof;
+            public int PageCount;
+            public double[] MediaBox;
+        }
+        private static readonly Dictionary<string, PdfScanInfo> _pdfScanCache =
+            new Dictionary<string, PdfScanInfo>(StringComparer.OrdinalIgnoreCase);
+
+        private static PdfScanInfo ScanPdfFile(string path)
+        {
+            string key = "";
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                key = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+                PdfScanInfo cached;
+                if (_pdfScanCache.TryGetValue(key, out cached)) return cached;
+            }
+            catch { key = path; }
+            PdfScanInfo info = new PdfScanInfo();
+            try
+            {
+                Encoding latin1 = Encoding.GetEncoding(28591);
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long len = fs.Length;
+                    // ① 文件头：只读前 16 字节，不再把整份 PDF 读成字符串（A0 矢量图可达几十 MB）。
+                    int headLen = (int)Math.Min(16, len);
+                    byte[] head = new byte[headLen];
+                    if (headLen > 0) fs.Read(head, 0, headLen);
+                    string headText = latin1.GetString(head, 0, headLen);
+                    info.HasHeader = headLen >= 5 && string.CompareOrdinal(headText, 0, "%PDF-", 0, 5) == 0;
+
+                    // ② 文件尾：只读末尾 2KB 查 %%EOF。
+                    long tailLen = Math.Min(2048, len);
+                    if (tailLen > 0)
+                    {
+                        byte[] tail = new byte[tailLen];
+                        fs.Seek(len - tailLen, SeekOrigin.Begin);
+                        fs.Read(tail, 0, (int)tailLen);
+                        info.HasEof = latin1.GetString(tail).IndexOf("%%EOF", StringComparison.Ordinal) >= 0;
+                    }
+
+                    // ③ 分块扫 Page / MediaBox：64KB 一块 + 512 字节重叠，跨块 token 不丢。
+                    fs.Seek(0, SeekOrigin.Begin);
+                    const int Chunk = 65536;
+                    const int Overlap = 512;
+                    byte[] buf = new byte[Chunk + Overlap];
+                    string carry = "";
+                    HashSet<int> ids = new HashSet<int>();
+                    int currentObj = -1;
+                    int n;
+                    while ((n = fs.Read(buf, 0, Chunk)) > 0)
+                    {
+                        string work = carry + latin1.GetString(buf, 0, n);
+                        int take = work.Length - Overlap;
+                        if (take <= 0) { carry = work; continue; }
+                        ScanPdfChunk(work.Substring(0, take), ids, ref currentObj, info);
+                        carry = work.Substring(take);
+                    }
+                    if (carry.Length > 0) ScanPdfChunk(carry, ids, ref currentObj, info);
+                    info.PageCount = ids.Count;   // 同一对象被增量更新重写仍只算 1 页
+                }
+            }
+            catch (Exception ex) { Logger.Verbose("PDF 分块扫描跳过：" + ex.Message); }
+            if (!string.IsNullOrEmpty(key))
+            {
+                if (_pdfScanCache.Count > 12) _pdfScanCache.Clear();
+                _pdfScanCache[key] = info;
+            }
+            return info;
+        }
+
+        /// <summary>在一段 PDF 文本里按出现顺序识别对象 / Page / MediaBox；跨块状态由 currentObj 传入。</summary>
+        private static void ScanPdfChunk(string s, HashSet<int> ids, ref int currentObj, PdfScanInfo info)
+        {
+            int i = 0;
+            while (i < s.Length)
+            {
+                int pObj = s.IndexOf(" obj", i, StringComparison.Ordinal);
+                int pEnd = s.IndexOf("endobj", i, StringComparison.Ordinal);
+                int pType = s.IndexOf("/Type", i, StringComparison.Ordinal);
+                int pBox = s.IndexOf("/MediaBox", i, StringComparison.Ordinal);
+                int p = -1;
+                int which = -1;
+                if (pObj >= 0) { p = pObj; which = 0; }
+                if (pEnd >= 0 && (p < 0 || pEnd < p)) { p = pEnd; which = 1; }
+                if (pType >= 0 && (p < 0 || pType < p)) { p = pType; which = 2; }
+                if (pBox >= 0 && (p < 0 || pBox < p)) { p = pBox; which = 3; }
+                if (p < 0 || which < 0) break;
+
+                if (which == 0)
+                {
+                    // 从 "N G obj" 往前解析对象号
+                    int k = p - 1;
+                    while (k >= 0 && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r' || s[k] == '\n')) k--;
+                    int gEnd = k;
+                    while (k >= 0 && char.IsDigit(s[k])) k--;
+                    if (k != gEnd)
+                    {
+                        while (k >= 0 && (s[k] == ' ' || s[k] == '\t')) k--;
+                        int nEnd = k;
+                        while (k >= 0 && char.IsDigit(s[k])) k--;
+                        int num;
+                        if (k != nEnd && int.TryParse(s.Substring(k + 1, nEnd - k), NumberStyles.Integer,
+                                CultureInfo.InvariantCulture, out num)) currentObj = num;
+                    }
+                    i = p + 4;
+                }
+                else if (which == 1)
+                {
+                    currentObj = -1;
+                    i = p + 6;
+                }
+                else if (which == 2)
+                {
+                    int q = p + 5;
+                    while (q < s.Length && char.IsWhiteSpace(s[q])) q++;
+                    if (q < s.Length && s[q] == '/' && q + 6 <= s.Length
+                        && string.CompareOrdinal(s, q, "/Page", 0, 5) == 0)
+                    {
+                        char after = q + 5 < s.Length ? s[q + 5] : ' ';
+                        if (!(after == 's' || char.IsLetter(after)) && currentObj > 0) ids.Add(currentObj);
+                    }
+                    i = p + 5;
+                }
+                else
+                {
+                    int lb = s.IndexOf('[', p + 9);
+                    int rb = lb >= 0 ? s.IndexOf(']', lb + 1) : -1;
+                    if (lb >= 0 && rb > lb && rb - lb < 256)
+                    {
+                        string[] parts = s.Substring(lb + 1, rb - lb - 1).Split(
+                            new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length >= 4)
+                        {
+                            double[] v = new double[4];
+                            int j;
+                            for (j = 0; j < 4; j++)
+                                if (!double.TryParse(parts[j], NumberStyles.Float, CultureInfo.InvariantCulture, out v[j])) break;
+                            if (j == 4) info.MediaBox = v;   // 增量更新后的最后一个生效
+                        }
+                    }
+                    i = p + 9;
+                }
+            }
+        }
+
+        private static void InvalidatePdfScan(string path)
+        {
+            try
+            {
+                string full = new FileInfo(path).FullName;
+                List<string> kill = new List<string>();
+                foreach (string k in _pdfScanCache.Keys)
+                    if (k.StartsWith(full + "|", StringComparison.OrdinalIgnoreCase)) kill.Add(k);
+                for (int i = 0; i < kill.Count; i++) _pdfScanCache.Remove(kill[i]);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 等 AutoCAD 全局打印引擎回到空闲，最多等 maxMs 毫秒。
+        /// ★ v4.0.3 关键：必须是「泵消息 + 短睡」交替，不能纯 Thread.Sleep。
+        ///   ProcessPlotState 从 Plotting 复位到 NotPlotting 是主线程消息泵驱动的异步过程，
+        ///   单纯 Sleep 占着主线程不动，释放回调根本没机会执行 → 永远超时。
+        ///   泵一次消息相当于给 CAD 一次收尾上一段打印/预览的机会（用户"点一下又能用"同理）。
+        /// 返回 true=已空闲可安全开打；false=超时仍占用。
+        /// </summary>
+        private static bool WaitPlotEngineIdle(int maxMs)
+        {
+            if (PlotFactory.ProcessPlotState == ProcessPlotState.NotPlotting) return true;
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxMs)
+            {
+                PumpMessages();
+                if (PlotFactory.ProcessPlotState == ProcessPlotState.NotPlotting) return true;
+                Thread.Sleep(15);
+            }
+            // 收尾再泵一次：状态翻转常发生在最后一次判断之后，避免误判超时
+            PumpMessages();
+            return PlotFactory.ProcessPlotState == ProcessPlotState.NotPlotting;
+        }
+
+        /// <summary>泵一次主线程消息循环，让 CAD 有机会收尾上一段打印/预览。
+        /// ★ AutoCAD 2014 R19.1 的 Application 没有 DoEvents（真编译 CS0117），
+        ///   故反射优先找 CAD 自带版本，缺失时用 WinForms 消息泵兜底（Commands.cs 同款）。</summary>
+        private static void PumpMessages()
+        {
+            try
+            {
+                MethodInfo m = typeof(AcApp).GetMethod("DoEvents", BindingFlags.Public | BindingFlags.Static);
+                if (m != null) { m.Invoke(null, null); return; }
+            }
+            catch { }
+            try { System.Windows.Forms.Application.DoEvents(); } catch { }
+        }
+
         public static bool Plot(PlotRequest req, out string producedPath, out string error)
         {
             producedPath = "";
@@ -91,17 +303,19 @@ namespace MPlot
 
             try
             {
-                if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
+                // ★ 2026-12-15 v4.0.3 根因修复：
+                //   真机日志连打 5 次「正在执行另一个打印任务」跨 6 分钟不恢复，且「点一下图框又能用」。
+                //   根因：ProcessPlotState 的释放回调必须由 AutoCAD 主线程消息泵驱动，
+                //   旧代码用 Thread.Sleep(30) 把主线程冻住——引擎永远等不到机会复位，纯睡 600ms 全是空等。
+                //   修法：忙等时每次先 DoEvents 泵一次消息再短睡，给引擎真正的释放窗口；
+                //   泵消息会让上一段卡住的打印/预览交互收尾，正好解释"点一下又能用"。
+                if (!WaitPlotEngineIdle(2500))
                 {
-                    // 前一个打印任务还没释放引擎：短间隔快速探测，通常几十 ms 内就能释放，
-                    // 不再固定 sleep 400ms 拖慢串行批打。
-                    for (int w = 0; w < 20; w++)
-                    {
-                        Thread.Sleep(30);
-                        if (PlotFactory.ProcessPlotState == ProcessPlotState.NotPlotting) break;
-                    }
-                    if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
-                    { error = "AutoCAD 正在执行另一个打印任务，请稍后重试"; return false; }
+                    ProcessPlotState st = PlotFactory.ProcessPlotState;
+                    error = "AutoCAD 打印引擎仍被占用（状态 " + st + "）。请稍候重试，"
+                          + "或按一次 Esc / 关掉预览窗口再试。";
+                    Logger.Warn("打印引擎等待超时：" + st + "（已泵消息 2.5 秒仍未释放）");
+                    return false;
                 }
 
                 ObjectId layoutId = req.LayoutId;
@@ -209,6 +423,28 @@ namespace MPlot
                         piv.MediaMatchingPolicy = MatchingPolicy.MatchEnabled;
                         piv.Validate(pi);
 
+                        // ★ 第二轮审核 P0-6/R2-P1-2：Validate 可能按 MediaMatchingPolicy 静默改纸改向，
+                        //   旧代码丢弃返回值也不回读，错纸/反向照样报成功。这里回读纸张名与旋转，
+                        //   与请求明显不符时记 Warn（真机据此核对）。判「失败」风险更高——驱动的
+                        //   规范化命名（大小写/空格差异）千差万别，误判会让正常图纸打不成，故先只告警。
+                        try
+                        {
+                            object afterMedia = TryGetProperty(ps, "CanonicalMediaName");
+                            object afterRot = TryGetProperty(ps, "PlotRotation");
+                            string mediaStr = afterMedia == null ? "" : afterMedia.ToString();
+                            string rotStr = afterRot == null ? "" : afterRot.ToString();
+                            if (!string.IsNullOrEmpty(req.MediaName)
+                                && !string.Equals(mediaStr.Trim(), req.MediaName.Trim(), StringComparison.OrdinalIgnoreCase))
+                                Logger.Warn("打印校验回读：纸张被 Validate 改动，请求 " + req.MediaName
+                                            + " → 实际 " + mediaStr + "（" + req.OutputStem + "）");
+                            string wantRot = req.Rotated90 ? "90" : "0";
+                            if (!string.IsNullOrEmpty(rotStr) && rotStr.IndexOf(wantRot, StringComparison.Ordinal) < 0
+                                && rotStr.IndexOf(req.Rotated90 ? "Degrees000" : "Degrees090", StringComparison.Ordinal) >= 0)
+                                Logger.Warn("打印校验回读：方向被 Validate 反转，请求 " + wantRot
+                                            + "° → 实际 " + rotStr + "（" + req.OutputStem + "）");
+                        }
+                        catch { /* 回读只作诊断，绝不因诊断失败影响打印 */ }
+
                         pe = PlotFactory.CreatePublishEngine();
                         ppd = new PlotProgressDialog(false, 1, req.ShowProgress);
                         ppd.IsVisible = req.ShowProgress;
@@ -249,6 +485,21 @@ namespace MPlot
                     string expected = req.OutputStem + ".pdf";
                     producedPath = ResolveProducedFile(req.OutputStem, expected, started);
                     if (string.IsNullOrEmpty(producedPath)) { error = "打印完成但没找到生成的 PDF"; return false; }
+
+                    // ★ v4.0.6 白边修复：纸张跳级（如 A2+1/4 被打到 B2 707×500）时，
+                    //   把 PDF 页面框居中裁回图框标称尺寸。只改页面框、不动图形和比例；
+                    //   裁剪失败只记日志，绝不把一张已经打成功的图判成失败。
+                    // ★ v4.0.14：KB_ 介质本身就是「标称+2mm」，偏差 <=2mm 属于正常成品，
+                    //   没必要每次都把整份 PDF 读进来解析 xref。只有跳级/偏差过大才真正裁剪。
+                    if (req.NominalPaperWMm > 0 && req.NominalPaperHMm > 0
+                        && req.Centered && !req.PreserveLayoutSetup
+                        && (req.MediaOversized || req.MediaDeviationMm > 2.0))
+                    {
+                        string fitMsg;
+                        if (PdfPageFitter.FitToNominal(producedPath,
+                            req.NominalPaperWMm, req.NominalPaperHMm, out fitMsg))
+                            InvalidatePdfScan(producedPath);
+                    }
                 }
                 else
                 {
@@ -277,6 +528,38 @@ namespace MPlot
         }
 
         /// <summary>
+        /// ★ v4.0.8：核对产物 PDF 的 MediaBox 与目标纸张尺寸（mm）一致，容差 ±2mm。
+        /// 按「长边/短边」比较，页面横竖摆放都认可；读不出 MediaBox（对象流等）时不误判失败。
+        /// </summary>
+        public static bool ValidatePdfSize(string path, double expectWMm, double expectHMm, out string error)
+        {
+            error = "";
+            if (expectWMm <= 0 || expectHMm <= 0) return true;
+            double[] box = ReadLastMediaBox(path);
+            if (box == null)
+            {
+                Logger.Warn("PDF 幅面校验：读不出 MediaBox，跳过幅面比对（" + Path.GetFileName(path) + "）");
+                return true;
+            }
+            const double ptPerMm = 72.0 / 25.4;
+            double gotW = (box[2] - box[0]) / ptPerMm, gotH = (box[3] - box[1]) / ptPerMm;
+            double gotMax = Math.Max(gotW, gotH), gotMin = Math.Min(gotW, gotH);
+            double wantMax = Math.Max(expectWMm, expectHMm), wantMin = Math.Min(expectWMm, expectHMm);
+            // ★ v4.0.12：介质按 MSteel 口径是「标称+2mm」（A2+1/4 743×420 → 介质 745×422），
+            //   页面=介质尺寸时与标称差 2mm，旧 2.05 紧贴边界，四舍五入后容易误判失败。放宽到 3mm；
+            //   真正跳级（如 707×500 vs 743×420 差几十 mm）仍会被拦住。
+            const double Tol = 3.0;
+            if (Math.Abs(gotMax - wantMax) > Tol || Math.Abs(gotMin - wantMin) > Tol)
+            {
+                error = string.Format(CultureInfo.InvariantCulture,
+                    "PDF 页面 {0:0.##}×{1:0.##}mm 与目标 {2:0.##}×{3:0.##}mm 偏差超过 3mm，拒绝按目标幅面记为成功",
+                    gotW, gotH, expectWMm, expectHMm);
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
         /// 校验一份 PDF 是否完整可用（导出成功判定用，不只看「文件存在」）：
         /// 存在、大小 &gt; 0、文件头是 %PDF-、尾部能找到 %%EOF、且能独占打开（没被驱动继续写）。
         /// 校验失败返回 false + 具体原因；调用方不得把未通过校验的文件当成功结果。
@@ -290,35 +573,64 @@ namespace MPlot
             catch (Exception ex) { error = "PDF 路径无效：" + ex.Message; return false; }
             if (!fi.Exists) { error = "PDF 文件不存在"; return false; }
             if (fi.Length <= 0) { error = "PDF 是空文件（0 字节）"; return false; }
-            // 还在被写入的文件独占打开会失败：先快速探测（20ms 粒度），命中即继续，
-            // 不再每张固定空等 100ms×20 次。
-            bool locked = false;
-            for (int i = 0; i < 40; i++)
-            {
-                try { using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) { } locked = false; break; }
-                catch { locked = true; Thread.Sleep(i < 20 ? 20 : 100); }
-            }
-            if (locked) { error = "PDF 仍被占用、尚未完全写入"; return false; }
+            // ★ v4.0.15：不再要求 FileShare.None 独占。杀毒/索引/预览程序短暂持有共享句柄
+            //   曾被误判成「未写完」，真机表现为到点就失败、图纸打不出来。
+            //   改为按内容判定：头尾完整即通过；不完整才短等重试（最多 10×50ms）。
             try
             {
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                PdfScanInfo info = null;
+                for (int i = 0; i < 10; i++)
                 {
-                    if (fs.Length < 5) { error = "PDF 文件过小"; return false; }
-                    byte[] head = new byte[5];
-                    if (fs.Read(head, 0, 5) != 5 || Encoding.ASCII.GetString(head) != "%PDF-")
-                    { error = "PDF 文件头不是 %PDF-，不是有效 PDF"; return false; }
-                    // 尾部 2KB 里找 %%EOF：没有就是没写完或被截断
-                    long tailLen = Math.Min(2048, fs.Length);
-                    byte[] tail = new byte[tailLen];
-                    fs.Seek(fs.Length - tailLen, SeekOrigin.Begin);
-                    if (fs.Read(tail, 0, (int)tailLen) != (int)tailLen) { error = "PDF 尾部读取失败"; return false; }
-                    string tailText = Encoding.ASCII.GetString(tail);
-                    if (tailText.IndexOf("%%EOF", StringComparison.Ordinal) < 0)
-                    { error = "PDF 尾部缺少 %%EOF，文件未完全写入"; return false; }
+                    info = ScanPdfFile(path);
+                    if (info != null && info.HasHeader && info.HasEof) break;
+                    if (i < 9) { InvalidatePdfScan(path); Thread.Sleep(50); }
                 }
+                if (info == null)
+                { error = "PDF 结构读取失败"; return false; }
+                if (fi.Length < 5 || !info.HasHeader)
+                { error = "PDF 文件头不是 %PDF-，不是有效 PDF"; return false; }
+                if (!info.HasEof)
+                { error = "PDF 尾部缺少 %%EOF，文件未完全写入"; return false; }
+
+                // 数得出 Page 对象时必须 ==1（>1 页说明串了别的文件）；数不出时按旧规则降级放行。
+                if (info.PageCount > 1)
+                { error = "PDF 有 " + info.PageCount + " 页，单张打印产物应只有 1 页（疑似串图）"; return false; }
+                double[] box = info.MediaBox;
+                if (box != null && !(box[2] > box[0] && box[3] > box[1]))
+                { error = "PDF MediaBox 宽高非法（页面结构损坏）"; return false; }
             }
             catch (Exception ex) { error = "PDF 校验失败：" + ex.Message; return false; }
             return true;
+        }
+
+        /// <summary>
+        /// 数 PDF 里 /Type /Page（排除 /Pages）的**不同对象**个数；0=数不出（对象流），不拦。
+        /// ★ v4.0.12 根因修复：PdfPageFitter 裁页面框用「增量更新」在文件末尾重写同一个 Page 对象，
+        ///   旧实现按文本数 /Type /Page，原对象 + 末尾新版本被数成 2 页 → 所有裁剪过的 PDF 都判失败
+        ///   （真机反馈：加长图框 4 张全部失败，成功 0）。现在按 "N G obj ... endobj" 的
+        ///   对象号去重，同一个 Page 被增量更新只算 1 页。
+        /// </summary>
+        private static int CountPageObjects(string path)
+        {
+            try
+            {
+                PdfScanInfo info = ScanPdfFile(path);
+                return info == null ? 0 : info.PageCount;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>取最后一个（也是最新生效的）/MediaBox 的四个数；取不到返回 null。
+        /// ★ v4.0.12：PdfPageFitter 裁完页面框是在文件末尾增量更新写入新的 MediaBox，
+        ///   旧实现取第一个（还是裁剪前的大纸页面 4A0/B2）→ 幅面校验永远对不上、判失败。</summary>
+        private static double[] ReadLastMediaBox(string path)
+        {
+            try
+            {
+                PdfScanInfo info = ScanPdfFile(path);
+                return info == null ? null : info.MediaBox;
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -540,6 +852,9 @@ namespace MPlot
                         error = "预览需要 DWG To PDF 打印机：" + ensureErr;
                         return "";
                     }
+                    // ★ v4.0.12：顺带部署 KB 介质表；设备列表里有 K_PDF.pc3 时预览也走它（与导出一致）
+                    string kbErr;
+                    AcadUtil.EnsureKbPdfDevice(null, out kbErr);
                     _previewDev = AcadUtil.ResolvePdfDevice("DWG To PDF.pc3");
                     _previewDevChecked = true;
                 }
@@ -587,6 +902,12 @@ namespace MPlot
                     PlotWithLineweights = realReq.PlotWithLineweights,
                     ScaleLineweights = realReq.ScaleLineweights,
                     Rotated90 = realReq.Rotated90,
+                    // 预览必须与导出同幅面：否则导出裁到 699×420、预览还是 707×500，
+                    // 「所见即所得」又被破坏（第十三轮预览介质映射的同类坑）。
+                    NominalPaperWMm = realReq.NominalPaperWMm,
+                    NominalPaperHMm = realReq.NominalPaperHMm,
+                    MediaDeviationMm = realReq.MediaDeviationMm,
+                    MediaOversized = realReq.MediaOversized,
                     OriginX = realReq.OriginX,
                     OriginY = realReq.OriginY,
                     PlotToFile = true,

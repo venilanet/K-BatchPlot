@@ -90,6 +90,12 @@
     <Compile Include="AcadUtil.cs" />
     <Compile Include="AttrReader.cs" />
     <Compile Include="PaperMatcher.cs" />
+    <Compile Include="PrintSizing.cs" />
+    <Compile Include="PdfMediaTable.cs" />
+    <Compile Include="FontTool.cs" />
+    <Compile Include="FontAudit.cs" />
+    <Compile Include="FrameAttrWriter.cs" />
+    <Compile Include="FrameWritePolicy.cs" />
     <Compile Include="FrameScanner.cs" />
     <Compile Include="SheetOrderOverlay.cs" />
     <Compile Include="VectorDigit.cs" />
@@ -123,17 +129,23 @@
     <Compile Include="Naming.cs" />
     <Compile Include="Plotter.cs" />
     <Compile Include="BuiltInPdfMerge.cs" />
+    <Compile Include="PdfPageFitter.cs" />
     <Compile Include="PdfMerger.cs" />
     <Compile Include="Preflight.cs" />
     <Compile Include="TempClean.cs" />
+    <Compile Include="CatalogLayout.cs" />
     <Compile Include="Catalog.cs" />
     <Compile Include="BatchEngine.cs" />
     <Compile Include="MenuBuilder.cs" />
     <Compile Include="Uninstaller.cs" />
     <Compile Include="Commands.cs" />
     <Compile Include="UI\Forms.cs" />
+    <Compile Include="UI\CatalogForm.cs" />
+    <Compile Include="UI\PaperSelectForm.cs" />
     <Compile Include="UI\FrameLibraryForm.cs" />
     <Compile Include="UI\FrameBatchForm.cs" />
+    <Compile Include="UI\FontCheckForm.cs" />
+    <Compile Include="UI\FontPickerForm.cs" />
   </ItemGroup>
 
   <ItemGroup Condition=" '$(NoPdfSharp)' != 'true' ">

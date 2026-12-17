@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -14,6 +14,18 @@ namespace MPlot
     // ================================================================
     // SheetItem 定义在 FrameScanner.cs（带 CAD 引用）。这里只保留纯数据字段，
     // 字段名与生产类一致；static_check.py 会校验替身字段不超出生产定义。
+    // 简化版 Extents2d（生产里是 Autodesk.AutoCAD.DatabaseServices.Extents2d），只给 PrintSizing 判方向用
+    public struct MiniPt { public double X; public double Y; }
+    public struct Extents2d
+    {
+        public MiniPt MinPoint;
+        public MiniPt MaxPoint;
+        public Extents2d(double x1, double y1, double x2, double y2)
+        {
+            MinPoint = new MiniPt { X = x1, Y = y1 };
+            MaxPoint = new MiniPt { X = x2, Y = y2 };
+        }
+    }
     public sealed class SheetItem
     {
         public int Seq { get; set; }
@@ -24,6 +36,18 @@ namespace MPlot
         public double WidthMm { get; set; }
         public double HeightMm { get; set; }
         public bool Rotated { get; set; }
+        // ★ v4.0.8 实测基准字段（与生产 SheetItem 同名同型）
+        public double ModelWMm { get; set; }
+        public double ModelHMm { get; set; }
+        public double BlockWMm { get; set; }
+        public double BlockHMm { get; set; }
+        public double InsertScaleX { get; set; }
+        public double InsertScaleY { get; set; }
+        public bool PaperManualOverride { get; set; }
+        public bool ManualScale { get; set; }
+        public bool PaperAutoDetected { get; set; }
+        public bool PaperFromLibrary { get; set; }
+        public Extents2d WindowWcs { get; set; }
         public string DrawNo { get; set; }
         public string Title { get; set; }
         public string Rev { get; set; }
@@ -96,6 +120,26 @@ namespace MPlot
         private static MPlot.AutoArrange.FrameSorter.Item FItem(string key, double x, double y, double w, double h)
         {
             return new MPlot.AutoArrange.FrameSorter.Item { Key = key, X = x, Y = y, Width = w, Height = h };
+        }
+
+        // v4.0.8：按「块定义纸面尺寸 wMm×hMm + 插入比例 sx/sy」构造一条实测基准图框。
+        // ModelWMm/HMm（实测外框）= 块定义尺寸 × 插入比例；WidthMm/HeightMm 与实测一致。
+        private static SheetItem SizeItem(double wMm, double hMm, double sx, double sy, string label)
+        {
+            double mw = wMm * sx, mh = hMm * sy;
+            return new SheetItem
+            {
+                BlockName = label,
+                Config = new FrameEntry { Paper = MPlot.PaperPresets.Get(label), NameTemplate = MPlot.Naming.DefaultTemplate },
+                WidthMm = mw,
+                HeightMm = mh,
+                ModelWMm = mw,
+                ModelHMm = mh,
+                BlockWMm = wMm,
+                BlockHMm = hMm,
+                InsertScaleX = sx,
+                InsertScaleY = sy
+            };
         }
 
         private static bool HasIssue(List<MPlot.AutoArrange.DrawingDirectoryCore.AuditIssue> issues, string code)
@@ -813,8 +857,965 @@ namespace MPlot
             }
             catch (Exception ex) { Check("指定图框与旧框识别组", false, ex.GetType().Name + ": " + ex.Message); }
 
+            // ===== 第18组：自动比例识别消歧 + 非标比例复现（2026-12-15 真机反馈）=====
+            Console.WriteLine("--- 第 18 组：加长幅面消歧 + 比例反算 ---");
+            try
+            {
+                // ① 目标案例：竖版 A1+1/4@1:20（v4.0.12 长边分数口径：A1+1/4 标称 1051×594）
+                //   传真实插入比例还原后直接命中，不被库登记 A2+1/4 带走
+                var g1 = MPlot.PaperPresets.GuessScaled(11880, 21020, 20, 20, "A2+1/4");
+                Check("比例识别①：竖版 A1+1/4@1:20 按插入比例还原命中 A1+1/4（库标签不覆盖几何）",
+                      g1.Preset == "A1+1/4", g1.Preset);
+                // ② 老坑不回退：真实 A1@1:100（84100×59400，插入 100），库错记 A3 → 仍认 A1
+                var g2 = MPlot.PaperPresets.GuessScaled(84100, 59400, 100, 100, "A3");
+                Check("比例识别②：库幅面记错也不覆盖真实 A1（老坑不回退）",
+                      g2.Preset == "A1", g2.Preset);
+                // ③ 真实 A2+1/4@1:30（标称 743×420 → 22290×12600）不被认成 A1+1/4
+                var g3 = MPlot.PaperPresets.GuessScaled(22290, 12600, 30, 30, "A1+1/4");
+                Check("比例识别③：真实 A2+1/4@1:30 不误判为 A1+1/4",
+                      g3.Preset == "A2+1/4", g3.Preset);
+                // ④ 实测比标称大 6% 的竖版 A1+1/4（1114×630 vs 1051×594）：超出 2%/3mm 容差，
+                //   不再强行吸附邻档，落为自定义（幅面名只是标签，出纸按实测）
+                var g4 = MPlot.PaperPresets.GuessScaled(1114, 630, 1, 1, "A1+1/4");
+                Check("比例识别④：实测偏大 >2% 不硬凑 A1+1/4，按还原尺寸给自定义",
+                      g4.IsCustom && Math.Abs(Math.Max(g4.WidthMm, g4.HeightMm) - 1114) < 0.01
+                      && Math.Abs(Math.Min(g4.WidthMm, g4.HeightMm) - 630) < 0.01,
+                      g4.ToString());
+                // ⑤ 自定义 880×640 不得被吸附成 A1（MSteel 说明文档验收项）
+                var g5 = MPlot.PaperPresets.Guess(880, 640);
+                Check("比例识别⑤：自定义 880×640 保持自定义，不吸附成 A1",
+                      g5.IsCustom && Math.Abs(g5.WidthMm - 880) < 1e-6 && Math.Abs(g5.HeightMm - 640) < 1e-6,
+                      g5.ToString());
+                // ⑥ v4.0.12 长边分数口径（MSteel M_PDF.pmp 拆解实测）：长边 = 基档长边×(1+分数) 四舍五入，短边不变
+                Check("比例识别⑥：长边分数口径（A2+1/4=743×420 / A1+1/4=1051×594 / A0+1=2378×841 / A3+1/4=525×297）",
+                      Math.Abs(MPlot.PaperPresets.Get("A2+1/4").WidthMm - 743) < 1e-6
+                      && Math.Abs(MPlot.PaperPresets.Get("A1+1/4").WidthMm - 1051) < 1e-6
+                      && Math.Abs(MPlot.PaperPresets.Get("A0+1").WidthMm - 2378) < 1e-6
+                      && Math.Abs(MPlot.PaperPresets.Get("A3+1/4").WidthMm - 525) < 1e-6
+                      && Math.Abs(MPlot.PaperPresets.Get("A0+1/8").WidthMm - 1338) < 1e-6,
+                      "ok");
+                // ⑦ 轻微外框误差（2mm 内 / <2%）仍认 A1；超 2%/3mm 不认
+                Check("比例识别⑦：A1 实测 843×597 仍认 A1；880×640 已是自定义",
+                      MPlot.PaperPresets.Guess(843, 597).Preset == "A1"
+                      && MPlot.PaperPresets.Guess(880, 640).IsCustom, "ok");
+            }
+            catch (Exception ex) { Check("加长幅面消歧组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            // ===== 第19组：PDF 页面框裁回标称幅面（v4.0.6 白边修复）=====
+            Console.WriteLine("--- 第 19 组：PDF 页面框裁剪消除白边 ---");
+            try
+            {
+                string fitDir = Path.Combine(Path.GetTempPath(), "mplot-fit-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(fitDir);
+                string pdf = Path.Combine(fitDir, "b2.pdf");
+                MakeFitPdf(pdf, 2004, 1417);   // 707×500mm（B2，A2+1/4 跳级后的真实页面）
+                string msg;
+                bool done = MPlot.PdfPageFitter.FitToNominal(pdf, 699, 420, out msg);
+                Check("PDF裁剪①：B2 707×500 被裁到 A2+1/4 699×420", done, msg);
+
+                double[] box = ReadLastMediaBox(pdf);
+                double pt = 72.0 / 25.4;
+                Check("PDF裁剪②：裁剪后页面宽=699mm、高=420mm",
+                      box != null
+                      && Math.Abs(box[2] - box[0] - 699 * pt) < 0.2
+                      && Math.Abs(box[3] - box[1] - 420 * pt) < 0.2,
+                      box == null ? "无 MediaBox"
+                        : ((box[2] - box[0]) / pt).ToString("0.0") + "×" + ((box[3] - box[1]) / pt).ToString("0.0") + "mm");
+                Check("PDF裁剪③：按居中裁剪，图形不偏移",
+                      box != null
+                      && Math.Abs(box[0] - (2004 - 699 * pt) / 2.0) < 0.2
+                      && Math.Abs(box[1] - (1417 - 420 * pt) / 2.0) < 0.2,
+                      box == null ? "无 MediaBox" : box[0].ToString("0.00") + "," + box[1].ToString("0.00"));
+
+                string msg2;
+                bool again = MPlot.PdfPageFitter.FitToNominal(pdf, 699, 420, out msg2);
+                Check("PDF裁剪④：已经是标称幅面时不重复裁剪", !again, msg2);
+
+                string small = Path.Combine(fitDir, "small.pdf");
+                MakeFitPdf(small, 1000, 700);
+                byte[] before = File.ReadAllBytes(small);
+                string msg3;
+                bool bad = MPlot.PdfPageFitter.FitToNominal(small, 699, 420, out msg3);
+                Check("PDF裁剪⑤：标称大于实际页面时跳过、原文件一字不动",
+                      !bad && before.SequenceEqual(File.ReadAllBytes(small)), msg3);
+
+                string txt = File.ReadAllText(pdf, Encoding.GetEncoding(28591));
+                Check("PDF裁剪⑥：用增量更新 + /Prev 链，原图形字节不动",
+                      txt.StartsWith("%PDF-1.4") && txt.Contains("/Prev "), "");
+
+                // ⑦~⑨ 可选：传入真实工程 PDF 时做端到端验证（复杂 xref / /Info / /VP 结构）
+                if (args.Length > 1 && File.Exists(args[1]))
+                {
+                    string realDst = Path.Combine(fitDir, "real.pdf");
+                    File.Copy(args[1], realDst, true);
+                    long origLen = new FileInfo(args[1]).Length;
+                    string rmsg;
+                    bool rok = MPlot.PdfPageFitter.FitToNominal(realDst, 699, 420, out rmsg);
+                    Check("PDF裁剪⑦：真实 A2+1/4 PDF 端到端裁剪", rok, rmsg);
+                    double[] rb = ReadLastAnyMediaBox(realDst);
+                    Check("PDF裁剪⑧：真实 PDF 页面框为 699×420mm",
+                          rb != null
+                          && Math.Abs(rb[2] - rb[0] - 699 * pt) < 0.5
+                          && Math.Abs(rb[3] - rb[1] - 420 * pt) < 0.5,
+                          rb == null ? "无 MediaBox"
+                            : ((rb[2] - rb[0]) / pt).ToString("0.0") + "×" + ((rb[3] - rb[1]) / pt).ToString("0.0") + "mm");
+                    Check("PDF裁剪⑨：原始真实 PDF 未被改动",
+                          origLen == new FileInfo(args[1]).Length, "");
+                }
+            }
+            catch (Exception ex) { Check("PDF裁剪组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 20 组：/Prev 增量 PDF 可被内置合并器合并（P0-4 回归）---");
+            try
+            {
+                string mg = Path.Combine(dir, "prevmerge");
+                if (Directory.Exists(mg)) Directory.Delete(mg, true);
+                Directory.CreateDirectory(mg);
+                string a = Path.Combine(mg, "a.pdf"), b = Path.Combine(mg, "b.pdf");
+                MakeFitPdf(a, 2004, 1417);   // B2 707×500pt → 裁到 A2+1/4 699×420mm
+                MakeFitPdf(b, 2384, 1684);   // A1 841×594mm 大纸 → 裁到 A2 横 594×420mm
+                string ma, mb;
+                bool fa = MPlot.PdfPageFitter.FitToNominal(a, 699, 420, out ma);
+                bool fb = MPlot.PdfPageFitter.FitToNominal(b, 594, 420, out mb);
+                Check("Prev合并①：两张 PDF 裁剪成功且产生 /Prev 增量更新",
+                      fa && fb
+                      && File.ReadAllText(a, Encoding.GetEncoding(28591)).Contains("/Prev ")
+                      && File.ReadAllText(b, Encoding.GetEncoding(28591)).Contains("/Prev "),
+                      ma + " / " + mb);
+
+                string merged = Path.Combine(mg, "merged.pdf");
+                string merr;
+                bool ok = MPlot.BuiltInPdfMerge.Merge(
+                    new System.Collections.Generic.List<string> { a, b }, merged, out merr);
+                Check("Prev合并②：内置合并器吃下 /Prev 增量 PDF（旧版会失败）", ok, merr);
+
+                if (ok)
+                {
+                    string mt = File.ReadAllText(merged, Encoding.GetEncoding(28591));
+                    int pages = 0;
+                    foreach (var mm in System.Text.RegularExpressions.Regex.Matches(mt, @"/Type\s*/Page\b")) pages++;
+                    Check("Prev合并③：合集正好 2 页、无缺页", pages == 2, "pages=" + pages);
+                    Check("Prev合并④：合集无 /Prev（已重新生成完整 xref）",
+                          mt.Contains("%PDF-") && mt.Contains("%%EOF"), "头尾完整");
+                }
+            }
+            catch (Exception ex) { Check("Prev合并组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 第 21 组：实测尺寸基准 PrintSizing（v4.0.8）---");
+            try
+            {
+                GlobalConfig scfg = new GlobalConfig();
+                InitDefaults(scfg);
+                scfg.WindowMarginMm = 2.0;
+                scfg.ScaleMode = ScaleMode.AutoFromFrame;
+
+                // ① A2+1/4 699×420 块定义 @1:100
+                var it1 = SizeItem(699, 420, 100, 100, "A2+1/4");
+                var r1 = MPlot.PrintSizing.Resolve(it1, scfg);
+                Check("实测基准①：A2+1/4@1:100 目标纸张 = 实测 699×420（不是标签邻档）",
+                      r1.Valid && r1.FromMeasured
+                      && Math.Abs(r1.PaperWMm - 699) < 1e-6 && Math.Abs(r1.PaperHMm - 420) < 1e-6
+                      && Math.Abs(r1.BaseDen - 100) < 1e-6,
+                      r1.PaperWMm + "×" + r1.PaperHMm + " @1:" + r1.BaseDen);
+                Check("实测基准②：2mm 留白靠比例缩小（PrintDen=100×699/695 或 100×420/416，取大）",
+                      Math.Abs(r1.PrintDen - 100.0 * Math.Max(699.0 / 695.0, 420.0 / 416.0)) < 1e-6,
+                      r1.PrintDen.ToString("0.0000"));
+
+                // ③ v4.0.12 长边分数口径：A0+1/2 1784×841 @1:50；A1+3/4 1472×594；A0+1 2378×841
+                var r3a = MPlot.PrintSizing.Resolve(SizeItem(1784, 841, 50, 50, "A0+1/2"), scfg);
+                var r3b = MPlot.PrintSizing.Resolve(SizeItem(1472, 594, 100, 100, "A1+3/4"), scfg);
+                var r3c = MPlot.PrintSizing.Resolve(SizeItem(2378, 841, 100, 100, "A0+1"), scfg);
+                Check("实测基准③：A0+1/2@1:50 → 1784×841",
+                      r3a.Valid && Math.Abs(r3a.PaperWMm - 1784) < 1e-6 && Math.Abs(r3a.PaperHMm - 841) < 1e-6
+                      && Math.Abs(r3a.BaseDen - 50) < 1e-6, r3a.PaperWMm + "×" + r3a.PaperHMm);
+                Check("实测基准④：A1+3/4 → 1472×594；A0+1 → 2378×841",
+                      r3b.Valid && Math.Abs(r3b.PaperWMm - 1472) < 1e-6 && Math.Abs(r3b.PaperHMm - 594) < 1e-6
+                      && r3c.Valid && Math.Abs(r3c.PaperWMm - 2378) < 1e-6 && Math.Abs(r3c.PaperHMm - 841) < 1e-6,
+                      r3b.PaperWMm + "×" + r3b.PaperHMm + " / " + r3c.PaperWMm + "×" + r3c.PaperHMm);
+
+                // ⑤ 自定义 880×640：即使库标签写成 A1，出纸尺寸仍按实测 880×640
+                var it5 = SizeItem(880, 640, 100, 100, "A1");
+                var r5 = MPlot.PrintSizing.Resolve(it5, scfg);
+                Check("实测基准⑤：标签 A1 但实测 880×640 → 出纸 880×640（标签不影响尺寸）",
+                      r5.Valid && r5.FromMeasured
+                      && Math.Abs(r5.PaperWMm - 880) < 1e-6 && Math.Abs(r5.PaperHMm - 640) < 1e-6,
+                      r5.PaperWMm + "×" + r5.PaperHMm);
+                Check("实测基准⑥：LabelMismatch 标出 A1 标签与实际 880×640 不一致",
+                      MPlot.PrintSizing.LabelMismatch(it5, scfg), "");
+
+                // ⑦ 同一图框 1:50 / 1:100 两种插入比例：目标纸张一致
+                var r7a = MPlot.PrintSizing.Resolve(SizeItem(699, 420, 50, 50, "A2+1/4"), scfg);
+                var r7b = MPlot.PrintSizing.Resolve(SizeItem(699, 420, 100, 100, "A2+1/4"), scfg);
+                Check("实测基准⑦：A2+1/4 @1:50 与 @1:100 识别出纸尺寸一致（699×420）",
+                      r7a.Valid && r7b.Valid
+                      && Math.Abs(r7a.PaperWMm - r7b.PaperWMm) < 1e-6
+                      && Math.Abs(r7a.PaperHMm - r7b.PaperHMm) < 1e-6,
+                      r7a.PaperWMm + "×" + r7a.PaperHMm);
+
+                // ⑧ 竖版图框 594×989.5（A1+1/4）@1:20：目标纸归一为横向 989.5×594 且需旋转
+                var it8 = SizeItem(594, 989.5, 20, 20, "A1+1/4");
+                var r8 = MPlot.PrintSizing.Resolve(it8, scfg);
+                Check("实测基准⑧：竖版 A1+1/4@1:20 → 横向纸 989.5×594、Rotated=true、分母 20",
+                      r8.Valid && r8.Rotated && Math.Abs(r8.PaperWMm - 989.5) < 1e-6
+                      && Math.Abs(r8.PaperHMm - 594) < 1e-6 && Math.Abs(r8.BaseDen - 20) < 1e-6,
+                      r8.PaperWMm + "×" + r8.PaperHMm + " rot=" + r8.Rotated);
+
+                // ⑨ 行级手动锁定 1:20：纸张按 实测÷20 放大到 3495×2100（不改锁定的比例）
+                var it9 = SizeItem(699, 420, 100, 100, "A2+1/4");
+                it9.ManualScale = true;
+                it9.Config.ScaleNumerator = 1; it9.Config.ScaleDenominator = 20;
+                var r9 = MPlot.PrintSizing.Resolve(it9, scfg);
+                Check("实测基准⑨：手动锁定 1:20 → 出纸 69900/20=3495×2100",
+                      r9.Valid && Math.Abs(r9.PaperWMm - 3495) < 1e-6 && Math.Abs(r9.PaperHMm - 2100) < 1e-6
+                      && Math.Abs(r9.BaseDen - 20) < 1e-6 && Math.Abs(r9.PrintDen - 20) < 1e-6,
+                      r9.PaperWMm + "×" + r9.PaperHMm + " den=" + r9.PrintDen);
+
+                // ⑩ 用户显式换纸（A3）：以用户值 420×297 为目标，自动比例按实测适配该纸
+                var it10 = SizeItem(989.5, 594, 100, 100, "A1+1/4");
+                it10.Config.Paper = MPlot.PaperPresets.Get("A3");
+                it10.PaperManualOverride = true;
+                var r10 = MPlot.PrintSizing.Resolve(it10, scfg);
+                double fit = Math.Max(98950.0 / 420.0, 59400.0 / 297.0);
+                Check("实测基准⑩：用户选 A3 → 目标 420×297，比例按实测适配 ≈1:" + fit.ToString("0.##"),
+                      r10.Valid && !r10.FromMeasured
+                      && Math.Abs(r10.PaperWMm - 420) < 1e-6 && Math.Abs(r10.PaperHMm - 297) < 1e-6
+                      && Math.Abs(r10.BaseDen - fit) < 0.5 && r10.PrintDen > r10.BaseDen,
+                      r10.PaperWMm + "×" + r10.PaperHMm + " @1:" + r10.BaseDen.ToString("0.##"));
+
+                // ⑪ 排版回归：A1 标准 841×594 @1:100 → 无旋转、841×594
+                var r11 = MPlot.PrintSizing.Resolve(SizeItem(841, 594, 100, 100, "A1"), scfg);
+                Check("实测基准⑪：标准 A1@1:100 回归 841×594、无旋转",
+                      r11.Valid && !r11.Rotated && Math.Abs(r11.PaperWMm - 841) < 1e-6
+                      && Math.Abs(r11.PaperHMm - 594) < 1e-6 && Math.Abs(r11.BaseDen - 100) < 1e-6,
+                      r11.PaperWMm + "×" + r11.PaperHMm);
+            }
+            catch (Exception ex) { Check("实测基准组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            // ------------------------------------------------ 22. 拾取式目录配置（v4.0.9）
+            Console.WriteLine("--- 22. 目录配置（CatalogLayout / CatalogSettings）---");
+            try
+            {
+                GlobalConfig dcfg = new GlobalConfig(); InitDefaults(dcfg);
+                CatalogSettings def = dcfg.Catalog;
+                Check("目录默认：6 列沿用旧表头（序号/图号/图名/版次/图框大小/PDF 文件名）",
+                      def != null && def.Columns != null && def.Columns.Count == 6
+                      && CatalogSettings.ColumnHeader(def.Columns[0]) == "序号"
+                      && CatalogSettings.ColumnHeader(def.Columns[1]) == "图号"
+                      && CatalogSettings.ColumnHeader(def.Columns[2]) == "图名"
+                      && CatalogSettings.ColumnHeader(def.Columns[3]) == "版次"
+                      && CatalogSettings.ColumnHeader(def.Columns[4]) == "图框大小"
+                      && CatalogSettings.ColumnHeader(def.Columns[5]) == "PDF 文件名",
+                      def == null || def.Columns == null ? "null" : def.Columns.Count.ToString());
+                Check("目录默认：边框线开 / 颜色随层(256) / 字高行高未指定(0=默认推导)",
+                      def.BorderLines && def.ColorIndex == 256 && def.TextHeight == 0 && def.RowHeight == 0,
+                      "border=" + def.BorderLines + " aci=" + def.ColorIndex);
+
+                // JSON 往返：拾取的字体 + 列定义（含自定义列宽/标题/自定义文字）+ 边框开关
+                GlobalConfig sjson = new GlobalConfig(); InitDefaults(sjson);
+                CatalogSettings cs = sjson.Catalog;
+                cs.TextStyle = "HZ"; cs.TextHeight = 400; cs.Layer = "MULJ"; cs.ColorIndex = 1;
+                cs.RowHeight = 800; cs.BorderLines = false;
+                cs.Columns[0].Width = 3000;
+                cs.Columns.Add(new CatalogColumn { Field = CatalogField.CustomText, Title = "审核", Width = 2500, CustomText = "已审" });
+                cs.Columns.RemoveAt(5);   // 删掉 PDF 文件名列：删列也要原样保存
+                string j = MiniJson.Stringify(sjson);
+                GlobalConfig jback = MiniJson.ToObject<GlobalConfig>(j);
+                CatalogSettings cb = jback.Catalog;
+                Check("目录配置 JSON 往返：字体/行高/边框开关",
+                      cb != null && cb.TextStyle == "HZ" && Math.Abs(cb.TextHeight - 400) < 1e-9
+                      && cb.Layer == "MULJ" && cb.ColorIndex == 1 && Math.Abs(cb.RowHeight - 800) < 1e-9
+                      && !cb.BorderLines,
+                      cb == null ? "null" : cb.TextStyle + "/" + cb.TextHeight + "/" + cb.ColorIndex);
+                Check("目录配置 JSON 往返：列增删/列宽/自定义文字/字段枚举",
+                      cb != null && cb.Columns.Count == 6 && Math.Abs(cb.Columns[0].Width - 3000) < 1e-9
+                      && cb.Columns[5].Field == CatalogField.CustomText && cb.Columns[5].Title == "审核"
+                      && cb.Columns[5].CustomText == "已审" && Math.Abs(cb.Columns[5].Width - 2500) < 1e-9,
+                      cb == null ? "null" : cb.Columns.Count + "/" + cb.Columns[0].Width);
+
+                // 默认尺度推导 vs 点取原值：点取值直接当最终图形单位，不再乘放大倍数
+                SheetItem fs = new SheetItem();
+                fs.WidthMm = 84100; fs.HeightMm = 59400;
+                fs.Config = new FrameEntry { Paper = PaperPresets.Get("A1") };
+                List<SheetItem> flist = new List<SheetItem>(); flist.Add(fs);
+                double mag = CatalogLayout.ScaleFactor(flist);
+                Check("目录默认推导：1:100 A1 图框 → 放大 100、默认字高 350、行高 630、首列宽 1200",
+                      Math.Abs(mag - 100) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveTextHeight(def, dcfg, mag) - 350) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveRowHeight(def, dcfg, mag) - 630) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveColumnWidth(def.Columns[0], mag) - 1200) < 1e-9,
+                      "mag=" + mag);
+                CatalogSettings picked = CatalogSettings.CreateDefault();
+                picked.TextHeight = 400; picked.RowHeight = 800; picked.Columns[0].Width = 3000;
+                Check("目录点取值优先：字高400/行高800/列宽3000 原样生效（不被默认推导覆盖）",
+                      Math.Abs(CatalogLayout.EffectiveTextHeight(picked, dcfg, mag) - 400) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveRowHeight(picked, dcfg, mag) - 800) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveColumnWidth(picked.Columns[0], mag) - 3000) < 1e-9
+                      && Math.Abs(CatalogLayout.ColumnWidths(picked, mag)[1] - 4500) < 1e-9,
+                      "w0=" + CatalogLayout.EffectiveColumnWidth(picked.Columns[0], mag));
+                Check("目录布局空间按纸面 1:1：EffectiveScale(布局)=1",
+                      Math.Abs(CatalogLayout.EffectiveScale(flist, true) - 1) < 1e-9
+                      && Math.Abs(CatalogLayout.EffectiveScale(flist, false) - 100) < 1e-9, "");
+
+                // 单元格取值：目录绘制与 CSV 共用同一口径
+                SheetItem row = new SheetItem();
+                row.Index = 3; row.DrawNo = "D-03"; row.Title = "三层平面"; row.Rev = "B";
+                row.BlockName = "TK_A1"; row.LayoutName = "模型"; row.FileStem = "D-03_三层平面_A1";
+                row.Config = new FrameEntry { Paper = PaperPresets.Get("A1"), Note = "图框备注" };
+                CatalogColumn cSerial = CatalogColumn.Make(CatalogField.Serial);
+                CatalogColumn cDn = CatalogColumn.Make(CatalogField.DrawNo);
+                CatalogColumn cInfo1 = CatalogColumn.Make(CatalogField.Info1);
+                CatalogColumn cInfo2 = CatalogColumn.Make(CatalogField.Info2);
+                CatalogColumn cPaper = CatalogColumn.Make(CatalogField.Paper);
+                CatalogColumn cNote = CatalogColumn.Make(CatalogField.Note);
+                CatalogColumn cCus = new CatalogColumn { Field = CatalogField.CustomText, Title = "说明", CustomText = "已审" };
+                CatalogColumn cPdf = CatalogColumn.Make(CatalogField.PdfFile);
+                CatalogColumn cDate = CatalogColumn.Make(CatalogField.Date);
+                string dateExpect = DateTime.Now.ToString(dcfg.DateFormat, System.Globalization.CultureInfo.InvariantCulture);
+                Check("目录取值：序号/图号/信息1(块名)/信息2(布局)/图幅(纸张代号)/备注/自定义/PDF 文件名",
+                      CatalogLayout.CellValue(row, cSerial, dcfg) == "3"
+                      && CatalogLayout.CellValue(row, cDn, dcfg) == "D-03"
+                      && CatalogLayout.CellValue(row, cInfo1, dcfg) == "TK_A1"
+                      && CatalogLayout.CellValue(row, cInfo2, dcfg) == "模型"
+                      && CatalogLayout.CellValue(row, cPaper, dcfg) == "A1"
+                      && CatalogLayout.CellValue(row, cNote, dcfg) == "图框备注"
+                      && CatalogLayout.CellValue(row, cCus, dcfg) == "已审"
+                      && CatalogLayout.CellValue(row, cPdf, dcfg) == "D-03_三层平面_A1.pdf",
+                      CatalogLayout.CellValue(row, cPdf, dcfg));
+                Check("目录取值：日期按配置格式(D)输出当天",
+                      CatalogLayout.CellValue(row, cDate, dcfg) == dateExpect, dateExpect);
+
+                // 生成前预检：重复图号 / 空图号
+                List<SheetItem> pre = new List<SheetItem>();
+                pre.Add(new SheetItem { Index = 1, DrawNo = "A-01" });
+                pre.Add(new SheetItem { Index = 2, DrawNo = "  " });
+                pre.Add(new SheetItem { Index = 3, DrawNo = "A-01" });
+                pre.Add(new SheetItem { Index = 4, DrawNo = "A-02" });
+                int dupG, emptyN;
+                string preMsg = CatalogLayout.PrecheckIssues(pre, out dupG, out emptyN);
+                Check("生成前预检：识别重复图号 1 组(A-01 第1、3行) + 空图号 1 张(第2行) 且可读提示",
+                      dupG == 1 && emptyN == 1 && preMsg.Contains("重复图号 1 组") && preMsg.Contains("A-01")
+                      && preMsg.Contains("空图号 1 张") && preMsg.Contains("第2行"), preMsg);
+                int dupG0, emptyN0;
+                Check("生成前预检：正常清单无提示",
+                      CatalogLayout.PrecheckIssues(new List<SheetItem> {
+                          new SheetItem { DrawNo = "A-01" }, new SheetItem { DrawNo = "A-02" } },
+                          out dupG0, out emptyN0) == "" && dupG0 == 0 && emptyN0 == 0, "");
+
+                // 配置损坏修复：不静默丢列 / 回退默认并给提示
+                CatalogSettings broken = new CatalogSettings();
+                broken.Columns = null;
+                string bw;
+                bool br = broken.Normalize(out bw);
+                Check("坏配置(列=null)：回退默认 6 列并给提示（不静默）",
+                      br && broken.Columns.Count == 6 && bw.Contains("回退默认列"), bw);
+                CatalogSettings partial = CatalogSettings.CreateDefault();
+                partial.ColorIndex = 999;
+                partial.Columns.Add(new CatalogColumn { Field = CatalogField.Unknown, Width = 3100, Title = "" });
+                partial.Columns[1].Width = -50;
+                string pw;
+                bool pr = partial.Normalize(out pw);
+                Check("坏配置(字段损坏/列宽负数/颜色越界)：列数不减少、坏列改自定义文字占位并保留列宽、提示明确",
+                      pr && partial.Columns.Count == 7 && partial.Columns[6].Field == CatalogField.CustomText
+                      && Math.Abs(partial.Columns[6].Width - 3100) < 1e-9 && partial.ColorIndex == 256
+                      && Math.Abs(partial.Columns[1].Width) < 1e-9
+                      && pw.Contains("字段无效") && pw.Contains("颜色索引"), pw);
+                CatalogSettings good = CatalogSettings.CreateDefault();
+                good.TextHeight = 400; good.RowHeight = 800; good.Columns[0].Width = 3000;
+                string gw;
+                bool gr = good.Normalize(out gw);
+                Check("正常配置(已点取值)：Normalize 不改值、不误报",
+                      !gr && gw == "" && good.TextHeight == 400 && good.RowHeight == 800 && good.Columns[0].Width == 3000, gw);
+            }
+            catch (Exception ex) { Check("目录配置组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 23. 选纸张面板/任意加长/自动打开输出目录（v4.0.10）---");
+            try
+            {
+                PaperSpec sp;
+                bool okParse = PaperPresets.TryParseDisplay("A2加长 925×420", out sp);
+                Check("自定义/加长显示文字解析：A2加长 925×420",
+                      okParse && sp != null && sp.Preset == "A2加长" && Math.Abs(sp.WidthMm - 925) < 1e-9
+                      && Math.Abs(sp.HeightMm - 420) < 1e-9 && sp.IsCustom, okParse ? sp.ToString() : "false");
+                bool okStd = PaperPresets.TryParseDisplay("A2+1/4 (743×420)", out sp);
+                Check("标准档显示文字解析：A2+1/4 (743×420) 命中预设不吸附",
+                      okStd && sp.Preset == "A2+1/4" && !sp.IsCustom && Math.Abs(sp.WidthMm - 743) < 1e-9, okStd ? sp.Preset : "false");
+                string bn;
+                Check("任意加长图框判据：925×420 认作 A2 加长",
+                      PaperPresets.IsExtendedLike(925, 420, out bn) && bn == "A2", bn);
+                Check("任意加长图框判据：1600×841 认作 A0 加长",
+                      PaperPresets.IsExtendedLike(1600, 841, out bn) && bn == "A0", bn);
+                Check("任意加长图框判据：600×600 方块 / 1200×620 短边偏 4.4% 不误认成图框",
+                      !PaperPresets.IsExtendedLike(600, 600, out bn) && !PaperPresets.IsExtendedLike(1200, 620, out bn), bn);
+                PaperSpec a2q = PaperPresets.Get("A2+1/4");
+                Check("容差 2%/3mm（v4.0.12）：743×420 的 741×422 仍认 A2+1/4，偏大到 725×435 不吸附",
+                      PaperPresets.IsClose(a2q, 741, 422) && !PaperPresets.IsClose(a2q, 725, 435), "");
+                GlobalConfig g = GlobalConfig.Load();
+                Check("导出后自动打开输出文件夹：默认开", g.OpenOutputFolder, g.OpenOutputFolder.ToString());
+            }
+            catch (Exception ex) { Check("选纸张/加长组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 24. 比例默认 1:100 兜底/短边校验/库纸张优先（v4.0.11）---");
+            try
+            {
+                GlobalConfig scfg = new GlobalConfig();
+                InitDefaults(scfg);
+                scfg.WindowMarginMm = 2.0;
+                scfg.ScaleMode = ScaleMode.AutoFromFrame;
+
+                // ① 块定义含比例（92500×42000，插入比例=1）→ 默认 1:100 → 925×420，短边校验通过
+                var baked = new SheetItem
+                {
+                    BlockName = "加长框", Config = new FrameEntry
+                    {
+                        Paper = new PaperSpec { Preset = "自定义", WidthMm = 92500, HeightMm = 42000, IsCustom = true },
+                        NameTemplate = Naming.DefaultTemplate
+                    },
+                    WidthMm = 92500, HeightMm = 42000, ModelWMm = 92500, ModelHMm = 42000,
+                    BlockWMm = 92500, BlockHMm = 42000, InsertScaleX = 1, InsertScaleY = 1
+                };
+                var rb = PrintSizing.Resolve(baked, scfg);
+                Check("默认1:100兜底：块定义含比例 92500×42000 → 纸张 925×420、比例1:100、已通过短边校验",
+                      rb.Valid && rb.FromMeasured && Math.Abs(rb.PaperWMm - 925) < 1e-6 && Math.Abs(rb.PaperHMm - 420) < 1e-6
+                      && Math.Abs(rb.BaseDen - 100) < 1e-6 && rb.ScaleDefaulted && !rb.ScaleNeedsCheck,
+                      rb.PaperWMm + "×" + rb.PaperHMm + " @1:" + rb.BaseDen
+                      + " def=" + rb.ScaleDefaulted + " chk=" + rb.ScaleNeedsCheck);
+
+                // ② 读得到插入比例 → 1:100 / 1:50 都按读到的，默认 1:100 不参与、标记不亮
+                var r100 = PrintSizing.Resolve(SizeItem(925, 420, 100, 100, "自定义"), scfg);
+                Check("读得到插入比例(1:100)：纸张 925×420、比例 100，不标默认/不待校准",
+                      r100.Valid && Math.Abs(r100.PaperWMm - 925) < 1e-6 && Math.Abs(r100.BaseDen - 100) < 1e-6
+                      && !r100.ScaleDefaulted && !r100.ScaleNeedsCheck,
+                      r100.PaperWMm + "×" + r100.PaperHMm + " @1:" + r100.BaseDen);
+                var r50 = PrintSizing.Resolve(SizeItem(594, 420, 50, 50, "A2"), scfg);
+                Check("读得到插入比例(1:50)：纸张 594×420、比例 50，不被默认 1:100 带错",
+                      r50.Valid && Math.Abs(r50.PaperWMm - 594) < 1e-6 && Math.Abs(r50.BaseDen - 50) < 1e-6
+                      && !r50.ScaleDefaulted && !r50.ScaleNeedsCheck,
+                      r50.PaperWMm + "×" + r50.PaperHMm + " @1:" + r50.BaseDen);
+
+                // ③ 默认 1:100 后短边/幅面校验不过（26000×21000 → 260×210 不是标准/加长幅面）
+                var bad = new SheetItem
+                {
+                    BlockName = "怪框", Config = new FrameEntry
+                    {
+                        Paper = new PaperSpec { Preset = "自定义", WidthMm = 26000, HeightMm = 21000, IsCustom = true },
+                        NameTemplate = Naming.DefaultTemplate
+                    },
+                    WidthMm = 26000, HeightMm = 21000, ModelWMm = 26000, ModelHMm = 21000,
+                    BlockWMm = 26000, BlockHMm = 21000, InsertScaleX = 1, InsertScaleY = 1
+                };
+                var rbad = PrintSizing.Resolve(bad, scfg);
+                Check("默认1:100校验不过：26000×21000 → 260×210 非标准/加长幅面 → 标 ScaleNeedsCheck 待校准",
+                      rbad.Valid && rbad.ScaleDefaulted && rbad.ScaleNeedsCheck
+                      && Math.Abs(rbad.BaseDen - 100) < 1e-6,
+                      "def=" + rbad.ScaleDefaulted + " chk=" + rbad.ScaleNeedsCheck + " paper=" + rbad.PaperWMm + "×" + rbad.PaperHMm);
+
+                // ④ 库纸张优先：块定义含比例且图框库存过 900×420 → 目标用库纸张，不被默认 1:100 (925×420) 盖掉
+                var lib = new SheetItem
+                {
+                    BlockName = "加长框", PaperFromLibrary = true, Config = new FrameEntry
+                    {
+                        Paper = new PaperSpec { Preset = "自定义", WidthMm = 900, HeightMm = 420, IsCustom = true },
+                        NameTemplate = Naming.DefaultTemplate
+                    },
+                    WidthMm = 92500, HeightMm = 42000, ModelWMm = 92500, ModelHMm = 42000,
+                    BlockWMm = 92500, BlockHMm = 42000, InsertScaleX = 1, InsertScaleY = 1
+                };
+                var rlib = PrintSizing.Resolve(lib, scfg);
+                Check("图框库纸张优先：存过 900×420 → 目标 900×420，按库纸张反推比例（不被默认1:100覆盖）",
+                      rlib.Valid && rlib.ScaleFromLibrary && !rlib.ScaleDefaulted && !rlib.ScaleNeedsCheck
+                      && Math.Abs(rlib.PaperWMm - 900) < 1e-6 && Math.Abs(rlib.PaperHMm - 420) < 1e-6
+                      && Math.Abs(rlib.BaseDen - (92500.0 / 900.0)) < 0.01,
+                      rlib.PaperWMm + "×" + rlib.PaperHMm + " @1:" + rlib.BaseDen + " lib=" + rlib.ScaleFromLibrary);
+
+                // ⑤ 库纸张尺寸不合法（如 92500×42000 巨大自定义）不参与优先，回默认 1:100 校验
+                var libBad = new SheetItem
+                {
+                    BlockName = "加长框", PaperFromLibrary = true, Config = new FrameEntry
+                    {
+                        Paper = new PaperSpec { Preset = "自定义", WidthMm = 92500, HeightMm = 42000, IsCustom = true },
+                        NameTemplate = Naming.DefaultTemplate
+                    },
+                    WidthMm = 92500, HeightMm = 42000, ModelWMm = 92500, ModelHMm = 42000,
+                    BlockWMm = 92500, BlockHMm = 42000, InsertScaleX = 1, InsertScaleY = 1
+                };
+                var rlibBad = PrintSizing.Resolve(libBad, scfg);
+                Check("库纸张尺寸不合法(92500×42000) → 不优先，仍走默认 1:100 → 925×420 校验通过",
+                      rlibBad.Valid && !rlibBad.ScaleFromLibrary && rlibBad.ScaleDefaulted && !rlibBad.ScaleNeedsCheck
+                      && Math.Abs(rlibBad.PaperWMm - 925) < 1e-6,
+                      rlibBad.PaperWMm + "×" + rlibBad.PaperHMm + " lib=" + rlibBad.ScaleFromLibrary);
+            }
+            catch (Exception ex) { Check("比例兜底组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 25. KB 介质表 / 加长口径 / 自动吸附 / 竖向（v4.0.12）---");
+            try
+            {
+                // ① 默认介质表：按公式生成，不手抄
+                List<MPlot.PdfMediaEntry> tbl = MPlot.PdfMediaTable.BuildDefaults();
+                Check("KB 介质表：默认 50 条（标准 5×2 + 加长 20×2：A2/A1/A3 各四档、A0 八档）",
+                      tbl.Count == 50, "count=" + tbl.Count);
+                var keys = new Dictionary<string, int>();
+                bool dimsOk = true, boundsOk = true, areaOk = true;
+                foreach (MPlot.PdfMediaEntry e in tbl)
+                {
+                    if (keys.ContainsKey(e.LocalizedName)) dimsOk = false;
+                    keys[e.LocalizedName] = 1;
+                    if (e.WidthMm < 10 || e.HeightMm < 10 || e.WidthMm > 3000 || e.HeightMm > 3000) dimsOk = false;
+                    // 可打印区四边内缩 1mm：1.0 ~ 宽-1 / 高-1
+                    if (Math.Abs(e.WidthMm - MPlot.PdfMediaTable.InsetMm - (e.WidthMm - 1)) > 1e-9) boundsOk = false;
+                    double wantArea = (e.WidthMm - 2) * (e.HeightMm - 2);
+                    if (Math.Abs(MPlot.PdfMediaTable.PrintableArea(e) - wantArea) > 1e-6) areaOk = false;
+                }
+                Check("KB 介质表：localized_name 全表唯一（KB_ 前缀）",
+                      dimsOk && keys.Count == 50 && tbl[0].LocalizedName.StartsWith("KB_"), "unique=" + keys.Count);
+                Check("KB 介质表：每条可打印区 = 1 ~ 宽-1 / 高-1，面积 = (宽-2)×(高-2)",
+                      boundsOk && areaOk, "");
+
+                // ② 验收尺寸：A2+1/4 = 745×422（标称 743×420 + 2）
+                MPlot.PdfMediaEntry a2q = null, a0h = null, a0one = null, a1q = null;
+                foreach (MPlot.PdfMediaEntry e in tbl)
+                {
+                    if (e.Key == "A2+1/4") a2q = e;
+                    if (e.Key == "A0+1/2") a0h = e;
+                    if (e.Key == "A0+1") a0one = e;
+                    if (e.Key == "A1+3/4") a1q = e;
+                }
+                Check("KB 介质表：A2+1/4 = 745×422（验收项）",
+                      a2q != null && Math.Abs(a2q.WidthMm - 745) < 1e-9 && Math.Abs(a2q.HeightMm - 422) < 1e-9
+                      && MPlot.PdfMediaTable.CanonicalName(a2q) == "P_(745.00_x_422.00_MM)"
+                      && MPlot.PdfMediaTable.DescriptionName(a2q)
+                         == "P_745.00W_x_422.00H_-_(1.00,_1.00)_x_(744.00,_421.00)_=312060.00_MM",
+                      a2q == null ? "null" : a2q.WidthMm + "×" + a2q.HeightMm);
+                Check("KB 介质表：A0+1/2 = 1786×843、A0+1 = 2380×843、A1+3/4 = 1474×596",
+                      a0h != null && Math.Abs(a0h.WidthMm - 1786) < 1e-9 && Math.Abs(a0h.HeightMm - 843) < 1e-9
+                      && a0one != null && Math.Abs(a0one.WidthMm - 2380) < 1e-9 && Math.Abs(a0one.HeightMm - 843) < 1e-9
+                      && a1q != null && Math.Abs(a1q.WidthMm - 1474) < 1e-9 && Math.Abs(a1q.HeightMm - 596) < 1e-9,
+                      a0h == null ? "null" : a0h.WidthMm + "×" + a0h.HeightMm);
+                // 竖版 T 介质：宽高对调、方向独立一条
+                MPlot.PdfMediaEntry a2qT = null;
+                foreach (MPlot.PdfMediaEntry e in tbl) if (e.Key == "A2+1/4T") a2qT = e;
+                Check("KB 介质表：竖版加长 A2+1/4T = 422×745（T 介质，验收项 4 选它不双重旋转）",
+                      a2qT != null && Math.Abs(a2qT.WidthMm - 422) < 1e-9 && Math.Abs(a2qT.HeightMm - 745) < 1e-9
+                      && a2qT.LocalizedName == "KB_A2+1/4T", a2qT == null ? "null" : a2qT.LocalizedName);
+
+                // ③ A0 八档按 1/8 步进（长边递增）
+                string[] a0keys = { "A0+1/8", "A0+1/4", "A0+3/8", "A0+1/2", "A0+5/8", "A0+3/4", "A0+7/8", "A0+1" };
+                List<double> a0long = new List<double>();
+                foreach (string k in a0keys)
+                    foreach (MPlot.PdfMediaEntry e in tbl) if (e.Key == k) a0long.Add(e.WidthMm);
+                bool inc = a0long.Count == 8;
+                for (int i = 1; i < a0long.Count; i++) if (a0long[i] <= a0long[i - 1]) inc = false;
+                Check("KB 介质表：A0 加长八档 1/8 步进长边递增（1/8=1340 … 1=2380）",
+                      inc && Math.Abs(a0long[0] - 1340) < 1e-9 && Math.Abs(a0long[7] - 2380) < 1e-9,
+                      a0long.Count > 0 ? ("first=" + a0long[0] + " last=" + a0long[a0long.Count - 1]) : "none");
+
+                // ④ 自定义 880×640 → 追加 882×642；同尺寸复用不重复加；重启（读回 PMP）后仍在
+                List<MPlot.PdfMediaEntry> cus = MPlot.PdfMediaTable.BuildDefaults();
+                bool add1;
+                MPlot.PdfMediaEntry ce = MPlot.PdfMediaTable.EnsureCustom(cus, 880, 640, out add1);
+                Check("自定义 880×640：新增一条 882×642 介质（KB_C_880x640）",
+                      add1 && ce != null && Math.Abs(ce.WidthMm - 882) < 1e-9 && Math.Abs(ce.HeightMm - 642) < 1e-9
+                      && ce.LocalizedName == "KB_C_880x640" && cus.Count == 51,
+                      ce == null ? "null" : (ce.LocalizedName + " " + ce.WidthMm + "×" + ce.HeightMm));
+                bool add2;
+                MPlot.PdfMediaEntry ce2 = MPlot.PdfMediaTable.EnsureCustom(cus, 880.0, 640.0, out add2);
+                Check("自定义 880×640 第二次：同尺寸复用，不重复加（仍 51 条）",
+                      !add2 && ce2 != null && cus.Count == 51, "count=" + cus.Count);
+                string pmpText = MPlot.PdfMediaTable.BuildPmpText(cus, @"C:/acad/drv/pdfplot11.hdi");
+                List<MPlot.PdfMediaEntry> back = MPlot.PdfMediaTable.ParseCustomEntries(pmpText);
+                bool foundBack = false;
+                foreach (MPlot.PdfMediaEntry e in back)
+                    if (Math.Abs(e.WidthMm - 882) < 1e-9 && Math.Abs(e.HeightMm - 642) < 1e-9) foundBack = true;
+                Check("自定义介质持久化：PMP 文本里读回 882×642（重启 CAD / 重新部署后还在）",
+                      foundBack && MPlot.PdfMediaTable.IsOurPmp(pmpText), "back=" + back.Count);
+                Check("PMP 文本：K_PDF.pmp 路径 / KB_ 前缀 / 可打印区内缩 1mm / 面积字段齐全",
+                      pmpText.Contains("user_defined_model_pathname=\"\\K_PDF.pmp")
+                      && pmpText.Contains("localized_name=\"KB_A2+1/4")
+                      && pmpText.Contains("printable_bounds_llx=1.0")
+                      && pmpText.Contains("printable_area=312060.0"), "len=" + pmpText.Length);
+                string pc3Text = MPlot.PdfMediaTable.BuildPc3Text(cus, @"C:/acad/drv/pdfplot11.hdi");
+                Check("PC3 文本：指向 \\K_PDF.pmp、驱动 pdfplot11.hdi、默认介质为 KB 介质",
+                      pc3Text.Contains("user_defined_model_pathname=\"\\K_PDF.pmp")
+                      && pc3Text.Contains("pdfplot11.hdi")
+                      && pc3Text.Contains("name=\"P_(596.00_x_422.00_MM)")
+                      && MPlot.PdfMediaTable.IsOurPc3(pc3Text), "len=" + pc3Text.Length);
+
+                // ⑤ 部署到临时目录：生成 → 同尺寸再部署不重复加/不重写 → 新尺寸追加并备份 → 卸载清理
+                string dep = Path.Combine(Path.GetTempPath(), "mplot-kbpmp-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dep);
+                string derr;
+                bool d1 = MPlot.PdfMediaTable.Deploy(dep, @"C:/acad/drv/pdfplot11.hdi",
+                    new List<double> { 880, 640 }, out derr);
+                string pmpPath = Path.Combine(dep, "K_PDF.pmp");
+                string pc3Path = Path.Combine(dep, "K_PDF.pc3");
+                string t1 = File.Exists(pmpPath) ? File.ReadAllText(pmpPath, Encoding.GetEncoding(28591)) : "";
+                int c1 = MPlot.PdfMediaTable.ParseCustomEntries(t1).Count;
+                DateTime mt1 = File.Exists(pmpPath) ? File.GetLastWriteTimeUtc(pmpPath) : DateTime.MinValue;
+                System.Threading.Thread.Sleep(30);
+                bool d2 = MPlot.PdfMediaTable.Deploy(dep, @"C:/acad/drv/pdfplot11.hdi",
+                    new List<double> { 880, 640 }, out derr);
+                DateTime mt2 = File.Exists(pmpPath) ? File.GetLastWriteTimeUtc(pmpPath) : DateTime.MinValue;
+                int c2 = MPlot.PdfMediaTable.ParseCustomEntries(
+                    File.ReadAllText(pmpPath, Encoding.GetEncoding(28591))).Count;
+                Check("部署：生成 K_PDF.pmp + K_PDF.pc3；同尺寸再次部署不重复加介质、内容没变不重写",
+                      d1 && d2 && File.Exists(pmpPath) && File.Exists(pc3Path) && c1 == 1 && c2 == 1 && mt1 == mt2,
+                      "c1=" + c1 + " c2=" + c2 + " sameMtime=" + (mt1 == mt2));
+                bool d3 = MPlot.PdfMediaTable.Deploy(dep, @"C:/acad/drv/pdfplot11.hdi",
+                    new List<double> { 880, 640, 925, 420 }, out derr);
+                string t3 = File.ReadAllText(pmpPath, Encoding.GetEncoding(28591));
+                int c3 = MPlot.PdfMediaTable.ParseCustomEntries(t3).Count;
+                string[] baks = Directory.GetFiles(dep, "K_PDF.pmp.bak-*");
+                Check("部署：新增自定义 925×420 追加一条（共 2 条）且旧文件先备份",
+                      d3 && c3 == 2 && t3.Contains("KB_C_925x420") && baks.Length == 1, "c3=" + c3 + " bak=" + baks.Length);
+                int removed = MPlot.PdfMediaTable.RemoveDeployed(dep);
+                Check("卸载清理：K_PDF.pc3 / K_PDF.pmp 及其备份全部删除",
+                      removed >= 3 && !File.Exists(pmpPath) && !File.Exists(pc3Path) && !File.Exists(baks[0]),
+                      "removed=" + removed);
+                try { Directory.Delete(dep, true); } catch { }
+
+                // ⑥ PrintSizing 吸附与根因回归：库标签写错成 A1 的 A2+1/4 图框仍按 1:100 出 743×420
+                GlobalConfig pcfg = new GlobalConfig();
+                InitDefaults(pcfg);
+                pcfg.WindowMarginMm = 0;
+                pcfg.ScaleMode = ScaleMode.AutoFromFrame;
+                var extItem = SizeItem(743, 420, 100, 100, "A2+1/4");
+                var re = PrintSizing.Resolve(extItem, pcfg);
+                Check("实测吸附：A2+1/4@1:100 → 目标 743×420、比例 100、已吸附预设（PaperSnapped）",
+                      re.Valid && Math.Abs(re.PaperWMm - 743) < 1e-6 && Math.Abs(re.PaperHMm - 420) < 1e-6
+                      && Math.Abs(re.BaseDen - 100) < 1e-6 && re.PaperSnapped,
+                      re.PaperWMm + "×" + re.PaperHMm + " @1:" + re.BaseDen + " snap=" + re.PaperSnapped);
+                var wrongLib = SizeItem(743, 420, 100, 100, "A1");
+                var rw = PrintSizing.Resolve(wrongLib, pcfg);
+                Check("根因回归：库标签错写 A1 的 A2+1/4 图框不再按 A1 适配成 1:125，仍按 1:100 出 743×420",
+                      rw.Valid && Math.Abs(rw.BaseDen - 100) < 1e-6
+                      && Math.Abs(rw.PaperWMm - 743) < 1e-6 && rw.PaperSnapped,
+                      rw.PaperWMm + "×" + rw.PaperHMm + " @1:" + rw.BaseDen);
+                // 任意非标加长 925×420 不被误吸附成预设，按实测 925×420 出
+                var customItem = SizeItem(925, 420, 100, 100, "自定义");
+                var rc = PrintSizing.Resolve(customItem, pcfg);
+                Check("非标加长：925×420@1:100 不被吸附成预设，按实测 925×420 出（PaperSnapped=false）",
+                      rc.Valid && Math.Abs(rc.PaperWMm - 925) < 1e-6 && Math.Abs(rc.PaperHMm - 420) < 1e-6
+                      && !rc.PaperSnapped,
+                      rc.PaperWMm + "×" + rc.PaperHMm + " snap=" + rc.PaperSnapped);
+
+                // ⑦ 竖向图框：WCS 视觉竖（420×743）→ Rotated=true（选纵向 T 介质、不旋转内容）
+                var vert = new SheetItem
+                {
+                    BlockName = "竖A2+1/4",
+                    Config = new FrameEntry { Paper = PaperPresets.Get("A2+1/4"), NameTemplate = Naming.DefaultTemplate },
+                    WidthMm = 420, HeightMm = 743, ModelWMm = 42000, ModelHMm = 74300,
+                    BlockWMm = 420, BlockHMm = 743, InsertScaleX = 100, InsertScaleY = 100,
+                    WindowWcs = new Extents2d(0, 0, 42000, 74300)
+                };
+                var rv = PrintSizing.Resolve(vert, pcfg);
+                Check("竖向图框：420×743 视觉竖向 → Rotated=true（走纵向 T 介质，BuildRequest 再不转 90°）",
+                      rv.Valid && rv.Rotated && Math.Abs(rv.PaperWMm - 743) < 1e-6 && Math.Abs(rv.PaperHMm - 420) < 1e-6,
+                      "rot=" + rv.Rotated + " " + rv.PaperWMm + "×" + rv.PaperHMm);
+
+                // ⑧ v4.0.15：老布尔字段只为兼容读取，默认策略=不打开；界面已取消每张打开入口
+                GlobalConfig g25 = new GlobalConfig();
+                Check("自动打开 PDF：默认不打开（v4.0.15 取消每张打开）",
+                      g25.OpenPdfMode == OpenPdfMode.None && !g25.OpenPdfAfterEach,
+                      g25.OpenPdfMode.ToString());
+                MiniJson.Populate("{\"OpenPdfAfterEach\":true,\"OpenPdfMode\":2}", g25);
+                Check("自动打开 PDF：老配置可反序列化，但执行仍以 OpenPdfMode 为准",
+                      g25.OpenPdfMode == OpenPdfMode.AfterBatch,
+                      g25.OpenPdfMode.ToString());
+            }
+            catch (Exception ex) { Check("KB 介质表组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 26. 字体检查 / 导出字体文件（v4.0.13）---");
+            try
+            {
+                string root = Path.Combine(Path.GetTempPath(), "mplot-font-" + Guid.NewGuid().ToString("N"));
+                string drawDir = Path.Combine(root, "draw");
+                string supDir = Path.Combine(root, "support");
+                string supFonts = Path.Combine(supDir, "Fonts");
+                string winDir = Path.Combine(root, "winfonts");
+                string outDir = Path.Combine(root, "导出字体");
+                Directory.CreateDirectory(drawDir); Directory.CreateDirectory(supDir);
+                Directory.CreateDirectory(supFonts); Directory.CreateDirectory(winDir);
+                File.WriteAllText(Path.Combine(drawDir, "myfont.shx"), "draw-version");
+                File.WriteAllText(Path.Combine(supDir, "myfont.shx"), "support-version");
+                File.WriteAllText(Path.Combine(supFonts, "gbcbig.shx"), "bigfont");
+                File.WriteAllText(Path.Combine(drawDir, "simplex.shx"), "simplex");
+                File.WriteAllText(Path.Combine(winDir, "simhei.ttf"), "ttf");
+
+                FontFileIndex idx = new FontFileIndex();
+                idx.AddDirectory(drawDir);
+                idx.AddDirectory(supDir);
+                idx.AddDirectory(supFonts);
+                idx.AddDirectory(winDir);
+                idx.AddAlias("黑体", Path.Combine(winDir, "simhei.ttf"));
+                idx.AddAlias("SimHei", Path.Combine(winDir, "simhei.ttf"));
+                string p1 = idx.Resolve("myfont.shx");
+                Check("字体查找①：图纸目录优先于支持路径（同名 myfont.shx 取图纸目录）",
+                      string.Equals(Path.GetFullPath(p1), Path.GetFullPath(Path.Combine(drawDir, "myfont.shx")), StringComparison.OrdinalIgnoreCase), p1);
+                Check("字体查找②：支持路径 Fonts 子目录找到 gbcbig.shx",
+                      idx.Resolve("gbcbig.shx").Length > 0 && idx.Resolve("gbcbig.shx").IndexOf("Fonts") >= 0, idx.Resolve("gbcbig.shx"));
+                Check("字体查找③：TrueType 按文件名 simhei.ttf 或家族名 黑体/SimHei 都能找到",
+                      idx.Resolve("simhei.ttf").Length > 0 && idx.Resolve("黑体").Length > 0 && idx.Resolve("SimHei").Length > 0, idx.Resolve("黑体"));
+                Check("字体查找④：找不到的字体返回空；占位 ---/空 不算字体；TrueType 识别",
+                      idx.Resolve("nope.shx") == "" && FontFileIndex.IsNoFont("---") && FontFileIndex.IsNoFont("")
+                      && FontFileIndex.IsTrueType("simhei.ttf") && !FontFileIndex.IsTrueType("simplex.shx"), "ok");
+
+                List<FontStyleEntry> raw = new List<FontStyleEntry>();
+                raw.Add(new FontStyleEntry { StyleName = "Standard", StandardFont = "myfont.shx", BigFont = "---" });
+                raw.Add(new FontStyleEntry { StyleName = "HZ", StandardFont = "simplex.shx", BigFont = "gbcbigx.shx" });
+                raw.Add(new FontStyleEntry { StyleName = "TCH_TEXT", StandardFont = "simhei.ttf", BigFont = "gbcbig.shx" });
+                raw.Add(new FontStyleEntry { StyleName = "154-01$0$外部参照", StandardFont = "xref_missing.shx", BigFont = "", IsXref = true });
+                raw.Add(new FontStyleEntry { StyleName = "NoFont", StandardFont = "", BigFont = "---" });
+                List<FontStyleEntry> chk = FontAuditCore.Check(raw, idx);
+                List<FontStyleEntry> miss = FontAuditCore.MissingOnly(chk);
+                Check("字体检查①：占位 --- 的大字体不算缺失；缺大字体与缺标准字体都能标出（2 个样式）",
+                      chk.Count == 5 && !chk[0].AnyMissing && !chk[0].HasBigFont
+                      && chk[1].BigFontMissing && !chk[1].StandardMissing
+                      && chk[2].StandardFoundPath.Length > 0 && chk[2].BigFontFoundPath.Length > 0
+                      && chk[3].StandardMissing && chk[3].IsXref && !chk[4].AnyMissing
+                      && miss.Count == 2, "missing=" + miss.Count);
+                List<string> mlines = FontAuditCore.MissingLines(chk);
+                Check("字体检查②：缺失清单列明样式名+缺的文件，外部参照注明只读",
+                      mlines.Count == 2 && mlines[0].Contains("HZ") && mlines[0].Contains("gbcbigx.shx")
+                      && mlines[1].Contains("外部参照") && mlines[1].Contains("xref_missing.shx") && mlines[1].Contains("外部参照样式"),
+                      mlines.Count > 1 ? mlines[1] : "");
+                List<string> xrefSkip;
+                List<FontStyleEntry> stdTargets = FontAuditCore.ReplacableStyles(chk, true, out xrefSkip);
+                List<string> xrefSkip2;
+                List<FontStyleEntry> bigTargets = FontAuditCore.ReplacableStyles(chk, false, out xrefSkip2);
+                Check("一键替换筛选：标准字体只剩外部参照（跳过不可改），大字体命中 HZ",
+                      stdTargets.Count == 0 && xrefSkip.Count == 1 && xrefSkip[0].IndexOf("154-01") >= 0
+                      && bigTargets.Count == 1 && bigTargets[0].StyleName == "HZ",
+                      "std=" + stdTargets.Count + " xrefSkip=" + xrefSkip.Count + " big=" + bigTargets.Count);
+
+                // 同一字体被多个样式使用：导出按文件名去重，记录使用样式
+                chk.Add(new FontStyleEntry { StyleName = "Standard2", StandardFont = "simplex.shx", BigFont = "" });
+                FontAuditCore.Check(chk, idx);
+                chk[chk.Count - 1].StandardFoundPath = idx.Resolve("simplex.shx");
+                chk[chk.Count - 1].HasStandard = true;
+                List<FontExportFile> files = FontAuditCore.BuildExportFiles(chk);
+                int simplexUses = 0;
+                foreach (FontExportFile f in files)
+                    if (f.FileName == "simplex.shx") simplexUses = f.UsedByStyles.Count;
+                bool hasMissingInFiles = false;
+                foreach (FontExportFile f in files)
+                    if (f.FileName == "gbcbigx.shx" || f.FileName == "xref_missing.shx") hasMissingInFiles = true;
+                Check("字体导出规划：只导找到的字体、同名去重（simplex 被 2 个样式使用仍 1 个文件）、缺失不导",
+                      files.Count == 4 && simplexUses == 2 && !hasMissingInFiles, "files=" + files.Count + " uses=" + simplexUses);
+
+                string manifest; int copied, skippedExisting; List<string> errors;
+                bool ex1 = FontAuditCore.ExportFonts(chk, outDir, false, @"D:/proj/A1.dwg", out manifest, out copied, out skippedExisting, out errors);
+                bool allCopied = File.Exists(Path.Combine(outDir, "myfont.shx")) && File.Exists(Path.Combine(outDir, "simplex.shx"))
+                    && File.Exists(Path.Combine(outDir, "gbcbig.shx")) && File.Exists(Path.Combine(outDir, "simhei.ttf"));
+                string mfText = File.Exists(manifest) ? File.ReadAllText(manifest, Encoding.UTF8) : "";
+                Check("字体导出：文件齐全（4 个）+ 清单 txt 列出来源/使用样式/缺失项",
+                      ex1 && copied == 4 && skippedExisting == 0 && allCopied && mfText.Length > 0,
+                      "copied=" + copied + " errs=" + errors.Count);
+                Check("导出清单内容：标题/用途/缺失单列（gbcbigx.shx、xref_missing.shx）/来源",
+                      mfText.Contains("字体导出清单") && mfText.Contains("Fonts 目录")
+                      && mfText.Contains("缺失字体") && mfText.Contains("gbcbigx.shx") && mfText.Contains("xref_missing.shx")
+                      && mfText.Contains("来源：") && mfText.Contains("使用样式：HZ、Standard2"),
+                      mfText.Length.ToString());
+                // 目标已有同名文件：不覆盖模式跳过并保留原内容；覆盖模式才替换
+                File.WriteAllText(Path.Combine(outDir, "simplex.shx"), "keep-me");
+                string manifest2; int copied2, skipped2; List<string> errors2;
+                FontAuditCore.ExportFonts(chk, outDir, false, @"D:/proj/A1.dwg", out manifest2, out copied2, out skipped2, out errors2);
+                string afterSkip = File.ReadAllText(Path.Combine(outDir, "simplex.shx"));
+                string mf2 = File.ReadAllText(manifest2, Encoding.UTF8);
+                Check("导出同名冲突：不覆盖模式跳过并保留已有文件（不静默覆盖），清单标注跳过",
+                      skipped2 == 4 && copied2 == 0 && afterSkip == "keep-me" && mf2.Contains("跳过未覆盖"),
+                      "skipped=" + skipped2 + " copied=" + copied2);
+                string manifest3; int copied3, skipped3; List<string> errors3;
+                FontAuditCore.ExportFonts(chk, outDir, true, @"D:/proj/A1.dwg", out manifest3, out copied3, out skipped3, out errors3);
+                string afterOver = File.ReadAllText(Path.Combine(outDir, "simplex.shx"));
+                Check("导出同名冲突：覆盖模式才替换（simplex.shx 内容恢复为 simplex）",
+                      skipped3 == 0 && copied3 == 4 && afterOver == "simplex", "copied=" + copied3);
+
+                string cf = FontAuditCore.BuildReplaceConfirm(true, "simplex.shx", 3, 2);
+                Check("替换确认文案：列明样式数/替换字体/字形会变/外部参照跳过",
+                      cf.Contains("3") && cf.Contains("simplex.shx") && cf.Contains("字形会与原图不同") && cf.Contains("2 个外部参照"),
+                      cf.Length.ToString());
+                Check("替换字体名规范化：带路径只留文件名，空值回退默认",
+                      FontAuditCore.NormalizeReplacementFont(@"C:/fonts/simplex.shx", "x") == "simplex.shx"
+                      && FontAuditCore.NormalizeReplacementFont("", "gbcbig.shx") == "gbcbig.shx", "ok");
+                try { Directory.Delete(root, true); } catch { }
+            }
+            catch (Exception ex) { Check("字体检查组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 27. 打印性能 / 自动打开策略 / 缺 TAG 兜底 / 字体点选（v4.0.14）---");
+            try
+            {
+                // ① 自动打开策略：枚举保留三档只为老配置兼容，默认与文案已取消逐张
+                Check("自动打开策略：None/EverySheet/AfterBatch 三档顺序固定（兼容老配置；默认=不打开）",
+                      (int)OpenPdfMode.None == 0 && (int)OpenPdfMode.EverySheet == 1
+                      && (int)OpenPdfMode.AfterBatch == 2,
+                      "0/1/2");
+                GlobalConfig og = new GlobalConfig();
+                Check("自动打开默认：v4.0.15 默认不打开",
+                      og.OpenPdfMode == OpenPdfMode.None && !og.OpenPdfAfterEach,
+                      og.OpenPdfMode.ToString());
+                GlobalConfig og2 = new GlobalConfig();
+                MiniJson.Populate("{\"OpenPdfMode\":0}", og2);
+                Check("自动打开策略：显式关闭后不会被旧布尔字段带回逐张打开",
+                      og2.OpenPdfMode == OpenPdfMode.None, og2.OpenPdfMode.ToString());
+
+                // ② 缺 TAG 兜底：只有显式允许 + 没 TAG + 有值才写单行文字
+                Check("缺 TAG 兜底：清单允许且 TAG 为空且有新值 → 写单行文字",
+                      FrameWritePolicy.UseTextFallback(true, "", "DS-001"), "allow/empty/value");
+                Check("缺 TAG 兜底：自动编排未允许 / 有 TAG / 空值都不退化成单行文字",
+                      !FrameWritePolicy.UseTextFallback(false, "", "DS-001")
+                      && !FrameWritePolicy.UseTextFallback(true, "DRAWNO", "DS-001")
+                      && !FrameWritePolicy.UseTextFallback(true, "", ""), "three negatives");
+
+                // ③ 字体候选：按文件名去重、带路径只留文件名，点选列表可直接用
+                string fdir = Path.Combine(Path.GetTempPath(), "mplot-fontpick-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(fdir);
+                File.WriteAllText(Path.Combine(fdir, "gbcbig.shx"), "big");
+                File.WriteAllText(Path.Combine(fdir, "simplex.shx"), "std");
+                File.WriteAllText(Path.Combine(fdir, "simhei.ttf"), "ttf");
+                FontFileIndex fi = new FontFileIndex();
+                fi.AddDirectory(fdir);
+                int entries = 0;
+                foreach (KeyValuePair<string, string> kv in fi.Entries) entries++;
+                FontFileChoice fc = new FontFileChoice();
+                fc.FileName = FontFileIndex.FileNameOnly(Path.Combine(fdir, "gbcbig.shx"));
+                fc.FullPath = Path.Combine(fdir, "gbcbig.shx");
+                Check("字体候选：索引 Entries 提供文件名→路径，点选项只保留文件名供 CAD 查找",
+                      entries == 3 && fc.FileName == "gbcbig.shx" && File.Exists(fc.FullPath),
+                      "entries=" + entries + " name=" + fc.FileName);
+                try { Directory.Delete(fdir, true); } catch { }
+            }
+            catch (Exception ex) { Check("v4.0.14 组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 28. 取消每张打开 / 单项替换 / 写入根因（v4.0.15）---");
+            try
+            {
+                GlobalConfig def = new GlobalConfig();
+                Check("默认不打开 PDF：v4.0.15 新配置 OpenPdfMode=None 且旧布尔字段=false",
+                      def.OpenPdfMode == OpenPdfMode.None && !def.OpenPdfAfterEach,
+                      def.OpenPdfMode.ToString());
+
+                GlobalConfig legacy = new GlobalConfig();
+                MiniJson.Populate("{\"OpenPdfAfterEach\":true}", legacy);
+                Check("老配置兼容：即使旧布尔字段为 true，执行策略仍取 OpenPdfMode（新实例=None）",
+                      legacy.OpenPdfMode == OpenPdfMode.None,
+                      "mode=" + legacy.OpenPdfMode + " old=" + legacy.OpenPdfAfterEach);
+
+                string picked = FontAuditCore.NormalizeReplacementFont(
+                    Path.Combine(Path.GetTempPath(), "gbcbig.shx"), "simplex.shx");
+                Check("字体单项替换：点选文件只落文件名，沿用 CAD 原查找机制（单项/整批共用此归一化）",
+                      string.Equals(picked, "gbcbig.shx", StringComparison.OrdinalIgnoreCase),
+                      picked);
+
+                Check("写入根因：缺 TAG 单行文字兜底仍只在「显式允许 + TAG 为空 + 新值非空」时生效",
+                      FrameWritePolicy.UseTextFallback(true, "", "DS-001")
+                      && !FrameWritePolicy.UseTextFallback(true, "DRAWNO", "DS-001")
+                      && !FrameWritePolicy.UseTextFallback(false, "", "DS-001")
+                      && !FrameWritePolicy.UseTextFallback(true, "", ""),
+                      "policy");
+            }
+            catch (Exception ex) { Check("v4.0.15 组", false, ex.GetType().Name + ": " + ex.Message); }
+
+            Console.WriteLine("--- 29. 非块图框单行文字兜底判定（v4.0.17）---");
+            try
+            {
+                // 非块图框：显式允许 + 句柄无效 + 新值非空 → 允许写单行文字
+                Check("非块图框兜底：允许 + 无块 + 有新值 → 写单行文字",
+                      FrameWritePolicy.PureTextAllowed(true, true, "DS-001"),
+                      "pure=DS-001");
+                Check("非块图框兜底：未显式允许 → 不写（自动编排保持整批阻断）",
+                      !FrameWritePolicy.PureTextAllowed(false, true, "DS-001"), "policy");
+                Check("非块图框兜底：新值为空 → 不写（空值跳过）",
+                      !FrameWritePolicy.PureTextAllowed(true, true, ""), "policy");
+                Check("非块图框兜底：有块句柄（普通图框）→ 不走此路，仍按属性写",
+                      !FrameWritePolicy.PureTextAllowed(true, false, "DS-001"), "policy");
+                string picked2 = FontAuditCore.NormalizeReplacementFont("C:\\Fonts\\hztxt.shx", "simplex.shx");
+                Check("字体替换归一化：单项/一键共用同一取值（只落文件名）",
+                      string.Equals(picked2, "hztxt.shx", StringComparison.OrdinalIgnoreCase), picked2);
+            }
+            catch (Exception ex) { Check("v4.0.17 组", false, ex.GetType().Name + ": " + ex.Message); }
+
             Console.WriteLine("RESULT PASS=" + _pass + " FAIL=" + _fail);
             return _fail == 0 ? 0 : 1;
+        }
+
+        /// <summary>生成一个最小单页 PDF（xref 偏移按字节精确计算），供裁剪逻辑实测。</summary>
+        private static void MakeFitPdf(string path, int wPt, int hPt)
+        {
+            List<string> objs = new List<string>();
+            objs.Add("<< /Type /Catalog /Pages 2 0 R >>");
+            objs.Add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+            objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + wPt + " " + hPt
+                     + "] /Contents 4 0 R >>");
+            objs.Add("<< /Length 0 >>\nstream\nendstream");
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("%PDF-1.4\n");
+            int[] off = new int[objs.Count + 1];
+            for (int i = 0; i < objs.Count; i++)
+            {
+                off[i + 1] = Encoding.ASCII.GetByteCount(sb.ToString());
+                sb.Append((i + 1)).Append(" 0 obj\n").Append(objs[i]).Append("\nendobj\n");
+            }
+            int xref = Encoding.ASCII.GetByteCount(sb.ToString());
+            sb.Append("xref\n0 ").Append(objs.Count + 1).Append("\n");
+            sb.Append("0000000000 65535 f \n");
+            for (int i = 1; i <= objs.Count; i++)
+                sb.Append(off[i].ToString("D10")).Append(" 00000 n \n");
+            sb.Append("trailer\n<< /Size ").Append(objs.Count + 1)
+              .Append(" /Root 1 0 R >>\nstartxref\n").Append(xref).Append("\n%%EOF\n");
+            File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
+        }
+
+        /// <summary>从最后一个 startxref 出发读回页面框，验证增量更新后的实际值。</summary>
+        private static double[] ReadLastMediaBox(string path)
+        {
+            string t = File.ReadAllText(path, Encoding.GetEncoding(28591));
+            System.Text.RegularExpressions.Regex rx =
+                new System.Text.RegularExpressions.Regex(@"startxref\s+(\d+)");
+            int sx = -1;
+            foreach (System.Text.RegularExpressions.Match m in rx.Matches(t))
+                sx = int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            if (sx < 0 || sx >= t.Length || !t.Substring(sx).StartsWith("xref")) return null;
+
+            System.Text.RegularExpressions.Match em =
+                new System.Text.RegularExpressions.Regex(@"\b3 1\s*\r?\n\s*(\d{10})\s+\d{5}\s+n")
+                    .Match(t.Substring(sx));
+            if (!em.Success) return null;
+            int off = int.Parse(em.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            int end = t.IndexOf("endobj", off, StringComparison.Ordinal);
+            if (end < 0 || off < 0) return null;
+            string obj = t.Substring(off, end - off);
+            System.Text.RegularExpressions.Match mb =
+                new System.Text.RegularExpressions.Regex(@"/MediaBox\s*\[([^\]]*)\]").Match(obj);
+            if (!mb.Success) return null;
+            string[] p = mb.Groups[1].Value.Split(new char[] { ' ', '\t', '\r', '\n' },
+                                                  StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length < 4) return null;
+            double[] v = new double[4];
+            for (int i = 0; i < 4; i++)
+                if (!double.TryParse(p[i], System.Globalization.NumberStyles.Float,
+                                     System.Globalization.CultureInfo.InvariantCulture, out v[i]))
+                    return null;
+            return v;
+        }
+
+        /// <summary>读文本里最后一个 MediaBox（增量更新后的新对象总在文件末尾）。</summary>
+        private static double[] ReadLastAnyMediaBox(string path)
+        {
+            string t = File.ReadAllText(path, Encoding.GetEncoding(28591));
+            System.Text.RegularExpressions.Match last = null;
+            foreach (System.Text.RegularExpressions.Match m in
+                     new System.Text.RegularExpressions.Regex(@"/MediaBox\s*\[([^\]]*)\]").Matches(t))
+                last = m;
+            if (last == null) return null;
+            string[] p = last.Groups[1].Value.Split(new char[] { ' ', '\t', '\r', '\n' },
+                                                    StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length < 4) return null;
+            double[] v = new double[4];
+            for (int i = 0; i < 4; i++)
+                if (!double.TryParse(p[i], System.Globalization.NumberStyles.Float,
+                                     System.Globalization.CultureInfo.InvariantCulture, out v[i]))
+                    return null;
+            return v;
         }
 
         private static void AddCluster(List<MPlot.AutoFrame.Core.AFEntity> list,

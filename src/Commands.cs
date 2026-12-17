@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 using Autodesk.AutoCAD.Runtime;
 // 本机 AutoCAD 2014 的 acdbmgd 里也有 Autodesk.AutoCAD.Runtime.Exception，
@@ -229,6 +230,19 @@ namespace MPlot
             catch { return false; }
         }
 
+        /// <summary>★ v4.0.13：自动编排写入图框属性后，若同一张图的批打清单还开着，提示清单数据可能过期。</summary>
+        internal static void NotifyExternalFrameWrite(Autodesk.AutoCAD.ApplicationServices.Document doc)
+        {
+            try
+            {
+                if (_modelessBatch == null || _batchDoc == null || doc == null) return;
+                if (!object.ReferenceEquals(_batchDoc, doc)) return;
+                if (_modelessBatch.IsDisposed) return;
+                _modelessBatch.NotifyExternalFrameWrite();
+            }
+            catch { }
+        }
+
         internal static void CloseBatchForm()
         {
             FrameBatchForm f = _modelessBatch;
@@ -308,6 +322,7 @@ namespace MPlot
             {
                 Func<Action<int, int, string>, Func<bool>, BatchResult> job = work;
                 BatchResult r = null;
+                bool openedOut = false;
                 while (true)
                 {
                     pf.ResetCancel();
@@ -326,6 +341,12 @@ namespace MPlot
                         AcCore.DocumentManager.MdiActiveDocument;
                     if (jobDoc != null) { using (jobDoc.LockDocument()) { r = job(prog, canceled); } }
                     else r = job(prog, canceled);
+                    // ★ v4.0.10：导出成功后自动打开输出文件夹（设置里可关）；重试轮不重复弹。
+                    if (!openedOut && r != null && r.Success > 0 && GlobalConfig.Current.OpenOutputFolder)
+                    {
+                        openedOut = true;
+                        OpenOutputFolderQuiet(r.OutputDir);
+                    }
                     pf.Hide();
                     System.Windows.Forms.Application.DoEvents();
                     ResultAction act = ShowResult(r, title);
@@ -349,6 +370,21 @@ namespace MPlot
             finally { pf.Dispose(); }
         }
 
+        /// <summary>v4.0.10：导出完成后用资源管理器打开输出目录；失败只记日志，绝不影响导出结果。</summary>
+        internal static void OpenOutputFolderQuiet(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir)) return;
+                System.Diagnostics.ProcessStartInfo psi =
+                    new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + dir + "\"");
+                psi.UseShellExecute = true;
+                System.Diagnostics.Process.Start(psi);
+                Logger.Info("导出完成：已自动打开输出文件夹 " + dir);
+            }
+            catch (Exception ex) { Logger.Verbose("自动打开输出文件夹失败（忽略）：" + ex.Message); }
+        }
+
         private static ResultAction ShowResult(BatchResult r, string title)
         {
             if (r == null) return ResultAction.None;
@@ -359,7 +395,7 @@ namespace MPlot
             catch (Exception ex) { Logger.Warn("结果窗口显示失败：" + ex.Message); return ResultAction.None; }
         }
 
-        /// <summary>需要往 DWG 里插入原生 TABLE 时，先在 CAD 里点一个位置（必须在窗口关闭后）。</summary>
+        /// <summary>需要往 DWG 里生成目录（普通直线+文字）时，先在 CAD 里点一个左上角位置（必须在窗口关闭后）。</summary>
         /// <summary>
         /// 把导出确认页（图框型清单 / 手动框选清单）上的合并选项写回配置。
         /// 必须在用户点了确认之后才写；取消时设置不动。写回后保存，下次打开确认页仍显示上次的选择。
@@ -374,8 +410,8 @@ namespace MPlot
         }
 
         /// <summary>
-        /// 需要往 DWG 里插入原生 TABLE 时，先在 CAD 里点一个位置（必须在窗口关闭后）。
-        /// ★ Esc = 取消整批导出（审计 P0-15）：旧实现把 Esc 和回车都当原点继续导出，拦不住。
+        /// 需要往 DWG 里生成图面目录（普通直线+文字，非 Table）时，先点一个左上角位置（必须在窗口关闭后）。
+        /// ★ Esc = 取消整批导出 / 取消生成目录（审计 P0-15）：旧实现把 Esc 和回车都当原点继续导出，拦不住。
         /// </summary>
         private static Point3d? AskTablePoint(out bool cancelled)
         {
@@ -383,8 +419,8 @@ namespace MPlot
             GlobalConfig cfg = GlobalConfig.Current;
             if (!cfg.CatalogTable) return null;
             if (!cfg.TableAskForInsertPoint) return Point3d.Origin;
-            AcadUtil.Say("请在图纸上点选「图纸目录表格」的插入位置（回车 = 原点 0,0；Esc = 取消导出）");
-            return AcadUtil.PickPointEx("指定图纸目录表格插入点（回车用原点，Esc 取消导出）: ", out cancelled);
+            AcadUtil.Say("请在图纸上点取「图纸目录」左上角插入位置（直线+文字逐格绘制；回车 = 原点 0,0；Esc = 取消）");
+            return AcadUtil.PickPointEx("指定图纸目录左上角插入点（回车用原点，Esc 取消）: ", out cancelled);
         }
 
         private static Point3d? AskTablePoint()
@@ -646,14 +682,55 @@ namespace MPlot
                                     BlockReference br = obj as BlockReference;
                                     if (br != null)
                                     {
-                                        Extents3d bex = br.GeometricExtents;
+                                        // ★ v4.0.4 真机修复（点 A1 图框「没反应」）：
+                                        //   旧代码裸调 br.GeometricExtents，天正自定义/动态块会抛 eInvalidExtents，
+                                        //   被外层 catch 吞掉 → 这个图框被静默忽略、不进白名单，用户看着就是「点了没反应」。
+                                        //   扫描入口早用 AcadUtil.FrameExtentsEx（块定义几何×变换 + 参照兜底），
+                                        //   这里改成同一套稳健取法，并从块定义拿真实块名（动态块匿名名认不出库）。
+                                        string bname = "";
+                                        try { bname = AcadUtil.EffectiveBlockName(br, tr); } catch { }
+                                        if (string.IsNullOrEmpty(bname)) { try { bname = br.Name; } catch { } }
+                                        FrameEntry cfgEntry = FrameScanner.FindConfig(lib, bname);
+                                        bool known = cfgEntry != null;
+
+                                        Extents3d? bexOpt = null;
+                                        AcadUtil.FrameExtentsInfo fex = AcadUtil.FrameExtentsEx(br, tr, null);
+                                        if (fex != null)
+                                        {
+                                            Extents3d fx = fex.Extents;
+                                            double tx = Math.Abs(fx.MaxPoint.X - fx.MinPoint.X);
+                                            double ty = Math.Abs(fx.MaxPoint.Y - fx.MinPoint.Y);
+                                            if (tx > 1e-6 && ty > 1e-6) bexOpt = fx;
+                                        }
+                                        // 定义法、参照法都取不到（纯代理对象/动态块全隐藏）：若块已在图框库登记，
+                                        // 用库里登记的幅面尺寸 × 插入比例造一个以插入点为中心的真实范围，
+                                        // 保证「点谁收谁」——否则这张图框永远进不了清单。
+                                        if (!bexOpt.HasValue && known && cfgEntry.Paper != null
+                                            && cfgEntry.Paper.WidthMm > 0 && cfgEntry.Paper.HeightMm > 0)
+                                        {
+                                            double mmPerUnit = AcadUtil.MmPerUnit(br.Database);
+                                            Scale3d sc = AcadUtil.InsertionScale(br);
+                                            double w = cfgEntry.Paper.WidthMm / mmPerUnit * sc.X;
+                                            double h = cfgEntry.Paper.HeightMm / mmPerUnit * sc.Y;
+                                            Point3d ip = br.Position;
+                                            bexOpt = new Extents3d(
+                                                new Point3d(ip.X - w / 2, ip.Y - h / 2, ip.Z),
+                                                new Point3d(ip.X + w / 2, ip.Y + h / 2, ip.Z));
+                                            Logger.Info("点选兜底：块「" + bname + "」外框取不到，"
+                                                + "按图框库登记幅面造范围 " + w.ToString("F1") + "×" + h.ToString("F1"));
+                                        }
+
+                                        if (!bexOpt.HasValue)
+                                        {
+                                            ignored++;
+                                            Logger.Verbose("选择过滤：块「" + bname + "」外框取不到且库未登记幅面，已忽略");
+                                            continue;
+                                        }
+                                        Extents3d bex = bexOpt.Value;
                                         double cw = Math.Abs(bex.MaxPoint.X - bex.MinPoint.X);
                                         double ch = Math.Abs(bex.MaxPoint.Y - bex.MinPoint.Y);
-                                        // ★ 根因修复：图框库块名 或 标准幅面尺寸判据，二者满足其一才收；
-                                        //   设备块/符号块/嵌套块在这里就被排除，不进 regions、不画编号。
-                                        string bname = "";
-                                        try { bname = br.Name; } catch { }
-                                        bool known = FrameScanner.FindConfig(lib, bname) != null;
+                                        // 图框库块名 或 标准幅面尺寸判据，二者满足其一才收；
+                                        // 设备块/符号块/嵌套块在这里就被排除，不进 regions、不画编号。
                                         if (!known && !FrameScanner.LooksLikeFrame(bname, cw, ch))
                                         {
                                             ignored++;
@@ -1036,24 +1113,52 @@ namespace MPlot
             }
         }
 
-        /// <summary>「生成图纸目录」按钮：只扫描/排序/出目录，不打印 PDF。</summary>
+        /// <summary>「生成图纸目录」按钮：只扫描/排序/出目录，不打印 PDF（目录 = 普通直线 + 文字，非 Table；CSV 列与图面一致）。</summary>
         private static void GenerateCatalogOnly(FrameLibrary lib)
         {
             var doc = AcCore.DocumentManager.MdiActiveDocument;
             if (doc == null) { MessageBox.Show("请先打开一张 DWG"); return; }
             GlobalConfig cfg = GlobalConfig.Current;
             ScanResult scan = FrameScanner.Scan(doc.Database, lib, cfg);
+
+            // 生成前提示重复图号/空图号：明示但允许继续（选「否」则什么都不生成）
+            int dupGroups, emptyCount;
+            string issues = CatalogLayout.PrecheckIssues(scan.Sheets, out dupGroups, out emptyCount);
+            if (issues.Length > 0)
+            {
+                string warn = "生成目录前检查到：\r\n\r\n" + issues + "\r\n仍要继续生成目录吗？";
+                if (MessageBox.Show(warn, "生成图纸目录", MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                {
+                    AcadUtil.Say("已取消生成图纸目录。");
+                    return;
+                }
+            }
+
+            // 需要画图面目录时先点插入点：Esc 取消 → 不画图面目录、也不写 CSV（不残留）
+            Point3d? pt = null;
+            bool cancelled = false;
+            if (cfg.CatalogTable)
+            {
+                pt = AskTablePoint(out cancelled);
+                if (cancelled)
+                {
+                    MessageBox.Show("已按 Esc 取消生成图纸目录：未绘制图面目录、未写 CSV，图纸未改动。",
+                        "生成图纸目录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+            }
+
             string dir = cfg.EffectiveOutputDir(doc.Name);
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
             string csv = Path.Combine(dir, string.IsNullOrWhiteSpace(cfg.CatalogCsvName) ? "图纸目录.csv" : cfg.CatalogCsvName);
-            bool ok = Catalog.WriteCsv(scan.Sheets, csv);
+            bool ok = Catalog.WriteCsv(scan.Sheets, csv, cfg);
             string msg = "扫描到 " + scan.Sheets.Count + " 张图纸\r\n目录：" + csv + (ok ? "（已生成）" : "（生成失败）");
             if (cfg.CatalogTable)
             {
-                Point3d? pt = AskTablePoint();
                 string err;
-                bool t = Catalog.CreateTable(scan.Sheets, pt ?? Point3d.Origin, cfg, out err);
-                msg += "\r\nDWG 内表格：" + (t ? "已生成" : "失败 " + err);
+                bool t = Catalog.DrawCatalog(scan.Sheets, pt ?? Point3d.Origin, cfg, out err);
+                msg += "\r\nDWG 内目录（普通直线+文字，非 Table）：" + (t ? "已生成" : "失败 " + err);
             }
             if (scan.UnmatchedBlockNames.Count > 0)
                 msg += "\r\n\r\n未录入的图框块：" + string.Join("、", scan.UnmatchedBlockNames.ToArray());
@@ -1096,6 +1201,71 @@ namespace MPlot
         {
             try { using (SettingsForm f = new SettingsForm()) ShowForm(f); }
             catch (Exception ex) { Logger.Error("打印设置窗口失败", ex); }
+        }
+
+        // ================================================================ 3b 字体检查 / 导出字体文件（v4.0.13）
+        [CommandMethod("MP_FONTCHECK")]
+        public static void FontCheck()
+        {
+            try { FontUi.RunCheck(); }
+            catch (Exception ex)
+            {
+                Logger.Error("字体检查入口失败", ex);
+                MessageBox.Show("字体检查失败：" + ex.Message, "字体检查", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        [CommandMethod("MP_FONTEXPORT")]
+        public static void FontExport()
+        {
+            try { FontUi.RunExport(null); }
+            catch (Exception ex)
+            {
+                Logger.Error("导出字体文件入口失败", ex);
+                MessageBox.Show("导出字体文件失败：" + ex.Message, "导出字体文件", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        // ★ v4.0.16：版本自检命令。真机反馈「改了没生效」时，一敲就知道当前 CAD 实际加载的
+        //   是哪一版 DLL、文件路径与修改时间，避免再靠猜。在线索不清时这是第一排查手段。
+        [CommandMethod("MP_VERSION")]
+        public static void VersionCheck()
+        {
+            try
+            {
+                string dll = "";
+                string modified = "";
+                try
+                {
+                    System.Reflection.Assembly asm = typeof(Plugin).Assembly;
+                    dll = asm.Location;
+                    modified = System.IO.File.GetLastWriteTime(dll).ToString("yyyy-MM-dd HH:mm:ss");
+                }
+                catch (Exception ex) { dll = "(读不到 DLL 路径：" + ex.Message + ")"; }
+                GlobalConfig cfg = GlobalConfig.Current;
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("K-批量打印 版本自检");
+                sb.AppendLine("------------------------------------------------");
+                sb.AppendLine("当前加载版本：" + AppVersion.Full);
+                sb.AppendLine("DLL 路径：" + dll);
+                sb.AppendLine("DLL 修改时间：" + modified);
+                sb.AppendLine("打印设备：" + (string.IsNullOrEmpty(cfg.PlotDevice) ? "(未设置)" : cfg.PlotDevice));
+                sb.AppendLine("自动打开 PDF：" + cfg.OpenPdfMode);
+                sb.AppendLine("配置版本：" + cfg.ConfigVersion);
+                sb.AppendLine("------------------------------------------------");
+                sb.AppendLine("若版本号不是最新 / DLL 时间很旧：说明 CAD 加载的还是旧插件，");
+                sb.AppendLine("请完全关闭 CAD，重跑「一键安装.bat」，再重启 CAD 后敲本命令确认。");
+                string report = sb.ToString();
+                Logger.Info("版本自检：" + AppVersion.Text + " / " + dll);
+                try { AcadUtil.Say(AppVersion.Text + " 已加载（MP_VERSION 可查看完整自检）。"); } catch { }
+                MessageBox.Show(report, "版本自检 · " + AppVersion.Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("版本自检失败", ex);
+                try { MessageBox.Show("版本自检失败：" + ex.Message, "版本自检", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch { }
+            }
         }
 
         // ================================================================ 新增：自动编排（独立异常边界，备用命令入口）

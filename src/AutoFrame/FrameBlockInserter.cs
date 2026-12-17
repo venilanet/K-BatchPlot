@@ -139,12 +139,29 @@ namespace MPlot.AutoFrame
                             double baseH = Math.Abs(blockMax.Y - blockMin.Y);
                             if (baseW > 1e-9 && baseH > 1e-9)
                             {
-                                sx = targetW / baseW;
-                                sy = targetH / baseH;
-                                // 让缩放后的块外框左下角落在 (p.InsertX,p.InsertY)：
-                                //   insert = targetMin - blockMin * scale
-                                insX = p.InsertX - blockMin.X * sx;
-                                insY = p.InsertY - blockMin.Y * sy;
+                                double rawSx = targetW / baseW;
+                                double rawSy = targetH / baseH;
+                                // ★ 第二轮审核 P0-2：默认等比例缩放，绝不静默非等比拉伸。
+                                //   旧代码 sx/sy 分别算后直接写 Scale3d(sx,sy,1)，来源图框 DWG 与目标
+                                //   模板宽高比不一致时（如拿 A2 块套 A1 模板），标题栏/院标/文字全被拉变形，
+                                //   用户却毫不知情。现在取 min(rawSx,rawSy) 等比贴合，块在目标框内居中。
+                                double s = Math.Min(rawSx, rawSy);
+                                sx = s; sy = s;
+                                // 宽高比差异超 1% 明确告警：让用户知道图框被等比缩放后留了边，
+                                // 或更换与目标幅面同比例的图框 dwg，而不是悄悄拉伸。
+                                double ratioDev = Math.Abs(rawSx - rawSy) / Math.Max(rawSx, rawSy);
+                                if (ratioDev > 0.01)
+                                    outc.Warnings.Add("区域" + p.RegionId + "：图框块宽高比与目标幅面差 "
+                                        + (ratioDev * 100).ToString("0.0") + "%（如 A2 块套 A1 模板），"
+                                        + "已按等比例缩放并在框内居中，未拉伸变形。如需铺满请换同比例图框 dwg。");
+                                // 等比缩放后在目标框内居中：
+                                //   缩放后块尺寸 = baseW*s × baseH*s，居中偏移 = (target - scaled)/2
+                                double scaledW = baseW * s, scaledH = baseH * s;
+                                double left = p.InsertX + (targetW - scaledW) / 2.0;
+                                double bottom = p.InsertY + (targetH - scaledH) / 2.0;
+                                // insert = 期望左下角 - blockMin * scale
+                                insX = left - blockMin.X * s;
+                                insY = bottom - blockMin.Y * s;
                             }
                         }
                         if (!(sx > 0) || !(sy > 0) || double.IsInfinity(sx) || double.IsInfinity(sy))
